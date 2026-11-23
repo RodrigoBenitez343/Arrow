@@ -6,8 +6,16 @@ Every pointer action resolves its element natively first (trusted CDP input,
 with the recorded modifiers held for multi-select macros), then falls back to
 the unified shadow-piercing in-browser dispatch - element-based only, never
 viewport coordinates, so replay survives window-size/zoom drift.
+
+Identity is layered, strongest first: FULL identity (ids, test-ids, labels,
+visible text) -> TEMPLATE identity (the stable parts only: tag, role, class set,
+ordinal among siblings; the volatile parts - popup copy, generated ids - are
+dropped, so an inbox row or a re-worded modal button still resolves) ->
+POSITION on the page (the same tag at the recorded box).  Each layer refuses
+when it is ambiguous, so the failure stays loud instead of clicking a stranger.
 """
 from .. import actions as A  # module access: tests patch web_actions.* helpers
+from .. import human_pointer
 from ..actions import (
     ElementNotFoundError,
     JS_CLICK_SEQUENCE,
@@ -61,6 +69,31 @@ class _PointerBase(BaseHandler):
         ):
             raise ElementNotFoundError("js dispatch found no target")
 
+    def _template(self, driver, event, config, button):
+        """Match the KIND of element: stable identity parts, ordinal, no text.
+
+        Full identity already failed, which means the volatile half of the
+        identity moved (copy, generated id).  The stable half still identifies
+        the control - a list row's place, a dialog's footer button.
+        """
+        chosen = A._template_click(driver, event, button, self.js_mode)
+        if not chosen:
+            raise ElementNotFoundError("no unambiguous match for this kind")
+        return "template"
+
+    def _geometry(self, driver, event, config, button):
+        """Content-free last resort: the element at the recorded position.
+
+        Identity rungs already failed (text rotated, generated ids rotated),
+        so this clicks the same-TAG element covering the recorded box.  It
+        refuses when the page is ambiguous, which keeps the failure loud.
+        """
+        chosen = A._geometry_click(driver, event, button, self.js_mode)
+        if not chosen:
+            raise ElementNotFoundError(
+                "no element at the recorded position")
+        return "geometry"
+
 
 class ClickHandler(_PointerBase):
     """Interact with the recorded element via undetected_chromedriver.
@@ -84,6 +117,8 @@ class ClickHandler(_PointerBase):
             return self._ladder([
                 ("native", lambda: self._native(driver, event, config, button)),
                 ("js", lambda: self._js(driver, event, config, button)),
+                ("template", lambda: self._template(driver, event, config, button)),
+                ("geometry", lambda: self._geometry(driver, event, config, button)),
             ])
         except ElementNotFoundError:
             chain = event.locator.chain() if event.locator else "no locator"
@@ -184,7 +219,12 @@ class DragHandler(BaseHandler):
         A._scroll_into_view(driver, element)
         dx, dy = self._drop_offsets(event)
         chain = A.ActionChains(driver)
-        chain.click_and_hold(element).move_by_offset(dx, dy).release().perform()
+        chain = chain.click_and_hold(element)
+        # Drop goes by STEPS, not one jump: a teleporting drag reads as scripted
+        # and HTML5 / DnD-library targets polling pointermove never see it.
+        for ox, oy in human_pointer.offset_steps(dx, dy):
+            chain = chain.move_by_offset(ox, oy)
+        chain.release().perform()
 
     def _js(self, driver, event, config):
         selectors = _css_selectors(event)

@@ -82,9 +82,12 @@ CORNER_RADIUS = 16
 SERVER_PANEL_HEIGHT = 288    # enough room for IP row + status + button + QR + URL
 ARTIFACT_HEIGHT = 460        # embedded web view height for interactive HTML artifacts
 
-# Semi-transparent dark background (rgba with alpha ~232/255)
-BG_RGBA = "rgba(11, 14, 18, 232)"
-HEADER_RGBA = "rgba(18, 22, 28, 232)"
+# Semi-transparent dark background.  The alpha is the notch's bar fill
+# (agent_notch.BAR_ALPHA): the panel and the pointer-riding bar must read as
+# one material, so the desktop stays visible through the card.
+CARD_ALPHA = 200
+BG_RGBA = f"rgba(11, 14, 18, {CARD_ALPHA})"
+HEADER_RGBA = f"rgba(18, 22, 28, {CARD_ALPHA})"
 
 # Chat bubble colours (modern rounded chat look)
 USER_BUBBLE_BG = "rgba(34, 211, 238, 0.16)"
@@ -701,6 +704,8 @@ class AgentOverlay(QFrame):
         # ── Container frame — provides rounded corners + bg ──
         container = QFrame(self)
         container.setObjectName("overlayContainer")
+        # embed() re-styles it: in-window the window chrome owns the fill.
+        self._container = container
         container.setStyleSheet(
             f"QFrame#overlayContainer {{"
             f"  background-color: {BG_RGBA};"
@@ -1279,6 +1284,16 @@ class AgentOverlay(QFrame):
             pass
         self.setMinimumSize(0, 0)
         self.setMaximumSize(16777215, 16777215)
+        # In-window the semi-transparent card is painted by the WINDOW chrome
+        # (main_window._paint_chrome), which also makes the window itself see-
+        # through: a fill here as well would stack two alphas into an opaque
+        # slab and hide the desktop behind the panel.
+        container = getattr(self, '_container', None)
+        if container is not None:
+            container.setStyleSheet(
+                "QFrame#overlayContainer { background-color: transparent;"
+                "  border: 0px; }")
+
         # Always expanded in-window; hide the floating-only header controls.
         self._compact = False
         try:

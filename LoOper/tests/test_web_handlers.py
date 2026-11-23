@@ -80,8 +80,9 @@ def test_facade_do_aliases_point_at_the_registry():
 
 
 def test_drag_handler_native_chain_order(monkeypatch):
-    """A drag replays as click_and_hold -> move_by_offset (recorded drop
-    offset, not absolute coords) -> release, through the trusted native path."""
+    """A drag replays as click_and_hold -> stepped move_by_offset (the
+    recorded drop offset, walked rather than jumped) -> release, through the
+    trusted native path."""
     from player.web import actions as web_actions
 
     calls = []
@@ -115,7 +116,12 @@ def test_drag_handler_native_chain_order(monkeypatch):
     cfg = type("C", (), {"element_timeout": 15.0})()
     result = wh.HANDLERS["drag"].execute(object(), evt, cfg)
     assert result["ok"] is True and result["method"] == "native"
-    assert calls == ["hold", ("move", 50, 50), "release", "perform"]
+    assert calls[0] == "hold" and calls[-2:] == ["release", "perform"]
+    moves = [c for c in calls if isinstance(c, tuple)]
+    assert len(moves) > 1                       # a walked drag, not one hop
+    # The steps add up to the recorded drop offset exactly (no absolute coords).
+    assert sum(m[1] for m in moves) == 50
+    assert sum(m[2] for m in moves) == 50
 
 
 def test_drag_event_roundtrip_keeps_drop_context():

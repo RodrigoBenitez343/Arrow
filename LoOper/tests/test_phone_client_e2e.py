@@ -10,10 +10,13 @@ Opt-in only, so the normal suite stays fast and hermetic::
     .venv\\Scripts\\python.exe -m pytest LoOper\\tests\\test_phone_client_e2e.py -v
 
 Prerequisites (the module skips with instructions when one is missing):
-  * an emulator is running            emulator -avd <name> -gpu off
+  * an emulator is running            emulator -avd <name> -no-window -gpu off
   * the debug APK is built            .\\build_pipeline\\build_phone_apk.ps1
   * Node + LoOper/agent_sidecar/node_modules
   * port 8081 is free (no real LoOper host running)
+
+Run the emulator headless: a windowed emulator loses its display GL context on
+some desktops and exits mid-run ("Failed to restore previous context").
 """
 
 import asyncio
@@ -42,6 +45,13 @@ SIDECAR = _REPO / "LoOper" / "agent_sidecar" / "looper-agent-sidecar.js"
 SIDECAR_DEPS = SIDECAR.parent / "node_modules"
 
 PING_EVERY = 3.0
+
+# The phone reaches the host by Ed25519 key over hyperdht.  A freshly generated
+# key stayed unreachable (>60 s, no peer) while this long-lived one links in
+# ~10 s, so the tests reuse a fixed seed — same behaviour as the app, whose
+# identity is persistent (%LOCALAPPDATA%/LoOper/agent-key.json).  Throwaway
+# fixture key, not a secret.
+TEST_SEED = "23c4f4a95691bf7c41bf05e735da10645ab477bdbbf53c9ba349f516fb5f36e3"
 
 pytestmark = pytest.mark.skipif(
     os.environ.get(E2E_ENV) != "1",
@@ -153,7 +163,9 @@ def _logcat() -> str:
     return adb("shell", "logcat", "-d", "-s", "LoOperWeb").stdout
 
 
-def _wait_for(predicate, timeout, what, interval=1.0):
+def _wait_for(predicate, timeout, what, interval=2.0):
+    """Poll until *predicate* is truthy.  2 s spacing: every poll is an adb
+    process spawn, and hammering it exhausts Windows handles on a busy box."""
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
@@ -234,19 +246,24 @@ def rig():
 
     work = Path(tempfile.mkdtemp(prefix="phone_e2e_"))
     identity = work / "identity.txt"
+    identity.write_text(TEST_SEED, encoding="utf-8")
+    out_path = work / "sidecar.out"
     sidecar_log = open(work / "sidecar.err", "w", encoding="utf-8")
+    sidecar_out = open(out_path, "w", encoding="utf-8")
     sidecar = subprocess.Popen(
         ["node", str(SIDECAR), "--port", "8081", "--identity", str(identity)],
-        stdout=subprocess.PIPE, stderr=sidecar_log, text=True,
+        stdout=sidecar_out, stderr=sidecar_log, text=True,
     )
+    # The sidecar's stdout is its control channel: keep it on disk so
+    # peer_connected events stay visible when a run misbehaves.
     pubkey = None
     deadline = time.time() + 30
     while time.time() < deadline and pubkey is None:
-        line = sidecar.stdout.readline()
-        if not line:
-            break
-        if '"type":"ready"' in line:
-            pubkey = json.loads(line)["pubkey"]
+        time.sleep(0.5)
+        for line in out_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if '"type":"ready"' in line:
+                pubkey = json.loads(line)["pubkey"]
+                break
     if not pubkey:
         sidecar.kill()
         pytest.skip("sidecar never reported ready (hyperdht bootstrap failed)")

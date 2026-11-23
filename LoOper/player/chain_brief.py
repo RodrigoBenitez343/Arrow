@@ -73,6 +73,23 @@ def _flow(chain):
     return data if isinstance(data, dict) else {}
 
 
+def what(chain, limit=MAX_SUMMARY):
+    """What the chain says it is FOR: its own description, else its summary.
+
+    ``description`` is the sentence a chain carries for its readers ("this tool
+    opens the task manager"); ``brief`` derives its line from the TOPOLOGY
+    instead.  A reader that already has the chain in hand — a node importing
+    it — wants the chain's own words first, and this is where they live.
+    """
+    if not isinstance(chain, dict):
+        return ''
+    for text in (chain.get('description'), _flow(chain).get('summary')):
+        first = first_sentence(text, limit)
+        if first:
+            return first
+    return ''
+
+
 def _labels(entries, keys=('label', 'variable_name')):
     """Distinct non-empty labels of a node list (input/output nodes)."""
     out = []

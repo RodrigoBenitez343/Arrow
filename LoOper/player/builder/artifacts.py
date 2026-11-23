@@ -13,8 +13,10 @@ This module resolves the file a node replays (or runs) and summarises it::
                                      count and kinds, and the URLs it opens
     sequence       <sequence_file> -> action count and kinds of the desktop
                                      recording
-    chain_import   <chain_file_path> -> the imported chain's derived brief
-                                     (``player/chain_brief.py``) and node count
+    chain_import   <chain_file_path> -> what the imported chain IS FOR (its own
+                                     description, else its derived summary);
+                                     the structural brief only when it is silent
+                                     (``player/chain_brief.py``)
 
 Every read is best-effort in ONE direction only: a file that cannot be found or
 parsed is REPORTED (``problem``), never silently skipped — "the node replays
@@ -160,6 +162,19 @@ def _element_name(locator):
     return ''
 
 
+def has_name(action):
+    """True when the action already names its element (DOM text or UIA name).
+
+    A recorded click keeps the crop it replays (its visual template), and for
+    an element the accessibility layer cannot name, that picture is the only
+    account of what was clicked — so the ones WITHOUT a name are the ones
+    that need a caption (``AI/vision_caption.py``).
+    """
+    action = action if isinstance(action, dict) else {}
+    return bool(_element_name(_maybe_dict(action.get('element')))
+                or _element_name(_maybe_dict(action.get('locator'))))
+
+
 def _host(url):
     """``linkedin.com`` — a recording's page without the query string.
 
@@ -184,6 +199,13 @@ def _phrase(action):
         desktop = _element_name(_maybe_dict(action.get('element')))
         if desktop:
             return 'clicks "%s"' % desktop
+        # The click replays a PICTURE (its template).  With no accessibility
+        # name that picture is the only account of what was clicked, and the
+        # caption written once by the vision model says what it shows — a
+        # coordinate says nothing about what the step does.
+        caption = _squash(action.get('image_caption') or '', 60)
+        if caption:
+            return 'clicks the image "%s"' % caption
         point = _maybe_dict(action.get('coordinates'))
         if point.get('x') is not None:
             return 'clicks at (%s, %s)' % (point.get('x'), point.get('y'))
@@ -299,15 +321,129 @@ def _summary_for_recording(path, data, what):
     return ' — '.join(parts)
 
 
-def _chain_import(path):
-    """The imported chain in one line: its own brief, or why it has none."""
-    data = _load(path)
+#: The node lists a CHAIN FILE holds, mapped to the builder's short type: a
+#: node read from a file is described by the same sentence its live twin gets.
+#: ``describe._carried_chain`` walks the same lists on the node's own copy.
+CHAIN_LISTS = (
+    ('input_nodes', 'input'),
+    ('sequences', 'sequence'),
+    ('web_sequences', 'web_sequence'),
+    ('llm_nodes', 'llm'),
+    ('conditional_nodes', 'conditional'),
+    ('form_filler_nodes', 'form_filler'),
+    ('code_nodes', 'code'),
+    ('handle_nodes', 'handle'),
+    ('context_nodes', 'context'),
+    ('mcp_nodes', 'mcp'),
+    ('output_nodes', 'output'),
+)
+
+
+def chain_data(properties, roots=None):
+    """``(data, problem)`` of the chain a chain_import node points at.
+
+    The path has TWO spellings: a LIVE node stores it as ``chain_file``, the
+    chain FILE writes ``chain_file_path``.  Reading one only made every live
+    import look empty — the canvas said "imports nothing" while the node
+    pointed at a perfectly good chain.
+    """
+    props = properties or {}
+    name = str(props.get('chain_file_path')
+               or props.get('chain_file') or '').strip()
+    if not name:
+        return None, 'imports nothing: no chain file is set'
+    path = name if os.path.isabs(name) else _find(name, 'chains', roots)
+    if not path or not os.path.isfile(path):
+        return None, ('imports %r, which is not on disk (the chain moved)'
+                      % name)
+    try:
+        return _load(path), ''
+    except (OSError, ValueError, KeyError) as exc:
+        return None, ('imports %r, which cannot be read: %s'
+                      % (os.path.basename(path), exc))
+
+
+def _chain_phrases(data, limit=4, each=72):
+    """What the chain's own nodes do, one short sentence each ([] if none).
+
+    A chain that carries no sentence about itself is still made of steps that
+    say what they do (``describe.acting``): the recording a web sequence
+    replays, the text a check looks for, the instruction a model writes from.
+    That is its behaviour; the node COUNT the old line printed was its shape.
+    """
+    from types import SimpleNamespace
+
+    from player.builder import describe
+    out = []
+    for key, kind in CHAIN_LISTS:
+        entries = data.get(key)
+        if not isinstance(entries, (list, tuple)):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            sentence = ' '.join(str(describe.acting(SimpleNamespace(
+                type=kind, name=str(entry.get('name') or ''),
+                properties=entry)) or '').split())
+            if not sentence or sentence in out:
+                continue
+            out.append(_squash(sentence, each))
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def chain_behavior(properties, roots=None):
+    """``(what, derived, problem)`` of the chain a chain_import node runs.
+
+    ``what`` is that chain's OWN sentence — its description, else the summary
+    the Builder derived ("this tool opens the task manager").  That is the
+    rough description of what the node does: a chain import is a chain used as
+    one node, so its purpose is the imported chain's purpose.
+
+    ``derived`` answers a chain that says nothing about itself: the steps the
+    Builder already described (its ``flow`` trail), else what each node of the
+    file does.  A count never leads — ``12 node(s): 5 web, 4 conditional`` is
+    the chain's SHAPE, not what it accomplishes.
+
+    ``problem`` is non-empty when the node points at nothing or the file cannot
+    be read.
+    """
+    data, problem = chain_data(properties, roots)
+    if problem:
+        return '', '', problem
     from player import chain_brief
-    nodes = sum(len(value) for key, value in data.items()
-                if key.endswith('_nodes') and isinstance(value, list))
-    brief = chain_brief.brief(data)
-    return '%s — %d node(s)%s' % (os.path.basename(path), nodes,
-                                  ('; ' + brief) if brief else '')
+    what = chain_brief.what(data)
+    if what:
+        return what, chain_brief.brief(data), ''
+    flow = data.get('flow') if isinstance(data.get('flow'), dict) else {}
+    if flow.get('sections') or flow.get('nodes') or flow.get('steps'):
+        # The Builder derived each step's sentence in the order the chain runs
+        # them; ``brief`` leads with that trail.
+        return '', chain_brief.brief(data), ''
+    phrases = _chain_phrases(data)
+    if phrases:
+        return '', ' → '.join(phrases), ''
+    return '', chain_brief.brief(data), ''
+
+
+def recording_path(node_type, properties, roots=None):
+    """The recording a ``sequence`` / ``web_sequence`` node replays ('' if none).
+
+    ``describe`` resolves the same name for its sentence; the caption sweep
+    needs the FILE itself, so a nameless click's caption can be written back
+    into the recording it belongs to (``AI/vision_caption.py``).
+    """
+    props = properties or {}
+    ntype = str(node_type or '').strip().lower()
+    if ntype == 'web_sequence':
+        name = str(props.get('session_file') or props.get('sequence_file')
+                   or '').strip()
+        return _find(name, 'web_sequences', roots) if name else ''
+    if ntype == 'sequence':
+        name = str(props.get('sequence_file') or '').strip()
+        return _find(name, 'sequences', roots) if name else ''
+    return ''
 
 
 def describe(node_type, properties, roots=None):
@@ -367,24 +503,10 @@ def describe(node_type, properties, roots=None):
         return {'text': text, 'problem': problem}
 
     if ntype == 'chain_import':
-        # A LIVE node calls it ``chain_file``; the chain FILE serialises the
-        # same value as ``chain_file_path``.  Reading one spelling only made
-        # every import look empty on the canvas side.
-        name = str(props.get('chain_file_path')
-                   or props.get('chain_file') or '').strip()
-        if not name:
-            return {'text': '', 'problem': 'imports nothing: no '
-                                           'chain_file_path is set'}
-        path = name if os.path.isabs(name) else _find(name, 'chains', roots)
-        if not path or not os.path.isfile(path):
-            return {'text': '', 'problem': 'imports %r, which is not on disk '
-                                           '(the chain moved)' % name}
-        try:
-            text = _chain_import(path)
-        except (OSError, ValueError, KeyError) as exc:
-            return {'text': '', 'problem': 'imports %r, which cannot be read: %s'
-                                          % (os.path.basename(path), exc)}
-        return {'text': text, 'problem': ''}
+        what, derived, problem = chain_behavior(props, roots)
+        if problem:
+            return {'text': '', 'problem': problem}
+        return {'text': what or derived, 'problem': ''}
 
     return {'text': '', 'problem': ''}
 

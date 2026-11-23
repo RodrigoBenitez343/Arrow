@@ -11,9 +11,10 @@ fallback - and reports WHICH method worked, so the run log reads
 "Web action 4 (click) OK via native" instead of hiding the interaction path.
 Replay runs in a visible browser by default (headless is an opt-in flag);
 ESC-cancel semantics are supported through an optional ``stop_flag`` callback.
-If the browser window dies mid-run ("no such window"), the engine reconnects
-via the optional ``driver_factory`` and retries the action once instead of
-failing every remaining action.
+If the browser window dies mid-run ("no such window"), or the whole browser
+does (a command that never comes back), the engine discards the wedged
+session, reconnects via the optional ``driver_factory`` and retries the action
+once instead of failing every remaining action.
 
 The node has no start URL: recordings capture user interactions on the
 page (clicks, typing, keys) and replay on the already-open browser like a
@@ -26,14 +27,18 @@ is element-driven, so dynamic chains replay as recorded.
 """
 
 import random
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from .events import Event, Locator, load_session
-from .session import cleanup_session, create_session, detach_session
+from .session import (browser_gone, cleanup_session, create_session,
+                      discard_workbench_session, detach_session)
+from .. import human_cursor
 from . import actions
 from . import exec_overlay
+from . import human_pointer
 from .handlers import HANDLERS
 
 try:
@@ -270,6 +275,44 @@ def _run_uses_native_keys(events: list[Event], config: ReplayConfig) -> bool:
     return False
 
 
+def _start_os_glide(geometry, aim):
+    """Walk the REAL pointer onto the action's point, off the replay thread.
+
+    The app's arrow rides the OS pointer, so this is what makes a web run show
+    the user's own cursor over the page instead of a page-only arrow.  The
+    page walk and the desktop glide each take the same ~0.2-0.55 s, so starting
+    it here and joining after the walk costs one wait, not two.
+    """
+    try:
+        target = human_pointer.screen_point(geometry, aim[0], aim[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if target is None:
+        return None
+    motion = threading.Thread(target=human_pointer.glide_os, args=target,
+                              daemon=True, name="web-os-glide")
+    motion.start()
+    return motion
+
+
+def _web_cursor(active: bool) -> None:
+    """Publish \"a web replay is driving the REAL pointer\" to the GUI.
+
+    The desktop player keeps its arrow alive through the execution overlay; a
+    web run has none, so without this the browser showed the OS pointer and
+    nothing else.  Best-effort: the player package must stay importable on a
+    machine where the GUI bus is absent.
+    """
+    try:
+        from ..execution_overlay_bus import bus
+    except Exception:
+        return
+    try:
+        bus.set_web_cursor(active)
+    except Exception:
+        pass
+
+
 class ReplayEngine:
     def __init__(self, driver, config: ReplayConfig, driver_factory=None):
         self.driver = driver
@@ -279,9 +322,9 @@ class ReplayEngine:
         # factory so a reconnect reuses the chain's persistent browser.
         self._driver_factory = driver_factory
         self._retried: set[int] = set()
-        # The cursor walk happens INSIDE the page, so it needs no visible window
-        # - but a headless one shows nothing, so its duration is never waited
-        # out there (the walk itself is harmless and still boxes the element).
+        # A headless run shows no window, so neither the page walk's duration is
+        # waited out nor the real pointer is glided there (moving the user's
+        # mouse for a page nobody can see would be pure theft).
         try:
             from .session import run_headless
             self._headless = bool(config.headless) or bool(run_headless())
@@ -316,13 +359,13 @@ class ReplayEngine:
         return actions.target_geometry(self.driver, evt)
 
     def _glide_to_action(self, evt: Event, geometry=None, label: str = "") -> float:
-        """Walk the PAGE's virtual cursor onto the action's target.
+        """Walk the pointer onto the action's target - the PAGE's and the REAL one.
 
-        A web sequence must never steer the real pointer: gliding the OS cursor
-        dragged the user's own mouse (and the desktop player's animated cursor)
-        across the screen while the click was actually dispatched in the DOM.
-        The cursor lives inside the page instead (exec_overlay), so the run
-        keeps the desktop read without hijacking the pointer.
+        Web replay shows the app's own arrow, and that arrow rides the OS
+        pointer: leaving the page's cursor as the only one put a second, foreign
+        cursor inside the browser window, which is not the pointer the user
+        knows from desktop sequences.  Both travel the same point of the same
+        element, so the run reads as one cursor gliding over the page.
 
         The action waits for the walk (scaled by ``speed``) instead of firing
         before the cursor arrives.  Returns the walk in seconds (0.0 = nothing
@@ -335,9 +378,73 @@ class ReplayEngine:
                 self.driver, evt, label or evt.type, geometry) or 0.0)
         except (TypeError, ValueError):
             walk = 0.0  # an overlay that cannot report its walk never stalls
-        if walk > 0 and not self._headless:
-            time.sleep(walk / max(0.01, float(self.config.speed or 1.0)))
+        speed = max(0.01, float(self.config.speed or 1.0))
+        # The page's pointer still has to MOVE for real: a page reads the single
+        # hop onto the element's centre - no mousemove, the same pixel on every
+        # run - as a bot.  So the same motion is emitted as trusted CDP moves.
+        rect = (geometry or {}).get("rect")
+        aim = human_pointer.aim_point(rect) if rect else (
+            tuple(geometry["point"]) if geometry and geometry.get("point") else None)
+        motion = None
+        if aim and not self._headless:
+            # Start the page's pointer where the REAL one is.  The page has no
+            # pointer position until its first move, so the walk defaulted to the
+            # origin: the drawn trail came in from the page corner along a path
+            # the cursor never took.
+            here = human_cursor.pointer_position()
+            seeded = human_pointer.page_point(geometry, *here) if here else None
+            if seeded:
+                human_pointer.seed_point(self.driver, *seeded)
+            motion = _start_os_glide(geometry, aim)
+        try:
+            if rect:
+                human_pointer.walk_to(
+                    self.driver, aim[0], aim[1],
+                    duration=(walk / speed) if walk > 0 else None,
+                    speed=speed)
+            elif walk > 0 and not self._headless:
+                time.sleep(walk / speed)
+        finally:
+            if motion is not None:
+                motion.join(timeout=2.0)
         return walk
+
+    def _reconnect(self) -> None:
+        """Replace a dead browser: discard the wedged session, launch a new one.
+
+        Discarding FIRST matters: a WebDriver connection that stopped answering
+        keeps its stuck command in chromedriver's single processing slot, so the
+        factory would queue behind it and the run would look frozen forever.
+        """
+        try:
+            discard_workbench_session(self.driver)
+        except Exception as exc:
+            logger.debug("Dead web session not discarded: %s", exc)
+        self.driver = self._driver_factory()
+        # The overlay lived in the dead browser's pages: put it back, so the
+        # rest of the run still shows boxes and the trail on the new one.
+        try:
+            exec_overlay.enable(
+                self.driver,
+                os_cursor=not self._headless and human_cursor.moves_enabled())
+        except Exception as exc:
+            logger.debug("Execution overlay not re-enabled after reconnect: %s", exc)
+
+    def _perform(self, index: int, evt: Event, geometry):
+        """Resolve, box, walk the pointer and dispatch - one action, all of it."""
+        if geometry is None and evt.type in _MARK_TYPES:
+            try:
+                geometry = self._action_geometry(evt)
+            except Exception as exc:
+                if browser_gone(exc):
+                    raise          # the browser died: reconnect and retry
+                logger.debug("Action geometry unavailable: %s", exc)
+                geometry = None    # box/trail lost, the ACTION still runs
+        # The box and the pointer walk describe the element the click lands on
+        # (pointer actions only - see _MARK_TYPES), and the action runs behind
+        # the cursor, never ahead of it.
+        self._glide_to_action(evt, geometry, f"{index}: {evt.type}")
+        return self._dispatch(index, evt)
 
     def _dispatch(self, index: int, evt: Event) -> dict[str, Any]:
         """Run one action; never raises (returns a per-action result dict).
@@ -367,7 +474,11 @@ class ReplayEngine:
                     "window_lost": True}
         except Exception as exc:
             return {"index": index, "type": evt.type, "ok": False, "method": None,
-                    "error": str(exc), "took": round(time.time() - t0, 3)}
+                    "error": str(exc), "took": round(time.time() - t0, 3),
+                    # A command that timed out / lost the connection is a dead
+                    # browser, not a failed action: report it as such so the
+                    # run reconnects instead of counting this action as failed.
+                    "window_lost": browser_gone(exc)}
 
     def _prepare_entity(self, evt: Event, state: dict[str, Any]) -> Optional[dict[str, Any]]:
         """Point a repeating-element action at the FIRST unprocessed match.
@@ -609,8 +720,18 @@ class ReplayEngine:
             # filler was working in.
             #
             # Orange in-page execution overlay: box each element about to be
-            # acted on, trail the virtual cursor to it, banner the action.
-            exec_overlay.enable(self.driver)
+            # acted on, trail the cursor to it, banner the action.  The cursor
+            # is the REAL pointer with the app's arrow (``_glide_to_action``)
+            # unless this run cannot use it - headless, or parked by the env
+            # switch - in which case the page draws its own arrow instead.
+            exec_overlay.enable(
+                self.driver,
+                os_cursor=not self._headless and human_cursor.moves_enabled())
+            # A web run owns no execution overlay, so the app's arrow would never
+            # appear over the browser and the user would see the bare OS cursor
+            # instead of the one every desktop run shows.  Announce the pointer
+            # for the run's duration; the GUI's cursor poll picks it up.
+            _web_cursor(not self._headless and human_cursor.moves_enabled())
             for index, evt in enumerate(events):
                 if evt.type in ("stop", "bridge_ready", "unknown"):
                     continue
@@ -719,26 +840,29 @@ class ReplayEngine:
                 self._pause(fast=evt.type in ("key", "type"))
                 # One resolution serves the overlay box, the cursor walk and the
                 # action itself, so they can never describe different elements.
-                geometry = None
-                if evt.type in _MARK_TYPES:
-                    geometry = self._action_geometry(evt)
-                # Box what this action is about to hit and walk the page's OWN
-                # cursor onto it (pointer actions only - see _MARK_TYPES).  The
-                # action then runs behind the cursor, never ahead of it.
-                self._glide_to_action(evt, geometry, f"{index}: {evt.type}")
-                result = self._dispatch(index, evt)
-                # The browser window died mid-run ("no such window"): reconnect
+                # Resolving can die too (a browser that vanished between
+                # actions), so it carries the same window_lost signal.
+                result = None
+                try:
+                    result = self._perform(index, evt, None)
+                except Exception as exc:
+                    result = {"index": index, "type": evt.type, "ok": False,
+                              "method": None, "error": str(exc), "took": 0.0,
+                              "window_lost": browser_gone(exc)}
+                # The browser window died mid-run ("no such window"), or the
+                # whole browser did (a command that never came back): reconnect
                 # through the factory and retry the SAME action once, so a
-                # transient window loss does not fail every remaining action.
+                # transient browser death does not fail every remaining action.
                 if result.get("window_lost") and self._driver_factory is not None \
                         and index not in self._retried:
                     self._retried.add(index)
                     logger.warning(
-                        "Web replay window lost; reconnecting and retrying action %d", index
+                        "Web browser lost (%s); reconnecting and retrying "
+                        "action %d", result.get("error"), index
                     )
                     try:
-                        self.driver = self._driver_factory()
-                        result = self._dispatch(index, evt)
+                        self._reconnect()
+                        result = self._perform(index, evt, None)
                     except Exception as exc:
                         result = {"index": index, "type": evt.type, "ok": False,
                                   "method": None,
@@ -766,7 +890,10 @@ class ReplayEngine:
             if needs_release:
                 actions.release_all_keys(self.driver)
             # Remove the in-page overlay from every window (best-effort).
-            exec_overlay.disable(self.driver)
+            try:
+                exec_overlay.disable(self.driver)
+            finally:
+                _web_cursor(False)   # the arrow goes with the run
 
         ok = sum(1 for r in results if r["ok"])
         return {

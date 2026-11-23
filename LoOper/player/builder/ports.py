@@ -28,6 +28,7 @@ EXEC_IN = 'exec_in'
 EXEC_OUT = 'exec_out'
 BRANCH_TRUE = 'branch_true'
 BRANCH_FALSE = 'branch_false'
+BRANCH_EXHAUSTED = 'branch_exhausted'
 LOOP_OUT = 'loop_out'
 DATA_IN = 'data_in'
 DATA_OUT = 'data_out'
@@ -44,7 +45,7 @@ NAMED_OUT = 'named_out'
 
 #: Roles an execution walk follows (in order of preference when a node has
 #: several: the base exec output first, then the branch ports).
-EXEC_ROLES = (EXEC_OUT, BRANCH_TRUE, BRANCH_FALSE, LOOP_OUT)
+EXEC_ROLES = (EXEC_OUT, BRANCH_TRUE, BRANCH_FALSE, BRANCH_EXHAUSTED, LOOP_OUT)
 #: Roles that consume execution.
 EXEC_SINK_ROLES = (EXEC_IN,)
 
@@ -54,6 +55,7 @@ ROLE_LABEL = {
     EXEC_OUT: 'exec out',
     BRANCH_TRUE: 'branch true',
     BRANCH_FALSE: 'branch false',
+    BRANCH_EXHAUSTED: 'branch exhausted',
     LOOP_OUT: 'loop out',
     DATA_IN: 'data in',
     DATA_OUT: 'data out',
@@ -184,8 +186,19 @@ PORT_TABLE = {
     'web_sequence': {
         'in': {'input': _p(EXEC_IN, _EXEC_TRIGGER)},
         'out': {
-            'output': _p(EXEC_OUT, _NEXT),
-            'ctx_out': _p(DATA_OUT, 'the page data captured after replay (extract_items)'),
+            'output': _p(EXEC_OUT, _NEXT + ' — taken while the repeating set still has elements'),
+            # One DATA port per extraction toggle (off = the port does not
+            # exist at all).
+            'page_text': _p(DATA_OUT, 'visible page text (toggle: page_text)'),
+            'page_html': _p(DATA_OUT, 'page HTML (toggle: page_html)'),
+            'title': _p(DATA_OUT, 'page title (toggle: title)'),
+            'url': _p(DATA_OUT, 'page URL (toggle: url)'),
+            # Branch port, coloured like a conditional branch: taken INSTEAD of
+            # 'output' once no matching repeating element is left to click.
+            'entity_exhausted': _p(BRANCH_EXHAUSTED,
+                                   'the repeating-element set ran out (toggle: entity_exhausted)'),
+            # Legacy aggregate: pre-toggle chains wired one dict here.
+            'ctx_out': _p(DATA_OUT, 'LEGACY aggregate of the extracted page items (old chains only)'),
         },
     },
     'form_filler': {
@@ -232,6 +245,8 @@ MODE_PORTS = {
     'llm': ('tools', 'brains', 'trace', 'route'),
     'input': ('true', 'false'),
     'conditional': ('output',),
+    'web_sequence': ('page_text', 'page_html', 'title', 'url',
+                     'entity_exhausted'),
 }
 
 #: Roles a data edge may flow INTO.

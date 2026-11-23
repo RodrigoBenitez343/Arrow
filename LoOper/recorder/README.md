@@ -13,6 +13,8 @@ This directory contains the modularized version of the recorder script, broken d
 5. **`keyboard_handler.py`** - Handles keyboard events and modifier key tracking
 6. **`mouse_handler.py`** - Handles mouse events including clicks and drag operations
 7. **`main.py`** - Entry point that sets up listeners and starts recording
+8. **`input_shield.py`** - Swallows the left button while the right-Ctrl visual
+   marker is held, so a search box marks a region instead of dragging it
 
 ## Usage
 

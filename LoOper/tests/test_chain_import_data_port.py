@@ -498,6 +498,15 @@ def test_edit_output_node_applies_variable_name(qapp, monkeypatch):
         def __init__(self, parent, config):
             seen.clear()
             seen.update(config)
+            self._description = ''
+
+        def add_description(self, text):
+            # The dialog base carries the node's ``description`` beside the
+            # typed settings; the fake must answer both ends of it.
+            self._description = text
+
+        def description(self):
+            return self._description
 
         def exec_(self):
             return self.Accepted

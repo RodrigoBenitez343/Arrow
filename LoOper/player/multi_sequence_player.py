@@ -482,6 +482,13 @@ class MultiSequencePlayer(SeleniumBot):
             logger.error(f"Full traceback: {traceback.format_exc()}")
             return False
         finally:
+            # A run that died mid desktop-phase must not leave the app hidden:
+            # the screen-access stretch is a manual refcount, not a context
+            # manager, so the exception path releases it here.
+            try:
+                self.workflow_executor._release_screen_stretch()
+            except Exception:
+                pass
             # Close this chain's shared web browser (created by the first web
             # sequence node) - one Chrome per chain run, terminated only after
             # every web sequence node has completed (success or failure), so

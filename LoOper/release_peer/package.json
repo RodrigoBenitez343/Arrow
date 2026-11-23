@@ -1,0 +1,47 @@
+{
+  "name": "arrow-release-peer",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Arrow release channel over the peer network: signed manifest in a Hyperdrive, blocks replicated by every peer that downloaded.",
+  "main": "main.js",
+  "imports": {
+    "fs": {
+      "bare": "bare-fs"
+    },
+    "path": {
+      "bare": "bare-path"
+    },
+    "crypto": {
+      "bare": "bare-crypto"
+    },
+    "os": {
+      "bare": "bare-os"
+    },
+    "events": {
+      "bare": "bare-events"
+    },
+    "stream": {
+      "bare": "bare-stream"
+    },
+    "buffer": {
+      "bare": "bare-buffer"
+    }
+  },
+  "dependencies": {
+    "b4a": "^1.6.4",
+    "bare-crypto": "^1.12.0",
+    "bare-fs": "^4.0.0",
+    "bare-os": "^3.0.0",
+    "bare-path": "^3.0.0",
+    "bare-process": "^1.0.0",
+    "compact-encoding": "^3.6.0",
+    "corestore": "^7.9.2",
+    "hyperdrive": "^13.3.2",
+    "hyperswarm": "^4.17.0",
+    "protomux": "^3.13.1",
+    "sodium-native": "^5.0.0"
+  },
+  "devDependencies": {
+    "bare": "^1.36.2"
+  }
+}

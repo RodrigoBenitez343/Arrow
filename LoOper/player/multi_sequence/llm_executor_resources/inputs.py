@@ -28,14 +28,22 @@ def _record_output_type(inp) -> Optional[str]:
         return 'output'
 
 
-def _crop_region(screen_cv, region):
-    """Clip a BGR screenshot to [x, y, w, h] device px; pass through if invalid."""
+def _crop_region(screen_cv, region, origin=(0, 0)):
+    """Clip a BGR screenshot to [x, y, w, h] device px; pass through if invalid.
+
+    ``region`` is in SCREEN coordinates; ``origin`` is the screen position of
+    the capture's top-left pixel (the desktop capture spans every monitor, so
+    it can start left of / above the primary display).  Web captures pass the
+    default origin of (0, 0).
+    """
     if not region:
         return screen_cv
     try:
         x, y, w, h = (int(v) for v in region)
         if w <= 0 or h <= 0:
             return screen_cv
+        x -= int(origin[0])
+        y -= int(origin[1])
         return screen_cv[max(0, y):y + h, max(0, x):x + w]
     except Exception:
         return screen_cv
@@ -59,16 +67,18 @@ def _ocr_input(ocr_confidence: int, stop_flag, region=None) -> str:
             logger.info("Stopped before OCR screenshot capture")
             return ""
 
-        # Use TemplateMatching.capture_screen() which prefers mss (faster/more reliable)
+        # Use TemplateMatching.capture_screen_full() which prefers mss (faster/more
+        # reliable) and spans every monitor; keep its origin to map the picked
+        # screen region onto the image.
         logger.debug("Taking screenshot for OCR input...")
-        screen_cv = TemplateMatching.capture_screen()
+        screen_cv, origin_x, origin_y = TemplateMatching.capture_screen_full()
         
         if screen_cv is None:
             logger.error("Failed to capture screen for OCR")
             return ""
 
         # Clip to the picked OCR region (if any) BEFORE OCR / save.
-        screen_cv = _crop_region(screen_cv, region)
+        screen_cv = _crop_region(screen_cv, region, origin=(origin_x, origin_y))
         try:
             logger.debug(f"OCR capture: type={type(screen_cv)} shape={getattr(screen_cv, 'shape', None)}")
         except Exception:

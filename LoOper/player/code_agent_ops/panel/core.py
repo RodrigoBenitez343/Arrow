@@ -27,9 +27,10 @@ class CodeNodePanel(UiMixin, QWidget, NodeMixin, FilesRunMixin, ToolsMixin,
                     AgentMixin):
     """The Code Node Studio panel: a thin composition.  Every method lives in
     one of the small mixin submodules under player/code_agent_ops/panel -
-    see those for the logic.  The agent loop is the flat, little-coder-style
-    loop in mixin_agent; dev-tool routing (needle2 / deterministic tools)
-    lives in mixin_tools."""
+    see those for the logic.  The agent loop (mixin_agent) speaks TWO
+    protocols: the tool envelope from agent_tools.py (default - the model
+    decides whether to talk, change files, run the terminal or ask the user)
+    and the classic code-block / Needle dev-tool loop (/classic)."""
     pass
 
 

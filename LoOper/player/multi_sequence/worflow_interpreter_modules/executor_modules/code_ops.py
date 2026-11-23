@@ -1,11 +1,99 @@
 import json
 import logging
 import os
+import re
 import sys
 import venv
 import time
 import subprocess as _sp
 logger = logging.getLogger(__name__)
+
+try:  # one source of truth for the node's language (studio side)
+    from player.code_agent_ops.constants import code_language
+    from player.code_agent_ops.constants import JS_LANGUAGES
+except Exception:  # the runtime must not depend on the studio package
+    JS_LANGUAGES = ('js', 'javascript', 'web')
+
+    def code_language(config):
+        try:
+            val = str((config or {}).get('code_language') or 'python').strip().lower()
+        except Exception:
+            return 'python'
+        return 'js' if val in JS_LANGUAGES else 'python'
+
+
+_JS_IDENT_RE = re.compile(r'[A-Za-z_$][A-Za-z0-9_$]*\Z')
+
+_JS_RESERVED_NAMES = {'input_data', 'args', 'inputs', 'console',
+                      '__vars', '__logs', '__Log', '__ser', '__done'}
+
+
+def _js_wrapper(code, output_variable='result', names=()):
+    """Wrap a WEB-mode Code node script for ``driver.execute_script``.
+
+    The script body runs inside the shared browser page as a function of
+    ``(input_data, args, inputs)`` plus one local per wired input port:
+    ``console`` is shadowed so ``console.log`` lines come back as the node's
+    terminal output, and the value of the ``result`` variable (or an explicit
+    ``return``) becomes the node result.  Both travel back in one sentinel
+    object, so an early ``return`` in the script still works and values
+    Selenium cannot serialize (DOM nodes, functions, cycles) degrade to their
+    string form instead of an error.
+    """
+    out = str(output_variable or 'result').strip()
+    if not _JS_IDENT_RE.match(out):
+        out = 'result'
+    binds = ''
+    for name in (names or ()):
+        name = str(name or '')
+        if not _JS_IDENT_RE.match(name) or name in _JS_RESERVED_NAMES:
+            continue
+        binds += '  var %s = __vars[%r];\n' % (name, name)
+    return (
+        'var __logs = [];\n'
+        'var __Log = function () {\n'
+        '  var parts = [];\n'
+        '  for (var i = 0; i < arguments.length; i++) {\n'
+        '    var a = arguments[i];\n'
+        "    try { parts.push(typeof a === 'string' ? a : JSON.stringify(a)); }\n"
+        '    catch (e) { parts.push(String(a)); }\n'
+        '  }\n'
+        '  __logs.push(parts.join(\' \'));\n'
+        '};\n'
+        'var __ser = function (v) {\n'
+        '  if (v === undefined || v === null) { return null; }\n'
+        '  var t = typeof v;\n'
+        "  if (t === 'function') { return String(v); }\n"
+        "  if (t !== 'object') { return v; }\n"
+        '  try { JSON.stringify(v); return v; } catch (e) { return String(v); }\n'
+        '};\n'
+        'var __done = function (r) {\n'
+        '  return {"__looper": __ser(r), "logs": __logs};\n'
+        '};\n'
+        'return (function (input_data, args, inputs, console, __vars) {\n'
+        + binds + str(code or '') + '\n'
+        '  try {\n'
+        '    if (typeof ' + out + " !== 'undefined') { return __done(" + out + '); }\n'
+        '  } catch (e) {}\n'
+        '  return __done(null);\n'
+        '})(arguments[0], arguments[1], arguments[2], '
+        '{log: __Log, info: __Log, warn: __Log, error: __Log, debug: __Log}, '
+        'arguments[3]);'
+    )
+
+
+def _web_session():
+    """The web session module (shared browser factory).
+
+    Absolute import first: the studio and the tests run with ``LoOper/`` as
+    the root, while the frozen app imports the package form.
+    """
+    try:
+        from player.web import session as web_session
+    except ImportError:                     # imported relative to LoOper/
+        from ....web import session as web_session
+    return web_session
+
 
 # Input ports that drive execution wiring rather than data delivery: a
 # connection on one of these never becomes a code variable.  Any OTHER port
@@ -295,6 +383,16 @@ class CodeMixin:
         if not code_to_run:
              logger.warning("No code to execute in Code node")
              return self._get_code_next_node(node, 'output')
+
+        # WEB mode: the script is JavaScript, executed INSIDE the page of the
+        # app's shared browser (the same Chrome every web sequence node drives),
+        # so a code node can read/drive the live page.  Default is Python - a
+        # node without the 'code_language' property keeps running here.
+        if code_language(code_data) == 'js':
+            return self._execute_code_node_js(
+                node, node_id, code_to_run, input_data, args,
+                output_variable, output_vars, code_data, custom_inputs,
+            )
 
         # Sandbox routing: when the chain runs inside the RDP sandbox, code
         # must execute in the sandbox session (the agent's process), never on
@@ -703,6 +801,184 @@ class CodeMixin:
         except Exception:
             node_id = code_data.get('node_id') or code_data.get('id')
         self.llm_executor.set_variable(f"node_{node_id}_error", error_msg)
+
+    def _web_code_scope(self):
+        """Browser scope of the chain's web sequences.
+
+        A WEB-mode code node rides on the SAME shared Chrome its web sequence
+        nodes drive, so it sees the page the last web node left open.  An
+        isolated run (playback while a web recording captures) owns a
+        disposable browser the code node must not hijack: that is a hard
+        error, not a silent fallback onto another profile.
+        """
+        se = getattr(self, 'sequence_executor', None)
+        try:
+            key = str(getattr(se, 'web_chain_key', None)
+                      or getattr(se, 'web_profile_key', None) or '')
+        except Exception:
+            key = ''
+        if key:
+            return key
+        if bool(getattr(se, 'web_isolated', False)):
+            raise RuntimeError(
+                "this run plays back on an isolated browser (a web recording "
+                "is capturing), so the JS code node has no shared browser "
+                "to drive - stop the recording and run the chain again")
+        return _web_session().SHARED_WEB_SCOPE
+
+    def _execute_code_node_js(self, node, node_id, code_to_run, input_data,
+                              args, output_variable, output_vars, code_data,
+                              custom_inputs=None):
+        """Run a WEB-mode Code node as JavaScript in the shared browser.
+
+        The script executes in the page of the shared Chrome (document,
+        window and the page's own scripts are in scope).  ``result`` (or an
+        explicit ``return``) is the node output, ``console.log`` lines are the
+        terminal output, ``input_data``/``args`` and every wired input port
+        arrive as variables, and a returned object also exposes the declared
+        output ports by key.
+        """
+        ensure_workbench_session = _web_session().ensure_workbench_session
+        node_id = (node_id or node.get('id') or node.get('node_id')
+                   or code_data.get('node_id') or code_data.get('id'))
+        # Wired input ports arrive as locals of the same name (same contract
+        # as the Python path's exec scope).
+        wired = dict(custom_inputs or {})
+        for inp in (node.get('inputs') or []):
+            pname = str(inp.get('input_port') or '')
+            if (pname and pname.isidentifier()
+                    and pname not in RESERVED_CODE_INPUT_PORTS
+                    and pname not in wired):
+                wired[pname] = None
+        try:
+            timeout_s = max(1, int(code_data.get('timeout', 30) or 30))
+        except Exception:
+            timeout_s = 30
+
+        try:
+            logger.info(
+                "Code node %s (WEB mode) running JavaScript in the shared "
+                "browser", node_id)
+            driver = ensure_workbench_session(chain_key=self._web_code_scope())
+            if driver is None:
+                raise RuntimeError("the shared web browser is unavailable")
+            try:
+                driver.set_script_timeout(timeout_s)
+            except Exception:
+                pass
+            payload = driver.execute_script(
+                _js_wrapper(code_to_run, output_variable, list(wired)),
+                self._jsonable(input_data),
+                self._jsonable(args) if isinstance(args, dict) else {},
+                None,
+                {k: self._jsonable(v) for k, v in wired.items()},
+            )
+        except Exception as exc:
+            import traceback
+            error_trace = traceback.format_exc()
+            logger.error("Code node %s (JS) failed: %s", node_id, exc)
+            self._set_code_node_error(node, error_trace)
+            self.llm_executor.set_variable(f"node_{node_id}_stdout", '')
+            self.llm_executor.set_variable(f"node_{node_id}_stderr", error_trace)
+            self.llm_executor.set_variable(
+                f"node_{node_id}_terminal_output", error_trace)
+            self._set_js_node_context(node_id, '', error_trace, code_to_run)
+            try:
+                node['last_output_port'] = 'error'
+            except Exception:
+                pass
+            try:
+                cnt = int(self._code_retry_counts.get(node_id, 0) or 0) + 1
+                self._code_retry_counts[node_id] = cnt
+                if cnt > 3:
+                    logger.error(
+                        "Code node %s exceeded max retries (3). Failing "
+                        "workflow.", node_id)
+                    return None
+            except Exception:
+                pass
+            next_node = self._get_code_next_node(node, 'error')
+            if next_node and next_node != "__done__":
+                return next_node
+            return None
+
+        if isinstance(payload, dict) and '__looper' in payload:
+            result = payload.get('__looper')
+            logs = [str(x) for x in (payload.get('logs') or [])]
+        else:
+            result = payload          # the script returned early
+            logs = []
+        terminal_output = '\n'.join(logs)
+        if result is None and terminal_output:
+            result = terminal_output
+
+        logger.info("Code node %s (JS) ran in the shared browser", node_id)
+        self.llm_executor.set_variable(f"node_{node_id}_output", result)
+        self.llm_executor.set_variable(f"node_{node_id}_result", result)
+        self.llm_executor.set_variable(f"node_{node_id}_stdout", terminal_output)
+        self.llm_executor.set_variable(f"node_{node_id}_stderr", '')
+        self.llm_executor.set_variable(
+            f"node_{node_id}_terminal_output", terminal_output)
+        # Declared output ports: a returned object exposes them by key.
+        for ov in (output_vars or []):
+            name = ov.get('name', '')
+            if not name:
+                continue
+            val = result.get(name) if isinstance(result, dict) else None
+            try:
+                self.llm_executor.set_variable(
+                    f"node_{node_id}_output_{name}", val)
+            except Exception:
+                pass
+        self._set_js_node_context(node_id, terminal_output, '', code_to_run)
+        try:
+            node['last_output_port'] = 'output'
+        except Exception:
+            pass
+        # ── Unified input_context + port-store mirror (same contract as the
+        # Python path, so context/output nodes and other code nodes see it) ──
+        try:
+            label = code_data.get('label') or code_data.get('name') or ''
+            inp = (input_data if isinstance(input_data, str)
+                   else str(input_data) if input_data is not None else '')
+            self.llm_executor.set_variable(f"node_{node_id}_input_context", {
+                "type": "code", "input": inp, "output": result,
+                "label": label, "language": "js",
+            })
+        except Exception:
+            pass
+        try:
+            _cid = getattr(self, 'chain_id', None) or 'default_chain'
+            _nid = str(node_id or '')
+            if _nid:
+                self.port_store.set_output(_cid, _nid, 'output', result)
+                self.port_store.set_output(
+                    _cid, _nid, 'context',
+                    self.llm_executor.get_variable(f"node_{_nid}_context")
+                    or result)
+                for ov in (output_vars or []):
+                    _nm = ov.get('name', '')
+                    if _nm:
+                        self.port_store.set_output(
+                            _cid, _nid, str(_nm),
+                            result.get(_nm) if isinstance(result, dict) else None)
+        except Exception:
+            pass
+        return self._get_code_next_node(node, 'output')
+
+    def _set_js_node_context(self, node_id, terminal_output, error_text,
+                             code_to_run):
+        """Context payload for a WEB-mode node (code shown as JavaScript)."""
+        try:
+            body = (str(terminal_output or '').strip() or '(no output)')
+            ctx = ("TERMINAL OUTPUT:\n" + body +
+                   "\n\nCODE (JavaScript, shared browser):\n```javascript\n" +
+                   str(code_to_run or '') + "\n```")
+            if error_text:
+                ctx = ("TERMINAL OUTPUT:\n" + str(error_text) + "\n\n" + ctx)
+            self.llm_executor.set_variable(f"node_{node_id}_context", ctx)
+        except Exception:
+            pass
 
     def _get_sandbox_agent_url(self):
         """Return the active sandbox agent URL, or None when not sandboxed."""

@@ -14,14 +14,20 @@ returns the element under a point and ``CurrentBoundingRectangle`` its boundary
 and fall back to a cursor reticle.  Driven through ``comtypes`` (already
 installed) - no new dependency.
 
-Two hard constraints, both about the recorder's 35x35 click crop that becomes
-the REPLAY template (``player/action_handlers.py`` handle_click_action):
+Two hard constraints, both about the recorder's click crop that becomes the
+REPLAY template (``player/action_handlers.py`` handle_click_action):
 
 * while ANY mouse button is down the overlay hides every mark, so the crop is
   never tinted by the outline/label/cheat sheet (a window X button sits exactly
-  under the top-right cheat sheet);
+  under the top-right cheat sheet) - the ONE exception is the right-Ctrl
+  drag-crop box, which IS the template and is cut from a frame grabbed before
+  the box was drawn;
 * elements are outlined with a border and NO fill, so nothing is painted inside
   the element even in the tick before the hide lands.
+
+The right-Ctrl box is a MARK, not an action: its press is swallowed before it
+reaches the app under the cursor (``recorder/input_shield.py``), so the overlay
+can be used to teach replay a region without dragging anything on screen.
 
 Coordinates: UIA/pyautogui report PHYSICAL pixels, but the app enables Qt
 high-DPI scaling (``NGUI/app.py`` ``AA_EnableHighDpiScaling``), so widgets are
@@ -53,6 +59,7 @@ logger = logging.getLogger(__name__)
 # it is also safe to draw right up to the click crop.
 _RETICLE = 48
 _MARGIN = 12
+_CHEAT_CLEAR = 48    # cursor distance at which the cheat sheet ducks away
 _DRAW_MS = 16          # GUI redraw + button-watch cadence
 _HIT_MIN_MOVE = 3      # px the cursor must move before a new UIA hit-test
 _HIT_IDLE_S = 0.03     # worker sleep between polls
@@ -64,10 +71,11 @@ _LABEL_QSS = (
     "padding: 1px 6px; border-radius: 3px; font: 11px monospace;"
 )
 # Template-crop preview: the exact region the click's replay template will be
-# cropped from.  Dashed + amber so it never reads as the element outline.
-_CROP_QSS = "background: transparent; border: 1px dashed #ffb020;"
+# cropped from.  Dashed so it still reads as a REGION (not an element), in the
+# same color the overlay encloses elements with - it is the same kind of mark.
+_CROP_QSS = "background: transparent; border: 1px dashed #00e0b8;"
 _CROP_LABEL_QSS = (
-    "background: #ffb020; color: #201400;"
+    "background: #00e0b8; color: #00201a;"
     "padding: 1px 6px; border-radius: 3px; font: 10px monospace;"
 )
 _CHEAT_QSS = (
@@ -80,6 +88,7 @@ _CHEAT_TEXT = (
     "RECORDING\n"
     "Drag > 10px         drag & drop\n"
     "Right Ctrl + move   move (hover)\n"
+    "Right Ctrl + drag   visual box crop\n"
     "Right Ctrl + click  visual match\n"
     "Alt + click         relative click\n"
     "Alt + drag          relative drag\n"
@@ -327,6 +336,9 @@ class RecordingOverlay(QWidget):
         # Callable returning True while the visual-match marker is held; set
         # by the app once the recorder exists (overlay is created first).
         self._visual_provider = None
+        # Callable returning the LIVE hand-drawn crop box (l, t, w, h) physical
+        # px, or None.  Set alongside _visual_provider.
+        self._crop_provider = None
 
         self._cheat = QLabel(self)
         self._cheat.setStyleSheet(_CHEAT_QSS)
@@ -382,6 +394,10 @@ class RecordingOverlay(QWidget):
     def set_visual_provider(self, provider) -> None:
         """Register a callable: True while the visual-match marker is held."""
         self._visual_provider = provider
+
+    def set_crop_provider(self, provider) -> None:
+        """Register a callable: the live right-Ctrl crop box, or None."""
+        self._crop_provider = provider
 
     def element_descriptor(self, x, y, timeout: float = 1.5):
         """UIA descriptor at (x, y) computed on the hit-test thread, or None.
@@ -512,25 +528,34 @@ class RecordingOverlay(QWidget):
             self.stop()
             return
 
-        # While a button is held, hide EVERYTHING: the replay template is
-        # captured on release, and any mark over it would ruin the match.
+        # While a button is held, hide EVERY mark: the replay template is
+        # captured across press -> release, and any mark over it would ruin the
+        # match.  EXCEPTION: the right-Ctrl drag-crop box - that box IS the
+        # template, and the frame it is cut from was grabbed before it appeared.
         if self._mouse_down.is_set():
             self._box.hide()
             self._label.hide()
-            self._crop.hide()
-            self._crop_label.hide()
             self._cheat.hide()
+            crop = self._live_crop()
+            if crop is None:
+                self._crop.hide()
+                self._crop_label.hide()
+            else:
+                left, top, width, height = crop
+                self._show_crop_rect(left, top, width, height,
+                                     caption=f"visual box {width}x{height}")
             return
 
         # Paused (the user is inside the shared browser): no desktop marks.
         if not self._active:
             return
 
-        if self._cheat.isHidden():
-            self._cheat.show()
-
         with self._hit_lock:
             res = self._hit
+        # The cheat sheet is pinned to the top-right corner - right over the
+        # user's work - so it ducks out of the way as soon as the cursor comes
+        # near it and returns once the cursor leaves.
+        self._cheat.setVisible(not self._cursor_near_cheat(res))
         if not res:
             self._box.hide()
             self._label.hide()
@@ -573,6 +598,22 @@ class RecordingOverlay(QWidget):
         return (int(round(l / dpr)), int(round(t / dpr)),
                 int(round(r / dpr)), int(round(b / dpr)))
 
+    def _cursor_near_cheat(self, res) -> bool:
+        """True when the cursor is close enough to the cheat sheet to hide it.
+
+        ``res`` carries the last polled cursor position in PHYSICAL pixels; the
+        widget is laid out in logical ones, so the same scale-and-offset the
+        marks use applies here (see ``_paint``).
+        """
+        x, y = (res or {}).get("x"), (res or {}).get("y")
+        if x is None or y is None:
+            return False
+        dpr = self._dpr or 1.0
+        near = QRect(self._cheat.geometry())
+        near.adjust(-_CHEAT_CLEAR, -_CHEAT_CLEAR, _CHEAT_CLEAR, _CHEAT_CLEAR)
+        return near.contains(int(round(x / dpr)) - self.x(),
+                             int(round(y / dpr)) - self.y())
+
     def _visual_marker(self) -> bool:
         """True while the recorder's visual-match marker is held."""
         provider = self._visual_provider
@@ -582,6 +623,43 @@ class RecordingOverlay(QWidget):
             return bool(provider())
         except Exception:
             return False
+
+    def _live_crop(self):
+        """The box being dragged right now as (l, t, w, h), or None."""
+        provider = self._crop_provider
+        if provider is None:
+            return None
+        try:
+            rect = provider()
+        except Exception:
+            return None
+        if not rect:
+            return None
+        try:
+            return tuple(int(v) for v in rect)
+        except Exception:
+            return None
+
+    def _show_crop_rect(self, left, top, width, height, caption='') -> None:
+        """Draw the dashed template box (physical px) with an optional caption."""
+        l, t, r, b = self._to_logical((left, top, left + width, top + height))
+        if r - l < 2 or b - t < 2:
+            self._crop.hide()
+            self._crop_label.hide()
+            return
+        self._crop.setGeometry(l - self.x(), t - self.y(), r - l, b - t)
+        self._crop.show()
+
+        if not caption:
+            self._crop_label.hide()
+            return
+        self._crop_label.setText(caption)
+        self._crop_label.adjustSize()
+        label_y = b - self.y() + 2
+        if label_y + self._crop_label.height() > self.height():
+            label_y = t - self.y() - self._crop_label.height() - 2
+        self._crop_label.move(max(0, l - self.x()), max(0, label_y))
+        self._crop_label.show()
 
     def _draw_crop(self, res) -> None:
         """Dashed preview of the region the click's replay template crops.
@@ -611,25 +689,10 @@ class RecordingOverlay(QWidget):
         element_rect = res["rect"] if res.get("element") else None
         left, top, width, height = click_crop_region(
             x, y, None if visual else element_rect)
-        l, t, r, b = self._to_logical((left, top, left + width, top + height))
-        if r - l < 2 or b - t < 2:
-            self._crop.hide()
-            self._crop_label.hide()
-            return
-        self._crop.setGeometry(l - self.x(), t - self.y(), r - l, b - t)
-        self._crop.show()
-
-        if not visual:
-            self._crop_label.hide()
-            return
         # Name the patch so the gesture is visible while it is held.
-        self._crop_label.setText(f"visual match {width}x{height}")
-        self._crop_label.adjustSize()
-        label_y = b - self.y() + 2
-        if label_y + self._crop_label.height() > self.height():
-            label_y = t - self.y() - self._crop_label.height() - 2
-        self._crop_label.move(max(0, l - self.x()), max(0, label_y))
-        self._crop_label.show()
+        self._show_crop_rect(left, top, width, height,
+                             caption=(f"visual match {width}x{height}"
+                                      if visual else ''))
 
 
 if __name__ == "__main__":

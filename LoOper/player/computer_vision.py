@@ -126,10 +126,25 @@ class TemplateMatching:
     @staticmethod
     def capture_screen():
         """
-        Capture screen using the fastest available method.
-        
+        Capture EVERY monitor, as one BGR image (see capture_screen_full).
+
         Returns:
             numpy.ndarray: Screen image in BGR format for OpenCV
+        """
+        return TemplateMatching.capture_screen_full()[0]
+
+    @staticmethod
+    def capture_screen_full():
+        """
+        Capture the whole virtual desktop: (image, origin_x, origin_y).
+
+        Every monitor is grabbed, so a template sitting on a secondary display
+        matches too - a single-monitor grab made visual conditionals blind to
+        anything outside the primary screen.  ``origin`` is the SCREEN position
+        of the image's top-left pixel (negative when a monitor sits left of or
+        above the primary), so ``screen_x = image_x + origin_x``.
+
+        Pixel space follows pyautogui, the space clicks use.
         """
         if _SANDBOX_AGENT_URL:
             try:
@@ -169,7 +184,7 @@ class TemplateMatching:
                         except Exception:
                             _np = None
                         if _np is None:
-                            return img
+                            return img, 0, 0
                         screen_np = _np.array(img)
                         # DPI-normalize to the agent's logical size (mirrors the
                         # host MSS path) so template-match coordinates land in
@@ -188,7 +203,7 @@ class TemplateMatching:
                             tries += 1
                             continue
                         _LAST_SANDBOX_HASH = h
-                        return screen_np[:, :, ::-1]
+                        return screen_np[:, :, ::-1], 0, 0
                     break
             except Exception as e:
                 logger.error(f"Sandbox capture_screen failed: {e}")
@@ -202,58 +217,94 @@ class TemplateMatching:
             pass
         if MSS_AVAILABLE:
             with mss.mss() as sct:
-                # Use primary monitor (index 1) to match pyautogui coordinate space.
-                # monitors[0] is the combined virtual screen which may have negative
-                # offsets on multi-monitor setups, causing coordinate mismatches.
-                monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-                screenshot = sct.grab(monitor)
+                # monitors[0] is the combined virtual desktop: grabbing it covers
+                # every display in ONE call.  The physical monitors follow it in
+                # EnumDisplayMonitors order, so index 1 is NOT necessarily the
+                # primary one (on a multi-monitor rig it can be a panel sitting
+                # left of the desktop, which used to be captured instead of the
+                # primary screen and made every conditional fail).
+                virtual = sct.monitors[0]
+                primary = None
+                for _m in sct.monitors[1:]:
+                    if int(_m.get("left", 0)) == 0 and int(_m.get("top", 0)) == 0:
+                        primary = _m   # primary display is anchored at virtual (0, 0)
+                        break
+                screenshot = sct.grab(virtual)
+                origin_x = int(virtual["left"])
+                origin_y = int(virtual["top"])
                 try:
                     import numpy as _np
                 except Exception:
                     _np = None
                 if _np is not None:
-                    screen_np = _np.array(screenshot)
-                    # ── Safety: Normalize to pyautogui.size() coordinate space ──
-                    # mss always captures at physical resolution, while
-                    # pyautogui.size() may return logical pixels if the process
-                    # is not DPI-aware (e.g., PyInstaller builds without the
-                    # dpi_aware_hook).  Rescaling ensures template-matching
-                    # coordinates are in the same space as pyautogui.click().
-                    norm_w, norm_h = pyautogui.size()
+                    screen_np = _np.array(screenshot)[:, :, :3]
+                    # ── Safety: Normalize to pyautogui coordinate space ──
+                    # mss captures at physical resolution, while pyautogui may
+                    # return logical pixels if the process is not DPI-aware
+                    # (e.g., PyInstaller builds without the dpi_aware_hook).
+                    # The scale is taken from the PRIMARY monitor (the only one
+                    # pyautogui reports) and applied to the whole canvas and the
+                    # origin, so template-match coordinates stay in the same
+                    # space as pyautogui.click().
+                    try:
+                        norm_w, norm_h = pyautogui.size()
+                        prim_w = int((primary or virtual)["width"])
+                        prim_h = int((primary or virtual)["height"])
+                    except Exception:
+                        norm_w = norm_h = prim_w = prim_h = 0
                     if (
-                        norm_w > 0 and norm_h > 0
-                        and (screen_np.shape[1] != norm_w or screen_np.shape[0] != norm_h)
+                        norm_w > 0 and norm_h > 0 and prim_w > 0 and prim_h > 0
+                        and (prim_w != norm_w or prim_h != norm_h)
                     ):
+                        scale_x = norm_w / float(prim_w)
+                        scale_y = norm_h / float(prim_h)
                         try:
                             import cv2 as _cv2
                             screen_np = _cv2.resize(
-                                screen_np, (norm_w, norm_h),
+                                screen_np,
+                                (max(1, int(round(screen_np.shape[1] * scale_x))),
+                                 max(1, int(round(screen_np.shape[0] * scale_y)))),
                                 interpolation=_cv2.INTER_AREA,
                             )
+                            origin_x = int(round(origin_x * scale_x))
+                            origin_y = int(round(origin_y * scale_y))
                             logger.debug(
-                                "[DPI] mss capture rescaled %dx%d → %dx%d",
-                                screenshot.size[0], screenshot.size[1],
-                                norm_w, norm_h,
+                                "[DPI] mss virtual capture rescaled x%.3g y%.3g",
+                                scale_x, scale_y,
                             )
                         except Exception:
                             pass
-                    return screen_np[:, :, :3]
+                    return screen_np, origin_x, origin_y
                 try:
                     from PIL import Image
                     img = Image.frombytes("RGB", screenshot.size, screenshot.bgra, "raw", "BGRX")
-                    return img
+                    return img, origin_x, origin_y
                 except Exception:
-                    return pyautogui.screenshot()
+                    pass   # fall through to the all-screens grab below
 
-        screen = pyautogui.screenshot()
+        # Fallbacks: keep every display in frame so secondary-monitor elements
+        # still match.
+        try:
+            import ctypes as _ctypes
+            _user32 = _ctypes.windll.user32
+            origin_x = int(_user32.GetSystemMetrics(76))   # SM_XVIRTUALSCREEN
+            origin_y = int(_user32.GetSystemMetrics(77))   # SM_YVIRTUALSCREEN
+        except Exception:
+            origin_x = origin_y = 0
+        try:
+            from PIL import ImageGrab
+            screen = ImageGrab.grab(all_screens=True)
+        except Exception:
+            screen = pyautogui.screenshot()
+            origin_x = origin_y = 0
         try:
             import numpy as _np
         except Exception:
             _np = None
         if _np is None:
-            return screen
+            return screen, origin_x, origin_y
         rgb = _np.array(screen.convert("RGB"))
-        return rgb[:, :, ::-1]
+        return rgb[:, :, ::-1], origin_x, origin_y
             
     @staticmethod
     def _debug_save_screenshot(screen_cv, prefix="cv_debug"):

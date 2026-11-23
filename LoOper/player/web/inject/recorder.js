@@ -47,10 +47,15 @@
   // "kind"): the click is stored with a selector that matches the whole set so
   // replay can click each match in order.  Insert is a NON-modifier key, so the
   // browser never applies Ctrl/Shift/Alt/Meta click semantics to the marked
-  // click.
+  // click.  The marked press also never LANDS on the page (see "mark barrier"
+  // below): a marked row is usually a link, and navigating away would destroy
+  // the chance to mark its sibling.
   var ENTITY_HOLD_CODE = 'Insert';
   var entityKeyHeld = false;
   var entityKeyUpTs = 0; // last Insert release - a marker tap just before a click still counts
+  // Set once a hold has DERIVED the row set: the set is complete, so a click
+  // landing after the release must stay a plain click (see entityMarkActive).
+  var entityPairDone = false;
 
   // Match on BOTH code and key: a numpad Insert reports code 'Numpad0' (with
   // key 'Insert' when NumLock is off), so a code-only test would miss it.
@@ -276,9 +281,11 @@
       beginHoverHold(e);
       return;
     }
-    // Insert is the repeating-element marker - never a key action.
+    // Insert is the repeating-element marker - never a key action.  A new hold
+    // starts a new marking gesture.
     if (isEntityKey(e)) {
       entityKeyHeld = true;
+      entityPairDone = false;
       return;
     }
     var t = composedTarget(e);
@@ -324,6 +331,83 @@
     evt.state = 'up';
     emit(evt);
   }, true);
+
+  // ---------------------------------------------------------- mark barrier
+  //
+  // A repeating row is usually a LINK: the marked press navigates away, the page
+  // (and its recorder) is gone and the SECOND mark can never land on a sibling -
+  // so no row set is ever defined.  While Insert is actually HELD the pointer is
+  // therefore a MARKING DEVICE, not a browser input: the press is recorded with
+  // the marker and then swallowed before the page sees it - no <a href> default,
+  // no framework click handlers, no focus change, no navigation.  The sequence
+  // is a bundle of independent actions, so marking must never depend on what the
+  // site does with a click.
+  //
+  // STRICT hold only: the post-release grace window still MARKS a real click, but
+  // it must never swallow one.  Gated on the recording session flag - the
+  // injected recorder outlives the recording, and a barrier left armed would
+  // make the page unclickable.
+  var BARRIER_TYPES = ['pointerdown', 'mousedown', 'mouseup', 'pointerup',
+                       'click', 'dblclick', 'auxclick', 'contextmenu', 'dragstart'];
+
+  function barrierHeld() {
+    return !!(entityKeyHeld || window.__wvpMarkerHeld) && overlayWanted();
+  }
+
+  function swallowEvent(e) {
+    try { if (e.preventDefault) e.preventDefault(); } catch (err) {}
+    try { if (e.stopImmediatePropagation) e.stopImmediatePropagation(); } catch (err) {}
+  }
+
+  // The press the barrier swallowed.  The browser still dispatches that press'
+  // `click`, and the marker may be released before the button is - the
+  // hand-off keeps that click from being recorded a second time.
+  var barrierPressEl = null;
+
+  function barrierConsumeClick(el) {
+    if (!barrierPressEl) return false;
+    for (var n = el; n && n.nodeType === 1; n = n.parentElement) {
+      if (n === barrierPressEl) { barrierPressEl = null; return true; }
+    }
+    return false;
+  }
+
+  // One marked click, emitted straight from pointerdown: nothing is pending
+  // against the page (there is no navigation to race), so the click fallback
+  // timer and the armed/retract machinery are bypassed entirely.
+  function barrierPress(e, t) {
+    flushKeyBuffer();
+    if (pendingPress) {
+      clearTimeout(pendingPress.timer);
+      pendingPress = null;
+    }
+    // A press that never reaches the page is never confirmed, so a pending
+    // armed click from an earlier press has nothing to dedupe against.
+    armedClick = null;
+    var evt = baseFields(e.button === 2 ? 'contextmenu' : 'click', nowTs(), t);
+    evt.button = e.button != null ? String(e.button) : '0';
+    evt.coordinates = { x: e.clientX, y: e.clientY };
+    evt.modifiers = modsOf(e);
+    markEntityIfHeld(evt, t);
+    emit(evt);
+  }
+
+  BARRIER_TYPES.forEach(function (type) {
+    window.addEventListener(type, function (e) {
+      if (!barrierHeld()) {
+        // A real, non-marking press ends the hand-off, so a later click on the
+        // same element is never mistaken for the swallowed one.
+        if (type === 'pointerdown') barrierPressEl = null;
+        return;
+      }
+      swallowEvent(e);
+      if (type !== 'pointerdown') return;
+      var t = composedTarget(e);
+      if (!t) return;
+      barrierPressEl = t;
+      barrierPress(e, t);
+    }, true);
+  });
 
   // ------------------------------------------------------ label forwarding
   //
@@ -383,6 +467,10 @@
         armedClick = null;
         return;
       }
+      // The mark barrier already recorded this press from pointerdown - the
+      // browser's own follow-up click is the same physical press, not a second
+      // action (the marker may be released before the button).
+      if (barrierConsumeClick(t)) return;
       var evt = baseFields(type, nowTs(), t);
       evt.button = e.button != null ? String(e.button) : '0';
       evt.coordinates = { x: e.clientX, y: e.clientY };
@@ -1313,6 +1401,10 @@
     // the OS hook (window.__wvpMarkerHeld) - the low-level hook sees Insert even
     // when the browser page never receives the key.
     if (entityKeyHeld || window.__wvpMarkerHeld) return true;
+    // The hold already DEFINED the row set, so it is complete: the clicks that
+    // follow the release navigate the site and must stay plain clicks, not a
+    // second repeating action guessed from the grace window.
+    if (entityPairDone) return false;
     var pageUp = (!window.__wvpMarkerHeld && typeof window.__wvpMarkerStamp === 'number')
       ? window.__wvpMarkerStamp : 0;
     var up = Math.max(entityKeyUpTs || 0, pageUp);
@@ -1339,6 +1431,7 @@
       if (pair) {
         pair.supersedes_ts = prev.ts;
         pair.supersedes_type = prev.type || 'click';
+        entityPairDone = true;
       }
     }
     // Surface the outcome in the recording log (recorder.py): a marker key that
@@ -1554,7 +1647,7 @@
       overlayCheat.textContent =
         'RECORDING\n' +
         'Right Ctrl + move   hover\n' +
-        'Insert + click      repeat per item\n' +
+        'Insert + click      mark row (click does not land)\n' +
         'ESC                 stop & save';
       root.appendChild(overlayCheat);
       raiseTopLayer(overlayCheat);
@@ -1657,6 +1750,14 @@
   window.__wvpFlush = function () {
     settleAndPersist();
     removeOverlay();
+    // Drop the marker state with the session: a held Insert at stop would
+    // otherwise leave the barrier armed (page unclickable) after recording.
+    entityKeyHeld = false;
+    entityKeyUpTs = 0;
+    markAnchor = null;
+    barrierPressEl = null;
+    window.__wvpMarkerHeld = false;
+    window.__wvpMarkerStamp = 0;
     // Clearing the gate IS part of the teardown: onOverlayMove (pointermove,
     // capture) re-creates the overlay whenever the gate is 'on', so a flush
     // that only removed the nodes would let the next mouse move bring them

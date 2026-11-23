@@ -18,6 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest  # noqa: E402
 from PyQt5.QtCore import QRect  # noqa: E402
+from PyQt5.QtGui import QColor  # noqa: E402
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QWidget  # noqa: E402
 
 from NGUI.widgets import ui_motion  # noqa: E402
@@ -238,4 +239,250 @@ def test_notch_capture_hide_stays_instant(app):
     n.hide_for_capture()
     assert n.isHidden() and n._capture_hidden
     assert n not in ui_motion._running          # nothing animating a capture hide
+    n.deleteLater()
+
+
+def test_agent_bar_hangs_off_the_pointer_on_any_screen():
+    """The bar hangs under the cursor arrow: centred, flips at edges, clamps."""
+    from NGUI.widgets.agent_notch import _EDGE, _TAIL, anchor_pos
+
+    size = (52, 52)
+    # a monitor LEFT of the primary (negative origin) is no special case
+    assert anchor_pos(size, (-1000, 400), QRect(-1920, 0, 1920, 1080)) \
+        == (-1000 - 26, 400 + _TAIL)
+    # bottom-right corner: flips above the pointer
+    assert anchor_pos(size, (1910, 1070), QRect(0, 0, 1920, 1080)) \
+        == (1920 - 52 - _EDGE, 1070 - 52 - _TAIL)
+    # an implausible pointer reading still lands fully inside the screen
+    x, y = anchor_pos(size, (5000, 5000), QRect(0, 0, 1920, 1080))
+    assert 0 <= x <= 1920 - 52 and 0 <= y <= 1080 - 52
+
+
+def test_selecting_another_agent_rethemes_bar_and_arrow(app):
+    """Switching agent must repaint the bar, its ball AND the cursor arrow -
+    the surfaces read the selection, nothing has to push it to them."""
+    from NGUI.main_window import MainWindow
+    from NGUI.widgets.agent_dot import AgentDot
+    from NGUI.widgets.agent_notch import AgentNotch
+    from NGUI.widgets.chain_avatar import chain_avatar_color
+
+    class _Graph:
+        slug = "alpha"
+
+        def workspace_slug(self):
+            return self.slug
+
+    class _Window:
+        pass
+
+    class _Overlay:
+        chain = ""
+
+        def current_chain_seed(self):
+            return self.chain
+
+    w = _Window()
+    w.graph_view = _Graph()
+    w._agent_overlay = _Overlay()
+    w._agent_notch = AgentNotch()
+    w._agent_dot = AgentDot()
+    w._agent_seed = lambda: MainWindow._agent_seed(w)
+
+    MainWindow._sync_agent_identity(w)
+    assert w._agent_notch._chain_seed == "alpha"
+    assert w._agent_dot._base_color().hue() == chain_avatar_color("alpha").hue()
+
+    # a selected COWORKER wins over the workspace it lives in
+    w._agent_overlay.chain = "jobsearch"
+    MainWindow._sync_agent_identity(w)
+    assert w._agent_notch._chain_seed == "jobsearch"
+    assert (w._agent_dot._base_color().hue()
+            == chain_avatar_color("jobsearch").hue())
+
+    # and the next coworker re-themes it again, inside the same workspace
+    w._agent_overlay.chain = "jobs"
+    MainWindow._sync_agent_identity(w)
+    assert w._agent_notch._chain_seed == "jobs"
+    assert (chain_avatar_color("jobsearch").hue()
+            != chain_avatar_color("jobs").hue())
+
+    w._agent_overlay.chain = ""          # no coworker picked: the workspace
+    w.graph_view.slug = "beta"
+    MainWindow._sync_agent_identity(w)
+    assert w._agent_notch._chain_seed == "beta"
+    assert w._agent_dot._base_color().hue() == chain_avatar_color("beta").hue()
+    w._agent_notch.deleteLater()
+    w._agent_dot.deleteLater()
+
+
+def test_the_arrow_wears_the_selected_agents_colour(app):
+    """Picking another agent re-themes the pointer; a live run still wins red."""
+    from NGUI.widgets.agent_dot import DOT_EXECUTE_COLOR, AgentDot
+
+    dot = AgentDot()
+    dot.set_accent("#ff8800")
+    assert dot._base_color().name() == "#ff8800"
+    dot.set_accent("#22cc55")
+    assert dot._base_color().name() == "#22cc55"
+    dot.set_execute_mode(True)
+    assert dot._base_color().name() == DOT_EXECUTE_COLOR
+    dot.set_execute_mode(False)
+    assert dot._base_color().name() == "#22cc55"   # back to the agent
+    dot.deleteLater()
+
+
+def test_the_cursor_arrow_wins_the_top_slot(app, monkeypatch):
+    """The bar must never end up above the arrow: one ranked sweep, not a
+    turn-taking contest between two keepers."""
+    from PyQt5.QtWidgets import QWidget
+
+    from NGUI.widgets import topmost
+
+    raised = []
+    bar, arrow = QWidget(), QWidget()
+    bar.show()
+    arrow.show()
+    monkeypatch.setattr(topmost, "_raise", raised.append)
+    monkeypatch.setattr(topmost, "_peers", {})
+    topmost.keep_on_top(bar)
+    topmost.keep_on_top(arrow, rank=topmost.CURSOR_RANK)
+
+    topmost.reassert(bar)            # the BAR's own keeper fires first
+    assert bar in raised and raised[-1] is arrow, "the arrow must end on top"
+
+    raised.clear()
+    topmost.reassert(arrow)          # and the arrow's keeper agrees
+    assert raised[-1] is arrow
+    bar.deleteLater()
+    arrow.deleteLater()
+
+
+def test_the_ball_rides_the_tail_of_the_cursor_arrow():
+    """Compact: the ball trails the arrow, opposite its heading."""
+    import math
+
+    from NGUI.widgets.agent_dot import ARROW_TAIL
+    from NGUI.widgets.agent_notch import orbit_pos
+
+    size = (44, 44)
+    area = QRect(0, 0, 1920, 1080)
+    # travelling RIGHT (heading 0): the ball trails LEFT of the pointer
+    x, y = orbit_pos(size, (500, 500), area, 0.0)
+    assert x + size[0] <= 500 - ARROW_TAIL      # clear of the arrow's own tail
+    assert abs((y + size[1] / 2) - 500) <= 1    # centred on the travel axis
+    # travelling LEFT: it trails to the RIGHT, the same distance out
+    x2, _ = orbit_pos(size, (500, 500), area, math.pi)
+    assert x2 > 500 and abs((500 - (x + size[0])) - (x2 - 500)) <= 1
+    # travelling DOWN: it trails straight UP
+    _, y3 = orbit_pos(size, (500, 500), area, math.pi / 2)
+    assert y3 + size[1] <= 500 - ARROW_TAIL
+    # and it never leaves the screen
+    x4, y4 = orbit_pos(size, (10, 1075), area, 0.0)
+    assert 0 <= x4 <= 1920 - 44 and 0 <= y4 <= 1080 - 44
+
+
+def test_agent_bar_wears_its_avatar_colour(app):
+    """Each agent themes the bar: fog + face in its own hue, red while a run
+    is live, back to the avatar hue when idle."""
+    from NGUI.widgets.agent_notch import BAR_ALPHA, AgentNotch, bar_fill
+    from NGUI.widgets.chain_avatar import chain_avatar_color
+
+    n = AgentNotch()
+    n.set_chain_avatar("researcher")
+    assert n._fog.color().hue() == chain_avatar_color("researcher").hue()
+    # ...and the FILL carries it too, not just the halo
+    fill = bar_fill(chain_avatar_color("researcher"))
+    assert fill.hue() == chain_avatar_color("researcher").hue()
+    assert fill.value() < 90 and fill.alpha() == BAR_ALPHA
+    assert f"rgba({fill.red()},{fill.green()},{fill.blue()}" in n._bar.styleSheet()
+
+    n.set_execute(True)
+    assert n._fog.color().name() == "#ef4444"    # state red overrides
+    red = bar_fill(QColor("#ef4444"))
+    assert f"rgba({red.red()},{red.green()},{red.blue()}" in n._bar.styleSheet()
+    n.set_chain_avatar("form_filler")
+    assert n._fog.color().name() == "#ef4444"    # still red while running
+
+    n.set_execute(False)
+    assert n._fog.color().hue() == chain_avatar_color("form_filler").hue()
+    assert (chain_avatar_color("researcher").hue()
+            != chain_avatar_color("form_filler").hue())
+    n.deleteLater()
+
+
+def test_the_bubble_is_a_bare_translucent_pattern(app):
+    """Compact: no ring, no disc - only the half-see-through noise."""
+    from PyQt5.QtGui import QImage
+
+    from NGUI.widgets.agent_notch import (BUBBLE_ALPHA, BUBBLE_AVATAR_PX,
+                                          AgentNotch)
+
+    def centre_alpha(widget):
+        img = widget._avatar.pixmap().toImage() \
+            .convertToFormat(QImage.Format_ARGB32)
+        px = BUBBLE_AVATAR_PX // 2
+        return (img.pixel(px, px) >> 24) & 0xFF
+
+    n = AgentNotch()
+    n.summon()
+    _pump(300)
+    solid = centre_alpha(n)
+
+    n.compact()
+    _pump(30)
+    qss = n._bar.styleSheet()
+    assert "background: transparent" in qss and "border: none" in qss
+    assert n._avatar.width() == BUBBLE_AVATAR_PX
+    faded = centre_alpha(n)
+    assert faded < solid and abs(faded / solid - BUBBLE_ALPHA) < 0.15
+
+    n.expand()
+    _pump(30)
+    assert "background-color" in n._bar.styleSheet()   # the bar keeps its fill
+    assert n._avatar.width() < BUBBLE_AVATAR_PX
+    assert centre_alpha(n) >= solid - 12
+    n.deleteLater()
+
+
+def test_the_avatar_animates_while_it_is_shown(app):
+    from NGUI.widgets.agent_notch import AVATAR_FRAME_MS, AgentNotch
+
+    n = AgentNotch()
+    n.summon()
+    _pump(300)
+    first = n._avatar.pixmap().toImage()
+    _pump(AVATAR_FRAME_MS * 3)
+    assert n._avatar.pixmap().toImage() != first, "the noise must breathe"
+    assert n._t > 0, "the noise runs on a wall clock, not a frame counter"
+    n.deleteLater()
+
+
+def test_agent_bar_morphs_between_the_bar_and_the_bubble(app):
+    """Compact/expand GLIDE between the two bodies instead of snapping size."""
+    from NGUI.widgets.agent_notch import (BUBBLE_PX, NOTCH_GLOW, NOTCH_WIDTH,
+                                          AgentNotch)
+
+    bar_w = NOTCH_WIDTH + 2 * NOTCH_GLOW
+    bubble_w = BUBBLE_PX + 2 * NOTCH_GLOW
+    n = AgentNotch()
+    n.summon()
+    _pump(400)
+    assert n.width() == bar_w
+
+    n.compact()
+    _pump(40)
+    mid = n.width()
+    _pump(400)
+    assert n.is_compact()
+    assert bubble_w < mid < bar_w, mid              # it travelled, not snapped
+    assert not n.isHidden() and n.width() == bubble_w
+    assert n._avatar.isVisible() and not n._input.isVisible()
+
+    n.expand()
+    _pump(40)
+    mid = n.width()
+    _pump(400)
+    assert not n.is_compact() and n._input.isVisible()
+    assert bubble_w < mid < bar_w, mid
+    assert n.width() == bar_w
     n.deleteLater()

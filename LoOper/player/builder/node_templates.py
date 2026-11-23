@@ -121,7 +121,8 @@ NODE_FIELDS = {
     "conditional": (
         "condition_type", "decision_criterion", "decision_evaluator",
         # desktop visual / OCR / wait payload: WHAT the check looks at
-        "image_path", "image_data", "threshold", "confidence", "timeout",
+        "image_path", "image_caption", "image_data", "threshold",
+        "confidence", "timeout",
         "wait_time", "max_attempts", "target_text", "ocr_text", "region",
         "case_sensitive", "target_x", "target_y", "target_w", "target_h",
         # a small model classifies what the prompt asks about
@@ -139,8 +140,12 @@ NODE_FIELDS = {
         "max_loops",
     ),
     "chain_import": (
-        "chain_file_path", "import_mode", "loop_count", "prefix", "enabled",
-        "description",
+        # The path has TWO spellings: a live node stores ``chain_file``, the
+        # chain FILE writes ``chain_file_path``.  Listing only the file one
+        # dropped the path from every live snapshot, so the canvas described
+        # every import as "imports nothing: no chain file is set".
+        "chain_file_path", "chain_file", "import_mode", "loop_count",
+        "prefix", "enabled", "description",
     ),
     "sequence": (
         "sequence_file", "description", "loop_count", "extra_delay",

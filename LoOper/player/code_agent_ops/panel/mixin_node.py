@@ -9,7 +9,7 @@ import os
 from PyQt5.QtWidgets import QMessageBox
 
 from NGUI.i18n import _
-from player.code_agent_ops.constants import MAIN_FILE
+from player.code_agent_ops.constants import MAIN_FILE, code_language
 from player.code_agent_ops.execution import _ModelRefreshWorker
 from player.code_agent_ops.parsing import (
     _effective_ctx_tokens,
@@ -21,6 +21,48 @@ logger = logging.getLogger(__name__)
 
 
 class NodeMixin(object):
+    # ------------------------------------------------------------------
+    # Language (Python in the app / JS in the shared browser)
+    # ------------------------------------------------------------------
+
+    def _language(self):
+        """'python' (default) or 'js' - the node's script language."""
+        return code_language(self._config)
+
+    def _sync_language_ui(self):
+        """Reflect the loaded node's language in the top-bar toggle."""
+        try:
+            index = 1 if self._language() == 'js' else 0
+            if self._lang_combo.currentIndex() != index:
+                self._lang_combo.blockSignals(True)
+                self._lang_combo.setCurrentIndex(index)
+                self._lang_combo.blockSignals(False)
+        except Exception:
+            pass
+
+    def _on_language_changed(self, index):
+        """Switch the node between Python (app) and JS (shared browser)."""
+        lang = 'js' if int(index) == 1 else 'python'
+        if self._language() == lang:
+            return
+        self._config['code_language'] = lang
+        if self._node is not None:
+            try:
+                self._node.set_property('code_language', lang)
+            except Exception as e:
+                logger.warning('Storing code_language failed: %s', e)
+        self._update_file_label()
+        if lang == 'js':
+            self._append_chat('info', _(
+                'WEB mode: this node now runs JavaScript inside the app\'s '
+                'shared browser - the same Chrome the web sequence nodes '
+                'drive, on the page they left open. The agent writes JS from '
+                'now on; ask it to port the script.'))
+        else:
+            self._append_chat('info', _(
+                'PYTHON mode: this node runs its script in the app again; '
+                'the agent writes Python from now on.'))
+
     # ------------------------------------------------------------------
     # Node binding + per-node agent sessions
     # ------------------------------------------------------------------
@@ -81,6 +123,7 @@ class NodeMixin(object):
 
         self._refresh_connected_inputs()
         self._sync_model_ui()
+        self._sync_language_ui()
         self._refresh_files()
         if prev_id != self._loaded_node_id:
             self._restore_incoming_session()
@@ -474,6 +517,8 @@ class NodeMixin(object):
                            else 'ollama')
             use_llamacpp = _engine == 'llamacpp'
             self._node.set_property('code', code)
+            self._node.set_property('code_language',
+                                    code_language(self._config))
             self._node.set_property(
                 'input_vars', json.dumps(self._collect_rows(self._in_rows)))
             self._node.set_property(

@@ -92,3 +92,33 @@ def test_from_file_reads_a_chain(tmp_path):
 
     path.write_text(json.dumps(DESCRIBED), encoding='utf-8')
     assert chain_brief.from_file(str(path)).startswith('Searches job boards')
+
+
+# ------------------------------------------- what a chain says it is FOR
+
+#: A chain import node is a chain used as one node, so its description is the
+#: imported chain's own purpose: ``what`` reads that sentence (its description,
+#: else the derived summary).  ``brief`` stays the topology line and is only
+#: the fallback for a chain that says nothing about itself.
+
+def test_what_reads_the_chains_own_description():
+    assert chain_brief.what(DESCRIBED) == \
+        'OLD HAND WRITTEN TEXT that no longer matches anything'
+
+
+def test_what_falls_back_to_the_derived_summary():
+    chain = dict(DESCRIBED)
+    chain.pop('description')
+    assert chain_brief.what(chain).startswith('Searches job boards')
+
+
+def test_what_is_empty_when_the_chain_says_nothing():
+    assert chain_brief.what(BARE) == ''
+    assert chain_brief.what({}) == ''
+    assert chain_brief.what(None) == ''
+
+
+def test_what_keeps_the_first_sentence_only():
+    chain = {'description': 'opens the task manager. Then it waits for ever.'}
+    assert chain_brief.what(chain) == 'opens the task manager.'
+

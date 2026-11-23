@@ -108,6 +108,12 @@ class SequenceExecutor:
         # had open (or the GUI browser): close_web_session must then leave it
         # running instead of quitting it.
         self._web_session_released = False
+        # Facts the PLAYER reads after a web sequence node ran: the extracted
+        # page items ({port name: value}) and whether the repeating-element set
+        # ran out (the 'entity_exhausted' branch verdict).  Reset per replay so
+        # a previous web node's values never leak into the next one.
+        self._web_page_data = {}
+        self._web_entity_exhausted = False
 
     def _get_expected_app_context_from_sequence(self, sequence_data):
         try:
@@ -1173,6 +1179,10 @@ enablecredsspsupport:i:1
             return False
 
         config = replay_config_from_item(item)
+        # Per-node facts: a previous web node in this chain must not leak its
+        # page data or its exhaustion verdict into this one.
+        self._web_page_data = {}
+        self._web_entity_exhausted = False
         # A repeating element (marked by holding Insert while clicking) turns the
         # node's loop into a cursor over the matching set: each pass clicks the
         # NEXT element of that kind instead of the recorded instance, so dynamic
@@ -1224,7 +1234,7 @@ enablecredsspsupport:i:1
                     return False
 
         # Capture the user-selected page data (toggled in the web sequence
-        # dialog) for the data-only ctx_out port.  ponytail: the item set is
+        # dialog) for the per-item data ports.  ponytail: the item set is
         # fixed here; a new toggle in web_sequence_dialogs.py needs one more
         # elif.  Capture failure degrades to {} — never fails the replay.
         self._web_page_data = {}
@@ -1244,9 +1254,11 @@ enablecredsspsupport:i:1
         except Exception:
             self._web_page_data = {}
 
-        # Repeating-element status is a replay fact, not a page item, so it is
-        # published even when the page capture above failed.  A code or LLM
-        # conditional downstream branches on it when the element set is done.
+        # Repeating-element status is a replay fact, not a page item: the
+        # player routes it to the node's 'entity_exhausted' BRANCH port (when
+        # that toggle is on) instead of the base 'output'.  The value stays in
+        # _web_page_data so the rendered LLM context still states it.
+        self._web_entity_exhausted = bool(entity_exhausted)
         if 'entity_exhausted' in (item.get('extract_items') or []):
             self._web_page_data['entity_exhausted'] = (
                 'true' if entity_exhausted else 'false'
@@ -1329,11 +1341,16 @@ enablecredsspsupport:i:1
             return driver
         if driver is not None:
             logger.warning("Shared web browser died mid-chain; relaunching")
+            # A DEAD session cannot be cleaned up by talking to it: its
+            # chromedriver still holds the stuck command, so quit() would
+            # wait out the read timeout and every later run would queue
+            # behind it (the run that "never starts").  Discarding kills the
+            # driver and the browser it drove instead.
             try:
-                from ..web.session import cleanup_session
-                cleanup_session(driver)
-            except Exception:
-                pass
+                from ..web.session import discard_workbench_session
+                discard_workbench_session(driver)
+            except Exception as exc:
+                logger.debug("Dead web session not discarded: %s", exc)
             self._web_session_driver = None
         chain_key = getattr(self, "web_chain_key", None)
         # A web orchestrator with the Headless toggle ON forces an invisible

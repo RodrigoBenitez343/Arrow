@@ -1,0 +1,16 @@
+{
+ "version": 1,
+ "slug": "cold-mail",
+ "name": "cold mail",
+ "agent": {
+  "name": "nick",
+  "avatar": 0,
+  "model": "llama-3.2-3b-instruct-q8_0.gguf",
+  "legacy_brain": "",
+  "policy": {
+   "max_steps": 6
+  }
+ },
+ "updated": "2026-11-21T22:57:50",
+ "created": "2026-11-12T19:23:24"
+}

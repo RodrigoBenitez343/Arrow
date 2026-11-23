@@ -80,6 +80,11 @@ class ConditionalNode(BaseNode):
         # Register properties without rendering inline input widgets
         self.create_property('condition_type', 'presence')
         self.create_property('image_path', '')
+        # What the attached image SHOWS, written once by the vision model when
+        # the author picks the image (AI/vision_caption.py).  The describer
+        # reads this instead of the file name, which is a timestamp
+        # ('trigger_1763....png') and says nothing about the check.
+        self.create_property('image_caption', '')
         self.create_property('image_data', '')
         self.create_property('confidence', '0.8')
         self.create_property('threshold', '0.8')
@@ -255,6 +260,7 @@ class ConditionalNode(BaseNode):
         # Update the text inputs to reflect the new data
         self.set_property('condition_type', condition_type)
         self.set_property('image_path', condition_data.get('image_path', ''))
+        self.set_property('image_caption', condition_data.get('image_caption', ''))
         self.set_property('image_data', condition_data.get('image_data', ''))
         self.set_property('confidence', str(condition_data.get('confidence', 0.8)))
         self.set_property('timeout', str(condition_data.get('timeout', 5.0)))

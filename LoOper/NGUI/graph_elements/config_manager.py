@@ -984,7 +984,17 @@ class ConfigManager:
             image_data = node.get_property("image_data") or ""
             if not image_data and image_path and os.path.exists(image_path):
                 try:
-                    from ...player.image_utils import read_image_to_base64
+                    # This module is imported both as LoOper.NGUI... and as
+                    # NGUI... (LoOper/ on sys.path), so `...player` climbs
+                    # beyond the top-level package in the latter case and the
+                    # image was never embedded into the chain JSON.
+                    try:
+                        from ...player.image_utils import read_image_to_base64
+                    except ImportError:
+                        try:
+                            from LoOper.player.image_utils import read_image_to_base64
+                        except ImportError:
+                            from player.image_utils import read_image_to_base64
                     b64 = read_image_to_base64(image_path)
                     if b64:
                         image_data = b64
@@ -995,6 +1005,10 @@ class ConfigManager:
             conditional_data = {
                 "condition_type": node.get_property("condition_type") or "presence",
                 "image_path": image_path,
+                # What the image SHOWS (vision caption).  Part of the check's
+                # identity, not bookkeeping: the describer reads it to name the
+                # target, and a new caption must invalidate the flow stamp.
+                "image_caption": str(node.get_property("image_caption") or ""),
                 "image_data": image_data,
                 "threshold": self._safe_get_float(node, "threshold", 0.8),
                 "wait_time": self._safe_get_float(node, "wait_time", 5),
@@ -1289,6 +1303,11 @@ class ConfigManager:
             code_data = {
                 "type": "code",
                 "code": config.get("code", ""),
+                # Script language is an EXECUTION property, not a studio-only
+                # one: without it in the chain file the runtime re-creates the
+                # node as Python and a WEB-mode script never reaches the
+                # shared browser.
+                "code_language": config.get("code_language") or "python",
                 "file_path": config.get("file_path", ""),
                 "execute_on_input": config.get("execute_on_input", True),
                 "output_variable": config.get("output_variable", "result"),
@@ -1876,13 +1895,20 @@ class ConfigManager:
                     node.set_property("loop_count", str(ws_data.get("loop_count", 1)))
                     node.set_property("extra_delay", str(ws_data.get("extra_delay", 1.0)))
                     node.set_property("repeat_mode", str(ws_data.get("repeat_mode", "count")))
-                    # Restore the ctx_out extraction toggles (page_text/url/… plus
-                    # the repeating-element status); without this the dialog
+                    # Restore the extraction toggles (page_text/url/… plus
+                    # the repeating-element branch); without this the dialog
                     # checkboxes silently reset to none on every chain reload.
                     node.set_property(
                         "extract_items",
                         json.dumps(ws_data.get("extract_items") or []),
                     )
+                    # A port exists only while its toggle is ON: rebuild them
+                    # BEFORE connections are restored, or the saved edges to
+                    # 'page_text'/'entity_exhausted' would be skipped as stale.
+                    try:
+                        node.update_output_ports()
+                    except Exception:
+                        pass
                     node.set_property(
                         "description", str(ws_data.get("description") or "")
                     )
@@ -1930,6 +1956,7 @@ class ConfigManager:
                     # Set properties
                     node.set_property("condition_type", condition_type)
                     node.set_property("image_path", cond_data.get("image_path", ""))
+                    node.set_property("image_caption", cond_data.get("image_caption", ""))
                     image_data = cond_data.get("image_data", "")
                     if image_data:
                         try:
@@ -2488,6 +2515,9 @@ class ConfigManager:
                 if node:
                     # Set properties
                     node.set_property("code", code_data.get("code", ""))
+                    node.set_property(
+                        "code_language", code_data.get("code_language") or "python"
+                    )
                     node.set_property("file_path", code_data.get("file_path", ""))
                     node.set_property(
                         "execute_on_input",

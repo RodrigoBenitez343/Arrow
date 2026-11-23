@@ -28,6 +28,23 @@ from NGUI.widgets import metrics_panel  # noqa: E402
 BULLET = ("- `{stamp}` **[INFO]** `player.execution` engine embed ready")
 
 
+def test_logs_dir_reads_the_writers_dir_not_file_path(monkeypatch):
+    """The inspector must read the same dir the writer writes to.
+
+    In the frozen build this module is imported as NGUI.dialogs.logs_dialog,
+    so the old ``from ...logging_setup`` relative import raised ImportError and
+    _logs_dir fell back to a __file__-derived path (_internal/logs, the
+    read-only bundle) instead of the real runtime\\logs dir.  Pin that
+    _logs_dir follows resolve_logs_dir even when __file__ points at a frozen
+    layout.
+    """
+    from logging_setup import resolve_logs_dir
+
+    frozen_file = r"C:\fake\arrow\_internal\NGUI\dialogs\logs_dialog.py"
+    monkeypatch.setattr(logs_dialog, "__file__", frozen_file)
+    assert logs_dialog._logs_dir() == resolve_logs_dir()
+
+
 # ------------------------------------------------------------- app_state ---
 
 def test_ui_flag_round_trip(tmp_path, monkeypatch):

@@ -8,6 +8,24 @@ android {
   compileSdk = 35
   ndkVersion = "27.2.12479018"
 
+  signingConfigs {
+    release {
+      // Release key from keystore.properties when present.  Android installs an
+      // update only when it is signed with the SAME key as the installed app,
+      // so this key is the app's signing authority - keep it out of git (the
+      // repo already ignores *.jks / *.keystore / keystore.properties).
+      def ks = file("keystore.properties")
+      if (ks.exists()) {
+        def props = new Properties()
+        ks.withInputStream { props.load(it) }
+        storeFile = file(props['storeFile'])
+        storePassword = props['storePassword']
+        keyAlias = props['keyAlias']
+        keyPassword = props['keyPassword']
+      }
+    }
+  }
+
   defaultConfig {
     applicationId = "to.looper.phone"
     // Raise to 33 if the bare-kit prebuild requires it.
@@ -31,6 +49,18 @@ android {
       // bare-kit prebuild => app/libs/bare-kit/{classes.jar,jni}
       // bare-link output  => app/src/main/addons/<abi>/lib*.so
       jniLibs.srcDirs = ["src/main/addons", "libs/bare-kit/jni"]
+    }
+  }
+
+  buildTypes {
+    release {
+      // Never ship an unsigned APK: an unsigned release cannot be installed or
+      // updated.  Use the release key when keystore.properties exists, else
+      // fall back to the debug key so the build is always installable.
+      signingConfig = (signingConfigs.release.storeFile != null
+          ? signingConfigs.release
+          : signingConfigs.debug)
+      minifyEnabled false
     }
   }
 }

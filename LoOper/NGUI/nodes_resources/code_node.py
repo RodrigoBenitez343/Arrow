@@ -64,6 +64,9 @@ class CodeNode(BaseNode):
         
         # Register properties
         self.create_property('code', '# Write your Python code here\n# input_data is available\n# result = ...')
+        # 'python' (default) or 'js': JS runs the script inside the app's
+        # shared browser page instead of the Python runtime.
+        self.create_property('code_language', 'python')
         self.create_property('file_path', '')
         self.create_property('execute_on_input', 'true')
         self.create_property('output_variable', 'result')
@@ -122,6 +125,7 @@ class CodeNode(BaseNode):
             project_files = {}
         return {
             'code': self.get_property('code'),
+            'code_language': self.get_property('code_language') or 'python',
             'file_path': self.get_property('file_path'),
             'execute_on_input': self.get_property('execute_on_input') == 'true',
             'output_variable': self.get_property('output_variable'),

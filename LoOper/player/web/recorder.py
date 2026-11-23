@@ -55,6 +55,7 @@ from .session import (
     release_workbench,
 )
 from .chrome_capture import ChromeKeyHook, ChromeMouseHook
+from ..execution_overlay_bus import bus as _exec_bus
 
 # Guarded so the package imports even without the web dependencies; the
 # driver factory (web/session.py) raises the authoritative error at use time.
@@ -1171,6 +1172,19 @@ def _install_global_esc_listener(stop_event: threading.Event):
         return None
 
 
+def _announce_recording(active: bool) -> None:
+    """Tell the app the browser is being RECORDED, so its arrow rides the pointer.
+
+    A web recording owns no desktop recording overlay, so the GUI's cursor poll
+    had nothing to go on and Chrome showed the bare OS pointer while a desktop
+    recording shows the app's arrow.  Best-effort: the bus is optional.
+    """
+    try:
+        _exec_bus.set_web_recording(active)
+    except Exception:
+        pass
+
+
 def record_web_session(
     output: Optional[str] = None,
     url: Optional[str] = None,
@@ -1318,6 +1332,7 @@ def record_web_session(
                 return
 
     try:
+        _announce_recording(True)
         _register_cdp_injection(driver, payload)
         if url:
             driver.get(url)
@@ -1468,6 +1483,7 @@ def record_web_session(
                 _signal_actions(flushed)
                 actions.extend(flushed)
     finally:
+        _announce_recording(False)
         if chrome_mouse_hook is not None:
             try:
                 chrome_mouse_hook.stop()

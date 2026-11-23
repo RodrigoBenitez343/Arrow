@@ -122,7 +122,20 @@ class ChainExecutor:
                     keep_web_browser=bool(keep_web_browser),
                 )
                 if chain_ok is False:
-                    logger.error("ChainExecutor: chain FAILED (node returned error): %s", chain_path)
+                    # Name WHY, not just that: the executor records the stall /
+                    # node-error reason, so the agent log points at the cause.
+                    _reason = ""
+                    try:
+                        _we = getattr(player, "workflow_executor", None)
+                        _le = getattr(_we, "llm_executor", None) if _we else None
+                        if _le is not None:
+                            _reason = str(_le.get_variable(
+                                "_chain_failure_reason") or "").strip()
+                    except Exception:
+                        pass
+                    logger.error(
+                        "ChainExecutor: chain FAILED (%s): %s",
+                        _reason or "node returned error", chain_path)
                 else:
                     logger.info("ChainExecutor: chain completed: %s", chain_path)
             finally:

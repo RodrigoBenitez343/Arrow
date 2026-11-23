@@ -64,7 +64,16 @@ HUES = ('#22D3EE', '#4A90E2', '#A78BFA', '#F59E0B', '#34D399', '#F472B6')
 #: node had not changed, so a better describer could never reach a chain that
 #: had already been described (measured: every check kept saying "the element it
 #: was picked for this check" after the checks learned to name their target).
-DERIVATION = 2
+#: 3: an image check names what the picture SHOWS (``image_caption``) instead of
+#:    the captured file, whose name is a timestamp (``trigger_1763....png``).
+#: 4: an import node reads the chain it runs — what that chain is FOR — instead
+#:    of its own file name and a count that contradicted itself.
+#: 5: a recorded click with no UIA name names the PICTURE it replays
+#:    (``image_caption``), instead of only a coordinate.
+#: 6: a live import node keeps its chain path (``chain_file``, the canvas
+#:    spelling) and a chain that says nothing about itself is described by what
+#:    its own steps do, instead of "imports nothing" / a node count.
+DERIVATION = 6
 
 #: A chain file's node lists -> the builder's short TYPE name.  ``acting`` keys
 #: on the type, so a chain can be described WITHOUT a canvas (an agent reload,
@@ -775,6 +784,7 @@ def _wiring(snapshot, node):
         for edge in outgoing:
             label = {_ports.BRANCH_TRUE: 'true → ',
                      _ports.BRANCH_FALSE: 'false → ',
+                     _ports.BRANCH_EXHAUSTED: 'exhausted → ',
                      _ports.LOOP_OUT: 'output (loop) → '}.get(edge.src_role, '')
             parts.append('%s%s' % (label, edge.dst_id))
         lines.append('hands execution to ' + ', '.join(parts))

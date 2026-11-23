@@ -62,6 +62,8 @@ class CodeOperationsMixin:
 
                 # Set properties
                 node.set_property('code', code)
+                node.set_property('code_language',
+                                  code_node_data.get('code_language') or 'python')
                 node.set_property('file_path', file_path)
                 node.set_property('execute_on_input', 'true' if execute_on_input else 'false')
                 node.set_property('output_variable', output_variable)

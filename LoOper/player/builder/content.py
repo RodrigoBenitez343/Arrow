@@ -113,8 +113,9 @@ _SLOTS = {
         Slot('label', 'Label', 'text', ('file', 'text'), 'what the result is called'),
     ),
     'code': (
-        Slot('code', 'Python source', 'text', ('file', 'text'),
-             'the script the code node runs'),
+        Slot('code', 'Source', 'text', ('file', 'text'),
+             'the script the code node runs: Python, or JavaScript when the '
+             'node is switched to web mode'),
     ),
     'conditional': (
         Slot('llm_prompt', 'LLM criterion', 'text', ('file', 'text'),

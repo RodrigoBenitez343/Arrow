@@ -2118,19 +2118,22 @@ def _ensure_llamacpp_engine(
         if model_capability is not None:
             LLAMACPP_ENGINE.capability = model_capability
 
-            # Safety: the projector belongs to a multimodal model that runs
-            # THROUGH the server.  Text models would crash on an n_embd
-            # mismatch, and grounding models (LocateAnything) run via
-            # llama-mtmd-cli with their own --mmproj - attaching it to the
-            # server doubled the memory footprint on every turn.
+            # The projector is kept on the engine for EVERY model type: the
+            # engine itself gates the server's --mmproj on
+            # cap.model_type == "multimodal" (see start_server), while
+            # generate_mtmd needs the path to pass its own --mmproj.  Clearing
+            # it here stripped --mmproj from the mtmd-cli run as well, so a
+            # grounding model (LocateAnything) answered with mtmd-cli's Usage
+            # text instead of a <box>, and the Handle node aborted with an
+            # empty response.
             if (model_capability.model_type != "multimodal"
                     and LLAMACPP_ENGINE.mmproj_path):
                 _api_logger.info(
-                    "Model type '%s' - not loading mmproj into the server: %s",
+                    "Model type '%s' - server will not load mmproj (mtmd-cli "
+                    "still passes it): %s",
                     model_capability.model_type,
                     LLAMACPP_ENGINE.mmproj_path,
                 )
-                LLAMACPP_ENGINE.mmproj_path = ""
 
     # Start server if not running.  Models whose engine preference is
     # llama-mtmd-cli (grounding models like LocateAnything, and LFM vision

@@ -125,6 +125,7 @@ def order_line(snapshot, order):
 def _branch(role):
     return {_ports.BRANCH_TRUE: ' (TRUE branch)',
             _ports.BRANCH_FALSE: ' (FALSE branch)',
+            _ports.BRANCH_EXHAUSTED: ' (element-set-exhausted branch)',
             _ports.LOOP_OUT: ' (loop-back output)'}.get(role, '')
 
 

@@ -970,6 +970,78 @@ class BuilderPanel(QWidget):
         from player.builder import snapshot as bsnapshot
         return bsnapshot.build(self.main_window.graph_view.graph_manager)
 
+    def _caption_pictures(self):
+        """Caption the pictures a chain's visual steps read, before describing.
+
+        Two kinds of step look at a picture and nothing else names it: a
+        conditional node holding a template (a captured trigger's file name is
+        a timestamp), and a recorded desktop click whose element has no UIA
+        name (the sentence could only give a coordinate).  The Describe button
+        re-describes EVERYTHING, so it is also the sweep that fills in the
+        captions older chains and recordings never had.  One vision run per
+        NEW picture: something that already carries a caption costs nothing,
+        so pressing Describe twice does not run the model twice.  Without a
+        vision model nothing is invented — the sentences stay honest instead
+        ("the captured screen region", "clicks at (x, y)").
+        """
+        try:
+            try:
+                from AI import vision_caption
+            except ImportError:
+                from LoOper.AI import vision_caption
+        except Exception as exc:
+            logger.warning('vision caption unavailable: %s', exc)
+            return 0
+        manager = getattr(self._graph_view(), 'graph_manager', None)
+        try:
+            nodes = list(manager.all_nodes())
+        except Exception:
+            return 0
+        from player.builder import artifacts as _artifacts
+        from player.builder import node_templates as _templates
+        pending = []
+        recordings = []
+        for node in nodes:
+            try:
+                kind = _templates.short_type(getattr(node, 'type_', ''))
+                if kind == 'conditional':
+                    if not str(node.get_property('image_path') or '').strip():
+                        continue
+                    if str(node.get_property('image_caption') or '').strip():
+                        continue
+                    pending.append(node)
+                elif kind == 'sequence':
+                    path = _artifacts.recording_path('sequence', {
+                        'sequence_file': node.get_property('sequence_file')})
+                    if path and path not in recordings:
+                        recordings.append(path)
+            except Exception:
+                continue
+        if not pending and not recordings:
+            return 0
+        counts = []
+        if pending:
+            counts.append(_('%d image check(s)') % len(pending))
+        if recordings:
+            counts.append(_('%d recording(s)') % len(recordings))
+        self._append('system', _(
+            'captioning %s with the vision model — one run per picture that '
+            'nothing else names') % _(' and ').join(counts))
+        from PyQt5.QtWidgets import QApplication
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        captioned = 0
+        try:
+            for node in pending:
+                if vision_caption.caption_node(node):
+                    captioned += 1
+                QApplication.processEvents()
+            for path in recordings:
+                captioned += vision_caption.caption_recording(path)
+                QApplication.processEvents()
+        finally:
+            QApplication.restoreOverrideCursor()
+        return captioned
+
     def _on_describe(self):
         """Re-describe the OPEN chain NOW, one connection at a time.
 
@@ -986,6 +1058,9 @@ class BuilderPanel(QWidget):
         self._stop_event.clear()
         self._reply_bubble = None
         self._reply_text = ''
+        # The model reads the canvas below, so a caption-less image check is
+        # named as a timestamp unless it is described first.
+        self._caption_pictures()
         self._append('system', _(
             'describing one connection at a time — a model call per wire, so '
             'this is slow on a small model and every wire still gets its own '
@@ -1057,6 +1132,10 @@ class BuilderPanel(QWidget):
         """
         getter = getattr(self._graph_view(), 'get_flow', None)
         stored = dict(getter() or {}) if callable(getter) else {}
+        # Same sweep as the Describe button: a caption-less image check gets
+        # one before its sentence is derived, so re-describing from the canvas
+        # alone also fixes the wording.
+        self._caption_pictures()
         from player.builder import flow as bflow
         stored, dropped = bflow.prune(self._snapshot(), stored)
         if dropped:

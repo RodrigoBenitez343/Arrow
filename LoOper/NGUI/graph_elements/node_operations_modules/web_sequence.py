@@ -179,6 +179,11 @@ class WebSequenceOperationsMixin:
                 node.set_property('extra_delay', str(props.get('extra_delay', 1.0)))
                 node.set_property('extract_items', json.dumps(props.get('extract_items', [])))
                 node.set_property('description', str(props.get('description', '') or ''))
+                # The toggles decide which output ports the node carries.
+                try:
+                    node.update_output_ports()
+                except Exception as exc:
+                    logger.warning(f"Failed to update web sequence ports: {exc}")
                 logger.info(f"Successfully edited Web Sequence node: {node.id}")
             else:
                 logger.debug("Web sequence dialog cancelled")

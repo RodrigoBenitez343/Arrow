@@ -520,8 +520,9 @@ class ConditionalMixin:
 
         def _capture_region():
             """Capture the screen region at the expected position."""
+            origin_x = origin_y = 0
             try:
-                screen = self.fallback_handler.template_matcher.capture_screen()
+                screen, origin_x, origin_y = self.fallback_handler.template_matcher.capture_screen_full()
             except Exception:
                 screen = None
             if screen is None:
@@ -553,9 +554,11 @@ class ConditionalMixin:
             except Exception:
                 return None
 
-            # Calculate region bounds centered on expected position
-            left = int(expected_x_i - (expected_w_i // 2))
-            top = int(expected_y_i - (expected_h_i // 2))
+            # Calculate region bounds centered on expected position.  The target
+            # is a SCREEN position while the capture covers the whole virtual
+            # desktop, which may start left of / above the primary display.
+            left = int(expected_x_i - (expected_w_i // 2)) - origin_x
+            top = int(expected_y_i - (expected_h_i // 2)) - origin_y
             right = int(left + expected_w_i)
             bottom = int(top + expected_h_i)
 
@@ -1333,6 +1336,11 @@ class ConditionalMixin:
             branch = 'output' if result else 'route'
         elif loop_type in ('while_present', 'while_absent', 'until_present', 'until_absent') and (seq_file or chain_file):
             branch = 'output'
+        elif str(node.get('type')) == 'web_sequence':
+            # A web sequence whose 'entity_exhausted' toggle is ON routes to
+            # that port once the repeating-element set is done, and to its
+            # base 'output' while elements are still left to click.
+            branch = 'entity_exhausted' if result else 'output'
         else:
             # Determine which branch to follow based on result
             branch = 'true' if result else 'false'
@@ -1435,12 +1443,15 @@ class ConditionalMixin:
                 nd = self.workflow_graph.get(nid, {})
                 conns = nd.get('connections', {}) or {}
 
-                # Execution ports ONLY.  Data ports (ctx_out, tools, query,
+                # Execution ports ONLY.  Data ports (page_text, tools, query,
                 # ctx_in, context-to-non-context) carry data, never branch
-                # membership.  'context' is followed only toward context-type
-                # targets (mirrors _get_output_connected_nodes) so a Context
-                # node fed via the LLM 'context' port is still reachable.
-                EXEC_PORTS = ('output', 'true', 'false', 'error', 'route')
+                # membership.  'entity_exhausted' is a web-sequence BRANCH port
+                # (execution), so a branch sweep must follow it.  'context' is
+                # followed only toward context-type targets (mirrors
+                # _get_output_connected_nodes) so a Context node fed via the
+                # LLM 'context' port is still reachable.
+                EXEC_PORTS = ('output', 'true', 'false', 'error', 'route',
+                              'entity_exhausted')
 
                 # Check for dict-style connections (e.g. {'output': [{'node_id': '...'}]})
                 if isinstance(conns, dict):

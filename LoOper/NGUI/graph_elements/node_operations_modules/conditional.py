@@ -31,6 +31,42 @@ def _parse_region(value):
     return None
 
 
+def _reconcile_image_caption(node, previous):
+    """Caption a visual check's image when it was newly attached.
+
+    The canvas sentence must name what the check looks for, and a captured
+    trigger is saved as ``trigger_<epoch_ms>.png`` — a timestamp that described
+    nothing.  The caption itself lives in ``AI/vision_caption.py`` (the same
+    call the Describe button makes for every image check without one); here it
+    runs while the author is still in the dialog, once per new image.
+    """
+    try:
+        try:
+            from AI import vision_caption
+        except ImportError:
+            from LoOper.AI import vision_caption
+        # One 450M vision run, ~3-5 s: show the wait cursor so the pause reads
+        # as work rather than a frozen dialog.
+        busy = False
+        try:
+            from PyQt5.QtCore import Qt
+            from PyQt5.QtWidgets import QApplication
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            busy = True
+        except Exception:
+            pass
+        try:
+            vision_caption.caption_node(node, previous_path=previous[0])
+        finally:
+            if busy:
+                try:
+                    QApplication.restoreOverrideCursor()
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.warning(f"Failed to caption conditional image: {e}")
+
+
 class ConditionalOperationsMixin:
     def add_conditional_node(self, pos=None):
         """Add a new conditional node."""
@@ -191,6 +227,12 @@ class ConditionalOperationsMixin:
                 # Get the configuration from the dialog
                 config = dialog.get_config()
 
+                # The image this check already had: a NEW one gets a caption
+                # once the branches below have stored it.
+                _prev_image = (
+                    str(node.get_property('image_path') or ''),
+                    str(node.get_property('image_caption') or ''))
+
                 # Description is node-level (branch-agnostic): what this check does.
                 try:
                     node.set_property('description', str(config.get('description') or ''))
@@ -331,6 +373,9 @@ class ConditionalOperationsMixin:
                     
                     loop_type = condition_data.get('type', 'while_present')
                     node.set_name(f'{loop_type.title()} Loop')
+
+                # Name the picture the check looks for (once per new image).
+                _reconcile_image_caption(node, _prev_image)
 
                 # Morph the node ports: file-loop conditionals expose a single
                 # 'output' port (loop continuation) instead of true/false branches.

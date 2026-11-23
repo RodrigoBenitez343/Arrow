@@ -16,6 +16,7 @@ Consumers:
 
 import logging
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -239,8 +240,29 @@ MODELS: List[dict] = [
 # Engine "utilities": normally bundled with the MSI, but verified (and, when a
 # direct URL exists, re-downloaded) by the worker so a stripped build still
 # heals.  Mirrors the download section of Arrow_setup.bat.
-_CFT_VER = "153.0.8010.48"
-_CFT_BASE = f"https://storage.googleapis.com/chrome-for-testing-public/{_CFT_VER}/win64"
+_CFT_VER = "157.0.8103.51"
+
+
+def _cft_version() -> str:
+    """Chrome-for-Testing version matching the Chrome bundled on this machine.
+
+    The browser and its chromedriver are a PAIR: a driver built for a different
+    Chrome refuses every session ("This version of ChromeDriver only supports
+    Chrome version N"), so the download URLs follow the Chrome that is actually
+    present (its stage marker) instead of this constant when it differs.
+    """
+    marker = os.path.join(_resolve_bin_dir(), "chrome", ".chrome-version")
+    try:
+        with open(marker, encoding="utf-8") as fh:
+            value = fh.read().strip()
+        if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", value):
+            return value
+    except Exception:
+        pass
+    return _CFT_VER
+
+
+_CFT_BASE = f"https://storage.googleapis.com/chrome-for-testing-public/{_cft_version()}/win64"
 
 UTILITIES: List[dict] = [
     {

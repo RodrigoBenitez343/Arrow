@@ -49,6 +49,25 @@ def main():
     app = QApplication(sys.argv)
     # Detect and set UI language from OS
     set_language_from_os()
+
+    # Peer auto-update: surface the background check's result on the GUI thread
+    # (the check itself was started in LoOper/main.py; this needs the QApplication
+    # to exist, so it lives here rather than in the worker).
+    try:
+        from updater_ui import start_update_poller
+        start_update_poller(app)
+    except Exception:
+        pass
+    # The updater is this app's child: the window closing is what stops it.
+    # atexit already covers a normal exit, but that runs late - while Qt is still
+    # alive the peer can still answer, flush its corestore and go, which is what
+    # keeps a leftover ArrowUpdater.exe from holding files an update has to
+    # replace.
+    try:
+        from updater import shutdown_seeder
+        app.aboutToQuit.connect(shutdown_seeder)
+    except Exception:
+        pass
     
     # Apply dark theme stylesheet (parity with the Arrow-online site palette)
     dark_stylesheet = f"""

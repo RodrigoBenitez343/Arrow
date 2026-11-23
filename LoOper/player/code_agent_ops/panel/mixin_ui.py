@@ -95,6 +95,18 @@ class UiMixin(object):
                        'temp': STEER_TEMP_BASE, 'steers': 0,
                        'maxtok': 1.0, 'tries': 0}
 
+        # ---- tool-driving agent (agent_tools.py) ----
+        # ``_tools_mode`` runs a request under the tool envelope: the model
+        # says what it tells the user AND which tools it calls (read/write/
+        # edit/terminal/run/ask), instead of the panel parsing a reply SHAPE.
+        # ``/classic`` switches back to the reply-shape templates, which stay
+        # intact - the mode only chooses which protocol the turn speaks.
+        self._tools_mode = True
+        self._tool_batch = None        # _ToolBatchWorker of the round running
+        self._laya_worker = None       # one Laya verdict (loop decisions)
+        self._prose_text = ''          # the prose turn Laya is routing
+        self._terminal_session = None  # the agent's interactive shell
+
         # ---- editor / IO ----
         self._in_rows = []
         self._out_rows = []
@@ -159,6 +171,20 @@ class UiMixin(object):
         title_col.addWidget(self._title_lbl)
         title_col.addWidget(self._sub_lbl)
         bar.addLayout(title_col, 1)
+
+        # Language: Python runs the node in the app; JS runs its script in the
+        # app's shared browser (the same Chrome every web sequence node drives).
+        self._lang_combo = QComboBox()
+        self._lang_combo.setObjectName('StudioSelect')
+        self._lang_combo.addItems(['Python', 'JS (browser)'])
+        self._lang_combo.setFixedHeight(26)
+        self._lang_combo.setFixedWidth(112)
+        self._lang_combo.setToolTip(_(
+            'Language of this node. Python executes in the app; JS executes '
+            'in the app\'s shared browser, on the page the web sequence '
+            'nodes drive.'))
+        self._lang_combo.currentIndexChanged.connect(self._on_language_changed)
+        bar.addWidget(self._lang_combo)
 
         self._engine_combo = QComboBox()
         try:

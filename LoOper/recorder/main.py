@@ -5,6 +5,7 @@
 from pynput import keyboard, mouse
 
 from .element_recorder import ElementRecorder
+from .input_shield import LeftClickShield
 
 
 def start_recording():
@@ -57,8 +58,14 @@ def start_recording():
     print("⏹ ESC to save and exit")
 
     # Start listeners
+    # The right-Ctrl box is a MARK: swallow its press at the hook (the app under
+    # the cursor must not be dragged) and hand it to on_click, since a swallow
+    # aborts pynput's own dispatch.
+    shield = LeftClickShield(recorder.visual_marker_active, on_click)
     mouse_listener = mouse.Listener(
-        on_click=on_click, on_scroll=on_scroll, on_move=on_move)
+        on_click=on_click, on_scroll=on_scroll, on_move=on_move,
+        **shield.listener_options())
+    shield.bind(mouse_listener)
     mouse_listener.start()
 
     keyboard_listener = keyboard.Listener(on_press=on_press, on_release=on_release)

@@ -99,6 +99,21 @@ def test_a_live_desktop_check_names_the_image_it_looks_for(qapp):
     assert 'the image "loading.png" is absent from the screen' in text, text
 
 
+def test_a_live_capture_reaches_the_sentence_with_its_caption(qapp):
+    """``image_caption`` must survive the snapshot, like every payload field.
+
+    A property the snapshot does not read is invisible to the live canvas, so
+    the check went on naming ``trigger_1763....png``.
+    """
+    text, props = _live(qapp, condition_type='presence',
+                        image_path=r'C:\shots\trigger_1763400000000.png',
+                        image_caption='blue Apply button')
+    assert props.get('image_caption') == 'blue Apply button', \
+        'the caption must survive the snapshot'
+    assert 'the image "blue Apply button" is on the screen' in text, text
+    assert 'trigger_' not in text, text
+
+
 def test_web_mode_wins_over_a_desktop_type_token(qapp):
     """The engine decides web mode from ``web_mode`` first; the description must
     agree, or a page check reads as a screen look-up for a picture."""
@@ -177,6 +192,27 @@ def test_every_desktop_spelling_names_its_target(kind, props, expect):
     text = say(condition_type=kind, **props)
     assert expect in text, '%s => %s' % (kind, text)
     assert '"%s"' % kind not in text, 'leaked the raw type token'
+
+
+def test_an_image_check_is_named_by_its_caption_not_its_file():
+    text = say(condition_type='presence',
+               image_path=r'C:\shots\trigger_1763400000000.png',
+               image_caption='blue Apply button')
+    assert 'the image "blue Apply button" is on the screen' in text, text
+    assert 'trigger_' not in text, text
+
+
+def test_a_captured_trigger_without_a_caption_never_shows_the_timestamp():
+    """The captured file name is a timestamp: a picture, but not a fact."""
+    text = say(condition_type='presence',
+               image_path=r'C:\shots\trigger_1763400000000.png')
+    assert 'trigger_' not in text, text
+    assert 'captured screen region' in text, text
+
+
+def test_a_hash_named_file_still_names_itself():
+    text = say(condition_type='absence', image_path=r'C:\pics\link.png')
+    assert 'the image "link.png" is absent from the screen' in text, text
 
 
 def test_a_check_with_nothing_set_says_the_settings_are_empty():

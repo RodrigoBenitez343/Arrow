@@ -32,12 +32,17 @@ const documentStub = {
   elementFromPoint: () => null,
 };
 
+let overlayGate = null;
 const windowStub = {
   self: null,
   top: null,
   addEventListener: addL,
   document: documentStub,
-  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  sessionStorage: {
+    getItem: (k) => (k === 'looper.web.overlay' ? overlayGate : null),
+    setItem: (k, v) => { if (k === 'looper.web.overlay') overlayGate = v; },
+    removeItem() {},
+  },
   innerWidth: 1440,
   innerHeight: 773,
   __wvpLoc: {
@@ -67,8 +72,11 @@ const src = fs.readFileSync(
 // Run the trusted local recorder source in this context (vm, not eval).
 require('vm').runInThisContext(src, { filename: 'recorder.js' });
 
+// A real event object honours stopImmediatePropagation(): the recorder's mark
+// barrier stops the gesture there, so the listeners registered after it must not
+// run (the page never sees the press).
 function fire(type, ev) {
-  (listeners[type] || []).forEach((fn) => fn(ev));
+  (listeners[type] || []).forEach((fn) => { if (!ev.__stopped) fn(ev); });
 }
 function events() {
   return windowStub.__webversionpw_events || [];
@@ -549,6 +557,74 @@ const swEnt = events().filter((e) => e.type === 'click' && e.entity).pop();
 const switchScopeOk =
   !!swEnt && swEnt.entity.selectors[0] === 'div#settings div[role="switch"]';
 
+// ---- Insert mark barrier: the marking press never reaches the page ------
+// Marking a row that is a LINK used to navigate away, so the second mark could
+// never land on a sibling and no row set was ever defined.  Held Insert turns
+// the pointer into a marking device: the press is recorded with the marker and
+// swallowed (default prevented, propagation stopped) before the page sees it.
+const pageSaw = [];
+['pointerdown', 'mousedown', 'mouseup', 'pointerup', 'click', 'dblclick',
+ 'auxclick', 'contextmenu', 'dragstart'].forEach((t) =>
+  addL(t, (ev) => { if (ev.__pageProbe) pageSaw.push(t); }));
+
+function probeEvent(type, extra) {
+  return Object.assign({
+    type,
+    __pageProbe: true,
+    preventDefault() { this.defaultPrevented = true; },
+    stopImmediatePropagation() { this.__stopped = true; },
+  }, extra);
+}
+
+const barList = makeEl('div', ['barlist'], {});
+barList.__structuralCss = 'div.barlist';
+const barRowOne = makeEl('a', ['brow'], { href: '/one' }, barList);
+const barRowTwo = makeEl('a', ['brow'], { href: '/two' }, barList);
+allEls.push(barList, barRowOne, barRowTwo);
+
+const barBase = events().length;
+const pageBase = pageSaw.length;
+overlayGate = 'on';  // the barrier only arms inside a recording session
+fire('keydown', { key: 'Insert', code: 'Insert' });
+const press1 = probeEvent('pointerdown', { button: 0, target: barRowOne,
+  clientX: 61, clientY: 61, composedPath: () => [barRowOne] });
+fire('pointerdown', press1);
+// The browser still dispatches the press' own click: it is the SAME press.
+const click1 = probeEvent('click', { button: 0, target: barRowOne,
+  clientX: 61, clientY: 61, composedPath: () => [barRowOne] });
+fire('click', click1);
+const press2 = probeEvent('pointerdown', { button: 0, target: barRowTwo,
+  clientX: 62, clientY: 62, composedPath: () => [barRowTwo] });
+fire('pointerdown', press2);
+fire('keyup', { key: 'Insert', code: 'Insert' });
+overlayGate = 'off';
+
+const barClicks = events().slice(barBase).filter((e) => e.type === 'click');
+const barPair = barClicks.filter((e) => e.entity && e.entity.supersedes_ts);
+const barrierOk =
+  barClicks.length === 2 &&                       // one per press, not doubled
+  barPair.length === 1 &&
+  barPair[0].entity.selector === 'div.barlist > a.brow' &&
+  press1.defaultPrevented === true &&
+  press2.defaultPrevented === true &&
+  click1.__stopped === true &&
+  pageSaw.length === pageBase;                    // the page saw none of it
+
+// Without Insert held the press lands normally (no barrier leak) - and it stays
+// a PLAIN click: the set is already defined, so the post-release grace window
+// must not turn the site's own navigation click into a second repeating action.
+overlayGate = 'on';
+const offBase = events().length;
+const click2 = probeEvent('click', { button: 0, target: barRowOne,
+  clientX: 63, clientY: 63, composedPath: () => [barRowOne] });
+fire('click', click2);
+const plainAfterPair = events().slice(offBase).filter((e) => e.type === 'click')[0];
+const barrierOffOk = click2.defaultPrevented !== true &&
+  !!plainAfterPair &&
+  !plainAfterPair.entity &&
+  pageSaw.length === pageBase + 1;
+overlayGate = 'off';
+
 const ok =
   afterPlain === 0 &&
   hovers.length === 1 &&
@@ -576,7 +652,9 @@ const ok =
   zeroBoxRowOk &&
   formScopeOk &&
   textOrderOk &&
-  switchScopeOk;
+  switchScopeOk &&
+  barrierOk &&
+  barrierOffOk;
 
 console.log(JSON.stringify({
   afterPlain,
@@ -609,6 +687,12 @@ console.log(JSON.stringify({
   formSelector: formEnt && formEnt.entity && formEnt.entity.selectors[0],
   textInputSelector: textEnt && textEnt.entity && textEnt.entity.selectors[0],
   switchSelector: swEnt && swEnt.entity && swEnt.entity.selectors[0],
+  barrierPresses: barClicks.length,
+  barrierSelector: barPair.length && barPair[0].entity.selector,
+  barrierPageSaw: pageSaw.length - pageBase,
+  barrierOk,
+  barrierOffOk,
+  plainAfterPairEntity: !!(plainAfterPair && plainAfterPair.entity),
   dragRetracted: dragRetractedOk,
   ok,
 }));

@@ -38,6 +38,9 @@ CLICK_JITTER_MIN = 5.0
 CLICK_JITTER_MAX = 10.0
 _JITTER_EDGE_MARGIN = 3
 
+# Typed-text preview for the execution overlay's status row (display only).
+_OVERLAY_TEXT_MAX = 40
+
 
 def _template_pixel_size(template):
     """(width, height) of a replay template (PIL image or file path), or None."""
@@ -958,6 +961,15 @@ class ActionHandlers:
                     except Exception as str_error:
                         logger.error(f"Failed to convert text to string: {str_error}")
                         return False
+
+                # Overlay only: the execution bubble shows WHAT is being typed.
+                # The preview rides in `extra`, not in the message, so the text
+                # never lands in automation.log (passwords are typed here too).
+                preview = " ".join(text.split())
+                if len(preview) > _OVERLAY_TEXT_MAX:
+                    preview = preview[:_OVERLAY_TEXT_MAX] + "…"
+                logger.debug("Typing text (overlay preview carries the text)",
+                             extra={"overlay": f'typing "{preview}"'})
 
                 agent_url = getattr(self.bot, 'sandbox_agent_url', None)
                 if agent_url:

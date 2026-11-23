@@ -310,8 +310,10 @@ class FilesRunMixin(object):
 
     def _update_file_label(self):
         if self._active_file == MAIN_FILE:
+            lang = 'JavaScript (shared browser)' if self._language() == 'js' \
+                else 'Python'
             self._file_lbl.setText(
-                MAIN_FILE + '  \u2014  ' +
+                MAIN_FILE + '  \u2014  ' + lang + '  \u00b7  ' +
                 _('main (saved to node on agent apply / save)'))
         else:
             self._file_lbl.setText(self._active_file)

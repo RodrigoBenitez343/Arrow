@@ -78,3 +78,74 @@ if (core) {
     }
   }
 }
+
+// -- Peer auto-update -------------------------------------------------------
+// Runs independently of the host connection: the phone updates its own APK
+// from the release channel (the same channel the desktop updater uses).  A
+// failure here is logged, never fatal to the connect flow above.
+
+const path = require('path') // bare-path
+
+let updateConfig = null
+try {
+  updateConfig = require('./update-config.json')
+} catch (_) {
+  updateConfig = null
+}
+
+function updateRoot () {
+  // The native shell passes the app's filesDir as an absolute path; bare-fs
+  // does not resolve relative paths, so this is the write target on Android.
+  for (const a of argv()) {
+    const m = /^--update-root=(.+)$/.exec(a)
+    if (m && m[1]) return path.join(m[1], 'arrow-update')
+  }
+  try {
+    if (typeof Bare !== 'undefined' && typeof Bare.cwd === 'function') {
+      return path.join(Bare.cwd(), 'arrow-update')
+    }
+    if (typeof process !== 'undefined' && typeof process.cwd === 'function') {
+      return path.join(process.cwd(), 'arrow-update')
+    }
+  } catch (_) {}
+  return 'arrow-update'
+}
+
+async function runUpdate () {
+  if (!updateConfig || !updateConfig.driveKey || !updateConfig.signer) {
+    emit({ type: 'update', status: 'disabled', msg: 'no channel descriptor' })
+    return
+  }
+  let UpdateChecker = null
+  try {
+    UpdateChecker = require('./update').UpdateChecker
+  } catch (err) {
+    emit({ type: 'update', status: 'error', msg: 'update module failed to load: ' + String((err && err.message) || err) })
+    return
+  }
+  const checker = new UpdateChecker({
+    root: updateRoot(),
+    driveKey: updateConfig.driveKey,
+    signer: updateConfig.signer,
+    platform: 'android',
+    arch: 'arm64'
+  })
+  try {
+    await checker.open()
+    const info = await checker.check(updateConfig.version || '0.0.0')
+    if (info.status === 'available') {
+      const dest = path.join(updateRoot(), 'update.apk')
+      const file = await checker.download(info, dest)
+      emit({ type: 'update', status: 'available', version: info.version })
+      emit({ type: 'install', version: info.version, path: file.path })
+    } else {
+      emit({ type: 'update', status: info.status, version: info.version, error: info.error || '' })
+    }
+  } catch (err) {
+    emit({ type: 'update', status: 'error', msg: String((err && err.message) || err) })
+  } finally {
+    try { await checker.close() } catch (_) {}
+  }
+}
+
+runUpdate().catch(() => {})

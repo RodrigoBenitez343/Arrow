@@ -14,6 +14,7 @@ from ..constants import (DARK_GREY, MEDIUM_GREY, LIGHT_GREY, TEXT_COLOR, TEXT_SE
                          DIALOG_SHADOW_MARGIN)
 import os
 
+from ..i18n import _
 from ..icons import tabler_qicon
 from ..widgets.ui_motion import morph_window
 
@@ -328,14 +329,65 @@ class HoverHelp(QWidget):
         self._panel.hide()
 
 
+def _panel_qss(radius):
+    """The frameless panel's frame: rounded and hairline-bordered normally,
+    square and borderless while the dialog fills the screen."""
+    border = 0 if radius <= 0 else 1
+    return f"""
+        #ModernDialogContainer {{
+            background-color: {DARK_GREY};
+            border: {border}px solid {HAIRLINE};
+            border-radius: {radius}px;
+        }}
+    """
+
+
+def _title_bar_qss(radius):
+    """The title bar, its top corners following the panel's radius."""
+    return f"""
+        QWidget {{
+            background-color: {DARK_GREY};
+            border-top-left-radius: {max(0, radius - 1)}px;  /* Match container radius minus border */
+            border-top-right-radius: {max(0, radius - 1)}px;
+            border-bottom: 1px solid {HAIRLINE};
+        }}
+    """
+
+
+def _title_icon_qss(hover_bg="rgba(255, 255, 255, 0.10)", hover_color=None):
+    """A 30px round title-bar icon button (maximize / close)."""
+    return f"""
+        QPushButton {{
+            color: {TEXT_COLOR};
+            background: transparent;
+            border: none;
+            border-radius: 15px; /* Half of 30px size */
+            font-size: 14px;
+            padding: 0px;
+            margin: 0px;
+            min-width: 30px;
+            max-width: 30px;
+            min-height: 30px;
+            max-height: 30px;
+        }}
+        QPushButton:hover {{
+            background-color: {hover_bg};
+            color: {hover_color or TEXT_COLOR};
+        }}
+    """
+
+
 class ModernDialog(QDialog):
-    def __init__(self, parent=None, title="Dialog", help_topic="general", show_help_button=True):
+    def __init__(self, parent=None, title="Dialog", help_topic="general",
+                 show_help_button=True, maximizable=False):
         super().__init__(parent)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.help_topic = help_topic
         # Green hover-help picker; None while it is closed.
         self._help_overlay = None
+        # Geometry from before the maximize, or None while not maximized.
+        self._saved_geometry = None
         
         # Initialize drag position
         self.old_pos = None
@@ -350,13 +402,7 @@ class ModernDialog(QDialog):
         # Container widget (the actual visible window)
         self.container = QWidget()
         self.container.setObjectName("ModernDialogContainer")
-        self.container.setStyleSheet(f"""
-            #ModernDialogContainer {{
-                background-color: {DARK_GREY};
-                border: 1px solid {HAIRLINE};
-                border-radius: {RADIUS_LG}px;
-            }}
-        """)
+        self.container.setStyleSheet(_panel_qss(RADIUS_LG))
         
         # Soft cyan degrade under the panel (the same float treatment as the
         # graph's floating bars), so the dialog reads as lifted off the desktop.
@@ -366,6 +412,7 @@ class ModernDialog(QDialog):
         _shadow_color = QColor(ACCENT_COLOR)
         _shadow_color.setAlpha(FLOAT_SHADOW_ALPHA)
         shadow.setColor(_shadow_color)
+        self._shadow = shadow
         self.container.setGraphicsEffect(shadow)
         
         self.root_layout.addWidget(self.container)
@@ -379,14 +426,7 @@ class ModernDialog(QDialog):
         # Title bar
         self.title_bar = QWidget()
         self.title_bar.setFixedHeight(40)
-        self.title_bar.setStyleSheet(f"""
-            QWidget {{
-                background-color: {DARK_GREY};
-                border-top-left-radius: {RADIUS_LG - 1}px;  /* Match container radius minus border */
-                border-top-right-radius: {RADIUS_LG - 1}px;
-                border-bottom: 1px solid {HAIRLINE};
-            }}
-        """)
+        self.title_bar.setStyleSheet(_title_bar_qss(RADIUS_LG))
         
         title_layout = QHBoxLayout(self.title_bar)
         title_layout.setContentsMargins(15, 0, 15, 0) # Increased right margin to avoid corner clip
@@ -439,6 +479,24 @@ class ModernDialog(QDialog):
         self._help_esc.setContext(Qt.WidgetWithChildrenShortcut)
         self._help_esc.activated.connect(self.close_help)
         self._help_esc.setEnabled(False)
+
+        # Maximize / restore, next to the ✕.  A frameless dialog gets no
+        # system maximize, so this button (and a title-bar double-click) sets
+        # the rect itself - see toggle_maximized().
+        self.max_btn = None
+        if maximizable:
+            self.max_btn = QPushButton()
+            self.max_btn.setIcon(tabler_qicon("MAXIMIZE", 16))
+            self.max_btn.setIconSize(QSize(16, 16))
+            self.max_btn.setFixedSize(30, 30)
+            self.max_btn.setCursor(Qt.PointingHandCursor)
+            self.max_btn.setToolTip(_("Maximize / Restore"))
+            # Same default-button trap as the ✕: it must never take Enter.
+            self.max_btn.setAutoDefault(False)
+            self.max_btn.setFocusPolicy(Qt.NoFocus)
+            self.max_btn.setStyleSheet(_title_icon_qss())
+            # clicked(bool) must not be read as "restore": drop the argument.
+            self.max_btn.clicked.connect(lambda: self.toggle_maximized())
         
         self.close_btn = QPushButton()
         self.close_btn.setIcon(tabler_qicon("X", 16))
@@ -454,31 +512,15 @@ class ModernDialog(QDialog):
         self.close_btn.setFocusPolicy(Qt.NoFocus)
         # Ensure button stays on top and doesn't get clipped
         self.close_btn.raise_() 
-        self.close_btn.setStyleSheet(f"""
-            QPushButton {{
-                color: {TEXT_COLOR};
-                background: transparent;
-                border: none;
-                border-radius: 15px; /* Half of 30px size */
-                font-size: 14px;
-                padding: 0px;
-                margin: 0px;
-                min-width: 30px;
-                max-width: 30px;
-                min-height: 30px;
-                max-height: 30px;
-            }}
-            QPushButton:hover {{
-                background-color: rgba(255, 255, 255, 0.10);
-                color: {TEXT_COLOR};
-            }}
-        """)
+        self.close_btn.setStyleSheet(_title_icon_qss())
         self.close_btn.clicked.connect(self.reject)
         
         title_layout.addWidget(self.title_label)
         title_layout.addStretch()
         if self.help_btn is not None:
             title_layout.addWidget(self.help_btn, 0, Qt.AlignVCenter)
+        if self.max_btn is not None:
+            title_layout.addWidget(self.max_btn, 0, Qt.AlignVCenter)
         title_layout.addWidget(self.close_btn, 0, Qt.AlignVCenter) # Explicitly center vertically
         
         self.container_layout.addWidget(self.title_bar)
@@ -767,6 +809,10 @@ class ModernDialog(QDialog):
             avail = self._available_geometry()
             if avail is None:
                 return
+            if self.is_maximized_panel():
+                # A re-show must not shrink a maximized panel to 92 %.
+                self.setGeometry(avail)
+                return
             max_w = max(320, int(avail.width() * 0.92))
             max_h = max(240, int(avail.height() * 0.92))
             # Allow shrinking below the design minimum on small screens.
@@ -813,16 +859,77 @@ class ModernDialog(QDialog):
         except Exception:
             pass
 
+    # ------------------------------------------------- maximize / restore
+
+    def is_maximized_panel(self):
+        """True while the dialog fills the screen (its own maximize, not the
+        window manager's - a frameless window never gets one)."""
+        return self._saved_geometry is not None
+
+    def toggle_maximized(self, on=None):
+        """Fill the available screen, or go back to the rect from before.
+
+        *on* forces the target state (None toggles).  While maximized the
+        transparent shadow margin is folded away and the panel corners are
+        squared, so the panel really reaches the screen edges instead of
+        floating 24 px inside them.  Returns True when now maximized.
+        """
+        want = (self._saved_geometry is None) if on is None else bool(on)
+        if want and self._saved_geometry is None:
+            self._saved_geometry = QRect(self.geometry())
+            avail = self._available_geometry()
+            if avail is not None:
+                self.setGeometry(avail)
+        elif not want and self._saved_geometry is not None:
+            saved, self._saved_geometry = self._saved_geometry, None
+            self.setGeometry(saved)
+        self._sync_panel_frame()
+        return self._saved_geometry is not None
+
+    def _sync_panel_frame(self):
+        """Margins / corners / icon for the current maximize state."""
+        maximized = self._saved_geometry is not None
+        margin = 0 if maximized else DIALOG_SHADOW_MARGIN
+        self.root_layout.setContentsMargins(margin, margin, margin, margin)
+        radius = 0 if maximized else RADIUS_LG
+        self.container.setStyleSheet(_panel_qss(radius))
+        self.title_bar.setStyleSheet(_title_bar_qss(radius))
+        # A full-screen panel is sized by the screen, not by the grip.
+        try:
+            self.size_grip.setVisible(not maximized)
+        except Exception:
+            pass
+        # A full-screen drop shadow costs a full-screen blur per repaint.
+        try:
+            self._shadow.setEnabled(not maximized)
+        except Exception:
+            pass
+        if self.max_btn is not None:
+            self.max_btn.setIcon(tabler_qicon(
+                "RESTORE" if maximized else "MAXIMIZE", 16))
+            self.max_btn.setToolTip(
+                _("Restore") if maximized else _("Maximize"))
+
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.LeftButton and not self.is_maximized_panel():
             # Map event pos to title bar coordinates
             title_bar_pos = self.title_bar.mapFrom(self, event.pos())
             if self.title_bar.rect().contains(title_bar_pos):
                 self.old_pos = event.globalPos()
         super().mousePressEvent(event)
 
+    def mouseDoubleClickEvent(self, event):
+        """Double-clicking the title bar maximizes / restores."""
+        if (event.button() == Qt.LeftButton and self.max_btn is not None
+                and self.title_bar.rect().contains(
+                    self.title_bar.mapFrom(self, event.pos()))):
+            self.old_pos = None
+            self.toggle_maximized()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mouseMoveEvent(self, event):
-        if self.old_pos:
+        if self.old_pos and not self.is_maximized_panel():
             delta = event.globalPos() - self.old_pos
             self.move(self.pos() + delta)
             self.old_pos = event.globalPos()

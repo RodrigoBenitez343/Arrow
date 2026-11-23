@@ -11,6 +11,11 @@ transparent one while the arrow is up, and restored whenever it hides, at
 exit, and once at start-up (so a previous crash cannot leave a cursorless
 user).
 
+The arrow turns its TIP into the direction the pointer is travelling, so it
+reads like a real pointer riding the motion instead of a sticker glued in one
+orientation - the same rule the in-page web cursor follows
+(``player/web/inject/exec_overlay.js``).
+
 The overlay is transparent for input: it sits exactly under the OS cursor and
 must never swallow a click (recording and replay drive real mouse input).
 Because it lives at the click point it also blanks itself for every screen read
@@ -24,24 +29,37 @@ ponytail: a single small polygon repainted at ~60 fps; stop repainting
 
 import atexit
 import logging
+import math
 import time
 
 from PyQt5.QtCore import QPointF, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import (QBrush, QColor, QLinearGradient, QPainter, QPen,
                          QPolygonF, QCursor)
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtWidgets import QApplication, QWidget
 
 from ..constants import ACCENT_COLOR
-from .mitosis_loader import MitosisLoader
+from . import topmost
 
 logger = logging.getLogger(__name__)
 
-ARROW_W = 28
-ARROW_H = 28
-ARROW_TIP = (3.0, 3.0)   # hotspot: the arrow point, aligned to the cursor
+# The arrow is ROTATED about its tip, so the window has to hold the head in
+# ANY orientation: the farthest point is 23.3 px from the tip, plus the halo's
+# half-width - hence a square box with the tip in its centre.
+ARROW_RADIUS = 27
+ARROW_W = ARROW_RADIUS * 2
+ARROW_H = ARROW_RADIUS * 2
+ARROW_TIP = (float(ARROW_RADIUS), float(ARROW_RADIUS))  # hotspot, centred
 POLL_INTERVAL = 16       # ms (~60 fps tracking)
 _CAPTURE_HIDE_S = 0.3    # stay blank this long after a screen read
-THINK_BOX = 72           # the node animation that stands in for the cursor
+
+# The head, as drawn, points UP-LEFT; every other orientation is a travel
+# heading applied as a rotation about the tip (identical maths to the in-page
+# web cursor, so a desktop and a web run show the same cursor).
+HEADING_BASE = -math.pi * 3 / 4   # orientation of the drawn polygon
+HEADING_EASE = 0.30               # per poll: follows the motion, never snaps
+HEADING_DECAY = 0.65              # velocity memory: one poll is not the travel
+HEADING_MAX_STEP = math.radians(12)   # hard cap on ONE frame's turn
+HEADING_MIN_PX = 0.6              # below this a poll is noise, not movement
 
 # Execution-state colours
 DOT_EXECUTE_COLOR = "#ef4444"   # red while a chain is running
@@ -53,12 +71,20 @@ DOT_IDLE_COLOR = ACCENT_COLOR    # teal otherwise
 _ARROW = [(0.0, 0.0), (21.0, 10.0), (12.0, 12.0), (10.0, 21.0)]
 _ARROW_SCALE = 1.0
 
+# Tip -> the pointed end of the body.  The agent ball rides out there, so it is
+# how far the ball's edge sits from the pointer when it trails the arrow.
+ARROW_TAIL = math.hypot(_ARROW[1][0], _ARROW[1][1])
+
+
+def _local_points():
+    """Arrowhead polygon in LOCAL space: tip at the origin, head up-left."""
+    return [QPointF(x * _ARROW_SCALE, y * _ARROW_SCALE) for (x, y) in _ARROW]
+
 
 def _arrow_points():
-    """Arrowhead polygon with its tip at ARROW_TIP."""
+    """Arrowhead polygon with its tip at ARROW_TIP (unrotated, widget space)."""
     tipx, tipy = ARROW_TIP
-    return [QPointF(x * _ARROW_SCALE + tipx, y * _ARROW_SCALE + tipy)
-            for (x, y) in _ARROW]
+    return [QPointF(x.x() + tipx, x.y() + tipy) for x in _local_points()]
 
 
 # ── OS pointer blanking (platform gate: Win32 cursors, X11 XFixes) ───
@@ -150,11 +176,23 @@ class AgentDot(QWidget):
         self._timer.setInterval(POLL_INTERVAL)
         self._timer.timeout.connect(self._follow_mouse)
 
+        # WindowStaysOnTopHint only puts us IN the topmost band; a popup, a
+        # modal or another app's topmost window can still land above the arrow.
+        # This takes the top slot back while the arrow is up - at the highest
+        # rank, so the arrow always ends above the agent bar it drags.
+        self._top_timer = topmost.keep_on_top(self, rank=topmost.CURSOR_RANK)
+
         # ponytail: simple bool flag for execute vs idle appearance
         self._execute_mode = False
-        # Thinking: the cursor IS the node animation.  Acting: the arrow.
-        self._thinking = False
-        self._loader = None
+        # The SELECTED agent's colour for the idle arrow: selecting another
+        # coworker/workspace re-themes the pointer with it (red still wins).
+        self._idle_color = QColor(DOT_IDLE_COLOR)
+        # Where the head currently points, and where the pointer was last seen:
+        # the poll diffs those two to turn the arrow into its own motion.
+        self._heading = HEADING_BASE
+        self._last_pos = None
+        # Smoothed travel vector: the direction the pointer HAS been going.
+        self._vel = (0.0, 0.0)
         # While set, the arrow stays blank (a recording button is held).
         self._suppress_event = None
         # Blank until this timestamp (a screen read is in flight).
@@ -172,65 +210,93 @@ class AgentDot(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        # Fresh run, fresh heading: no turning across a hidden gap, when the
+        # pointer may well have been moved somewhere else entirely.
+        self._heading = HEADING_BASE
+        self._last_pos = None
+        self._vel = (0.0, 0.0)
         self._follow_mouse()
         self._timer.start()
-        if self._thinking and self._loader is not None:
-            self._loader.start()
+        topmost.reassert(self)
+        self._top_timer.start()
 
     def hideEvent(self, event):
         self._timer.stop()
-        if self._loader is not None:
-            self._loader.stop()
+        self._top_timer.stop()
+        self._last_pos = None
         _restore_system_cursors()
         super().hideEvent(event)
-
-    # ── Thinking / acting appearance ────────────────────────────────
-
-    def set_thinking(self, thinking: bool):
-        """Thinking: the node animation replaces the cursor.
-
-        Acting (a sequence is driving the screen): the plain arrow, so the
-        user can see what the runtime is doing with the pointer.
-        """
-        if self._thinking == thinking:
-            return
-        self._thinking = bool(thinking)
-        if self._thinking:
-            if self._loader is None:
-                self._loader = MitosisLoader(self, size=THINK_BOX)
-            self._loader.setGeometry(0, 0, THINK_BOX, THINK_BOX)
-            self._loader.show()
-            if self.isVisible():
-                self._loader.start()
-            self.setFixedSize(THINK_BOX, THINK_BOX)
-        else:
-            if self._loader is not None:
-                self._loader.stop()
-                self._loader.hide()
-            self.setFixedSize(ARROW_W, ARROW_H)
-        self._follow_mouse()
-        self.update()
 
     # ── Mouse following ──────────────────────────────────────────────
 
     def _follow_mouse(self):
-        """Track the cursor: the arrow tip rides the hotspot, the animation centres on it."""
+        """Track the cursor and turn the head into the direction of travel."""
         try:
             cursor = QCursor.pos()
-            if self._thinking:
-                half = THINK_BOX // 2
-                self.move(cursor.x() - half, cursor.y() - half)
-            else:
-                self.move(cursor.x() - int(ARROW_TIP[0]),
-                          cursor.y() - int(ARROW_TIP[1]))
-            if self._loader is not None:
-                blank = self._is_blank()
-                if self._loader.isVisible() == blank:
-                    self._loader.setVisible(not blank)
-            self.update()
+            pos = self._sane_point(cursor.x(), cursor.y())
+            if pos is not None:
+                if self._last_pos is not None:
+                    self._turn(pos[0] - self._last_pos[0],
+                               pos[1] - self._last_pos[1])
+                self._last_pos = pos
+                self.move(pos[0] - int(ARROW_TIP[0]),
+                          pos[1] - int(ARROW_TIP[1]))
+                self.update()
         except Exception:
             pass
         self._apply_os_cursor()
+
+    @staticmethod
+    def _sane_point(x, y):
+        """A point this arrow may be moved to, or None for an implausible one.
+
+        A hidden or half-removed desktop can report a junk cursor position
+        (measured: x = -944964162).  Moving a top-level window there makes
+        Windows clamp it to 32767, the window then cannot paint (null backing
+        device) and the log fills with setGeometry / QPainter errors - while the
+        arrow itself is invisible.  So an implausible reading is ignored and a
+        real edge case is clamped to the virtual desktop.
+        """
+        try:
+            x, y = int(x), int(y)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not (-32768 <= x <= 32767 and -32768 <= y <= 32767):
+            return None
+        try:
+            area = QApplication.desktop().virtualGeometry()
+            if area.isValid() and not area.isNull():
+                x = min(max(x, area.left()), area.right())
+                y = min(max(y, area.top()), area.bottom())
+        except Exception:
+            pass
+        return x, y
+
+    def _turn(self, dx, dy) -> None:
+        """Turn the head into the direction the pointer is really travelling.
+
+        One 16 ms sample is not that direction: a path arrives as waypoints whose
+        curvature changes fastest at the joins, the pointer slows into every
+        action and reverses for the next one - so a raw delta swung the head in a
+        single frame (the sudden turns in playback; recording looked fine because
+        a real hand streams one smooth velocity).
+
+        So the head follows a decaying average of the velocity - where the
+        pointer has been going - and may not turn more than HEADING_MAX_STEP on
+        any frame, which turns every kink into an arc.
+        """
+        if math.hypot(dx, dy) < HEADING_MIN_PX:
+            return
+        vx = self._vel[0] * HEADING_DECAY + dx
+        vy = self._vel[1] * HEADING_DECAY + dy
+        self._vel = (vx, vy)
+        if math.hypot(vx, vy) < HEADING_MIN_PX:
+            return
+        target = math.atan2(vy, vx)
+        delta = math.atan2(math.sin(target - self._heading),
+                           math.cos(target - self._heading))
+        self._heading += max(-HEADING_MAX_STEP,
+                             min(HEADING_MAX_STEP, delta * HEADING_EASE))
 
     def _apply_os_cursor(self):
         """Hide the real pointer while the arrow is up, so the arrow IS it.
@@ -277,12 +343,17 @@ class AgentDot(QWidget):
     # ── Painting ─────────────────────────────────────────────────────
 
     def paintEvent(self, event):
-        if self._thinking or self._is_blank():
+        if self._is_blank():
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        base = QColor(DOT_EXECUTE_COLOR if self._execute_mode else DOT_IDLE_COLOR)
-        poly = QPolygonF(_arrow_points())
+        base = self._base_color()
+        poly = QPolygonF(_local_points())
+
+        # Pivot on the TIP and swing the head into its heading: the walked
+        # position (the hotspot) never drifts as the body turns around it.
+        painter.translate(ARROW_TIP[0], ARROW_TIP[1])
+        painter.rotate(math.degrees(self._heading - HEADING_BASE))
 
         # Soft halo in the same hue (no hard border) so it reads on any screen.
         halo = QColor(base)
@@ -306,6 +377,23 @@ class AgentDot(QWidget):
         painter.drawPolygon(poly)
 
         painter.end()
+
+    def _base_color(self) -> QColor:
+        """What the head is painted with: state red, else the agent's colour."""
+        return QColor(DOT_EXECUTE_COLOR if self._execute_mode
+                      else self._idle_color)
+
+    def heading(self):
+        """The head's direction of travel (screen radians), or None if it is
+        not up - the compact agent ball orbits on this."""
+        return self._heading if self.isVisible() else None
+
+    def set_accent(self, color):
+        """Theme the idle arrow with the selected agent's own colour."""
+        accent = QColor(color)
+        if accent.isValid() and accent != self._idle_color:
+            self._idle_color = accent
+            self.update()
 
     def set_execute_mode(self, executing: bool):
         """Switch between idle (teal) and executing (red) appearance."""

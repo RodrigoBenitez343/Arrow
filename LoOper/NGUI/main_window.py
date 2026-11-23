@@ -60,11 +60,12 @@ from .i18n import _
 from pynput import mouse, keyboard
 from .graph_view import GraphViewWidget
 from recorder.element_recorder import ElementRecorder
+from recorder.input_shield import LeftClickShield
 from .scheduler_service import SchedulerService
 from .dialogs.scheduler_dialogs import SchedulerManagerDialog
 from .dialogs import AISettingsDialog
 from .dialogs.base_dialog import UserGuideDialog
-from .widgets.agent_overlay import AgentOverlay
+from .widgets.agent_overlay import AgentOverlay, BG_RGBA, HEADER_RGBA
 from .widgets.agent_dot import AgentDot
 from .widgets.agent_notch import AgentNotch
 from .widgets.code_node_panel import CodeNodePanel
@@ -192,6 +193,10 @@ class MainWindow(QMainWindow):
             # Frameless "standalone" window: no native title bar. The menu bar
             # doubles as the draggable top bar and hosts our own window controls.
             self.setWindowFlag(Qt.FramelessWindowHint, True)
+            # Per-pixel alpha, so agent mode can show the desktop through its
+            # own card (the same translucency as the notch).  Build mode is
+            # untouched: the chrome paints the opaque canvas plane over it.
+            self.setAttribute(Qt.WA_TranslucentBackground, True)
             self.setMinimumSize(860, 560)
             self._drag_offset = None
             
@@ -257,14 +262,12 @@ class MainWindow(QMainWindow):
         logger.debug("Setting up UI components")
         try:
             self.central_widget = QWidget()
-            self.central_widget.setStyleSheet(f"""
-                QWidget {{
-                    background-color: {GRAPH_PLANE};
-                    color: {TEXT_COLOR};
-                    border: none;
-                }}
-            """)
+            # Named so the backdrop can be repainted per mode (agent mode makes
+            # it the semi-transparent card) without the unscoped rule below
+            # also filling every child widget.
+            self.central_widget.setObjectName("appChrome")
             self.setCentralWidget(self.central_widget)
+            self._paint_chrome(False)
             
             self.layout = QVBoxLayout(self.central_widget)
             self.layout.setContentsMargins(0, 0, 0, 0)
@@ -308,6 +311,9 @@ class MainWindow(QMainWindow):
             # clicking it opens the in-window agent panel.
             self._agent_notch = AgentNotch()
             self._agent_notch.hide()
+            # The compact ball trails the cursor arrow's tail: it orbits the
+            # pointer on the arrow's own heading.
+            self._agent_notch.set_heading_source(self._agent_dot.heading)
             self._agent_notch.clicked.connect(self._on_notch_clicked)
             self._agent_notch.submitted.connect(self._on_notch_submitted)
             self._agent_notch.voice_submitted.connect(self._on_notch_submitted)
@@ -436,15 +442,44 @@ class MainWindow(QMainWindow):
             logger.error(f"Traceback: {traceback.format_exc()}")
             raise
     
-    def create_menu_bar(self):
-        """Create the application menu bar"""
-        menu_bar = self.menuBar()
+    # Backdrop rules the window chrome swaps between modes: the plain canvas
+    # plane in build mode, the panel's own semi-transparent card in agent mode.
+    _CHROME_QSS = (
+        "QWidget {{ background-color: {bg}; color: {color}; border: none; }}\n"
+        "QWidget#appChrome {{ background-color: {card}; }}"
+    )
+
+    def _paint_chrome(self, agent: bool):
+        """Repaint what the window paints behind whichever mode is on screen.
+
+        Build mode: the canvas plane (unchanged).  Agent mode: the panel's own
+        semi-transparent card, with the rest of the window left see-through
+        (the window carries WA_TranslucentBackground), so the desktop shows
+        through the panel exactly like it does the notch that rides the mouse.
+        """
+        card = BG_RGBA if agent else GRAPH_PLANE
         try:
-            from .constants import (DARK_GREY, MEDIUM_GREY, TEXT_COLOR, BLOCK_HOVER,
-                                    HAIRLINE, ACCENT_SOFT, RADIUS_SM, RADIUS_MD)
-            menu_bar.setStyleSheet(f"""
+            self.central_widget.setStyleSheet(self._CHROME_QSS.format(
+                bg="transparent" if agent else GRAPH_PLANE,
+                color=TEXT_COLOR,
+                card=card,
+            ))
+        except Exception:
+            logger.exception("could not repaint the window chrome")
+        try:
+            self.menuBar().setStyleSheet(
+                self._menu_bar_qss(HEADER_RGBA if agent else DARK_GREY))
+        except Exception:
+            logger.exception("could not repaint the top bar")
+
+    @staticmethod
+    def _menu_bar_qss(bar_bg):
+        """Top-bar style; *bar_bg* is the only part the mode switch changes."""
+        from .constants import (BLOCK_HOVER, HAIRLINE, ACCENT_SOFT,
+                                RADIUS_SM, RADIUS_MD)
+        return f"""
                 QMenuBar {{
-                    background-color: {DARK_GREY};
+                    background-color: {bar_bg};
                     color: {TEXT_COLOR};
                 }}
                 QMenuBar::item {{
@@ -471,7 +506,13 @@ class MainWindow(QMainWindow):
                 QMenu::item:selected {{
                     background-color: {ACCENT_SOFT};
                 }}
-            """)
+            """
+
+    def create_menu_bar(self):
+        """Create the application menu bar"""
+        menu_bar = self.menuBar()
+        try:
+            menu_bar.setStyleSheet(self._menu_bar_qss(DARK_GREY))
         except Exception:
             pass
         
@@ -587,6 +628,8 @@ class MainWindow(QMainWindow):
             self._graph_aux, "SETTINGS", _("AI Settings"), self.open_ai_settings))
         gal.addWidget(self._make_top_button(
             self._graph_aux, "FILE_TEXT", _("Logs"), self.open_logs))
+        gal.addWidget(self._make_top_button(
+            self._graph_aux, "REFRESH", _("Check for updates"), self.open_update_check))
         # No Builder button here: its canvas-side floating toggle already
         # opens/closes the chat, so a second one in the top bar is redundant.
         lay.addWidget(self._graph_aux)
@@ -659,7 +702,74 @@ class MainWindow(QMainWindow):
         ex = getattr(self, '_execution_overlay', None)
         if ex is not None and not ex._stop.is_set():
             return True
-        return False
+        # A web replay walks the REAL pointer but never starts an execution
+        # overlay, so it announces itself on the bus instead: without this the
+        # browser showed the bare OS cursor while our arrow was somewhere else.
+        # A web RECORDING announces itself the same way (no desktop recording
+        # overlay exists there either), so the arrow rides the pointer exactly
+        # as it does while a desktop sequence is recorded.
+        try:
+            from player.execution_overlay_bus import bus as _exec_bus
+            return (_exec_bus.web_cursor_active()
+                    or _exec_bus.web_recording_active())
+        except Exception:
+            return False
+
+    def _agent_seed(self) -> str:
+        """The agent the user has selected: the coworker, else the workspace.
+
+        The coworker (system chain) is the AGENT the user picks in the panel, so
+        it owns the identity colour and the noise recipe; the workspace is only
+        the fallback while no coworker has been selected.  (The other way round
+        made every agent in one workspace look identical: the workspace slug
+        never changes as you switch coworker.)
+        """
+        overlay = getattr(self, '_agent_overlay', None)
+        if overlay is not None:
+            try:
+                seed = overlay.current_chain_seed()
+            except Exception:
+                seed = ""
+            if seed:
+                return seed
+        try:
+            return str(self.graph_view.workspace_slug() or "")
+        except Exception:
+            logger.debug("no workspace slug for the agent surfaces",
+                         exc_info=True)
+            return ""
+
+    def _sync_agent_identity(self):
+        """Keep the arrow, the bar and the ball on the SELECTED agent.
+
+        Picking another coworker or workspace changes the agent's colour and its
+        noise pattern.  The surfaces read the selection here (a cheap poll, and
+        only when it actually changed) instead of every place that can select
+        one having to remember to push it out - which is how the bar and the
+        ball could keep showing the previous agent.
+        """
+        seed = self._agent_seed()
+        if seed == getattr(self, '_agent_identity', None):
+            return
+        self._agent_identity = seed
+        try:
+            from .widgets.chain_avatar import chain_avatar_color
+            accent = chain_avatar_color(seed or "agent")
+        except Exception:
+            accent = None
+            logger.debug("no accent for the agent surfaces", exc_info=True)
+        notch = getattr(self, '_agent_notch', None)
+        if notch is not None:
+            try:
+                notch.set_chain_avatar(seed)
+            except Exception:
+                logger.exception("Could not theme the agent bar")
+        dot = getattr(self, '_agent_dot', None)
+        if dot is not None and accent is not None:
+            try:
+                dot.set_accent(accent)
+            except Exception:
+                logger.exception("Could not theme the cursor arrow")
 
     def _poll_agent_dot(self):
         """Keep the cursor arrow shown iff the app is recording, replaying, or
@@ -667,19 +777,25 @@ class MainWindow(QMainWindow):
         dot = getattr(self, '_agent_dot', None)
         if dot is None:
             return
+        self._sync_agent_identity()
+        from player.execution_overlay_bus import bus as _exec_bus
         if not self._agent_dot_live():
+            _exec_bus.set_thinking(False)
             if dot.isVisible():
                 dot.hide()
             return
         ex = getattr(self, '_execution_overlay', None)
-        playing = ex is not None and not ex._stop.is_set()
+        # A web replay drives the pointer too, so the arrow is in its executing
+        # state even though it owns no execution overlay.
+        web_cursor = _exec_bus.web_cursor_active()
+        playing = (ex is not None and not ex._stop.is_set()) or web_cursor
         dot.set_execute_mode(bool(getattr(self, '_agent_executing', False) or playing))
-        # Manual run: the cursor itself says what the runtime is doing.
-        thinking = bool(playing and getattr(self, '_manual_run_live', False))
-        if thinking:
-            from player.execution_overlay_bus import bus as _bus
-            thinking = not _bus.screen_busy
-        dot.set_thinking(thinking)
+        # Manual run: between actions the execution bubble's own row says
+        # "thinking ..." while a node reasons.  The arrow never changes.  A web
+        # replay is ACTING (its pointer is walking), never thinking.
+        thinking = bool(playing and getattr(self, '_manual_run_live', False)
+                        and not web_cursor)
+        _exec_bus.set_thinking(thinking and not _exec_bus.screen_busy)
         if not dot.isVisible():
             dot.show()
 
@@ -691,6 +807,26 @@ class MainWindow(QMainWindow):
             self._logs_dialog.show()
         except Exception:
             logger.exception("Failed to open the logs dialog")
+
+    def open_update_check(self):
+        """Open the manual peer check-for-updates dialog."""
+        try:
+            # One instance: the dialog polls the peer every 400 ms, so stacking
+            # a new window per click would stack timers over one funnel log.
+            existing = getattr(self, "_update_dialog", None)
+            try:
+                if existing is not None:
+                    existing.show()
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except Exception:
+                self._update_dialog = None
+            from .dialogs.update_dialog import UpdateDialog
+            self._update_dialog = UpdateDialog(self)
+            self._update_dialog.show()
+        except Exception:
+            logger.exception("Failed to open the update dialog")
 
     def _toggle_maximize(self):
         if self.isMaximized():
@@ -981,6 +1117,9 @@ class MainWindow(QMainWindow):
             self.graph_view.hide()
         except Exception:
             pass
+        # The window itself turns into the semi-transparent card now (same
+        # material as the notch), so the desktop shows through the panel.
+        self._paint_chrome(True)
         overlay._set_compact_mode(False)
         overlay.show()
         overlay.raise_()
@@ -1006,6 +1145,8 @@ class MainWindow(QMainWindow):
         if overlay is not None:
             overlay._keep_web_server = False
             overlay.hide()
+        # Back to the opaque canvas plane: the builder must never be see-through.
+        self._paint_chrome(False)
         # The graph UI and the agent UI are never shown at the same time.
         notch = getattr(self, '_agent_notch', None)
         if notch is not None:
@@ -1046,14 +1187,12 @@ class MainWindow(QMainWindow):
             return
         self._toggle_throttle = now
 
-        # In-window switch: summoning agent mode raises the compact notch (the
-        # quick call does not force the fullscreen panel); clicking the notch
-        # opens the panel, and the panel's left chevron returns to the builder.
+        # In-window switch: on the canvas the hotkey summons the bar that
+        # follows the pointer; once in agent mode the SAME hotkey never leaves
+        # agent mode - it toggles bar ↔ avatar bubble.  The way back to the
+        # builder is the chat panel's own back button.
         if getattr(self, '_agent_inwindow', False):
-            if self._agent_mode_active:
-                self.exit_agent_mode()
-            else:
-                self.toggle_agent_notch()
+            self.toggle_agent_notch()
             return
 
         try:
@@ -1123,6 +1262,15 @@ class MainWindow(QMainWindow):
             from ..platform_gate import async_key_state
 
         def on_press(key):
+            # Escape dismisses the summoned bar into its bubble, wherever it is:
+            # the bar rides the pointer over any app, so it usually owns no
+            # keyboard focus to receive the key itself.
+            if getattr(key, 'vk', None) == 0x1B:
+                notch = getattr(self, '_agent_notch', None)
+                if (notch is not None and notch.isVisible()
+                        and not notch.is_compact()):
+                    QTimer.singleShot(0, notch.compact)
+                return
             # Match 'A' via char or virtual-key code (0x41)
             ch = getattr(key, 'char', None)
             vk = getattr(key, 'vk', None)
@@ -1216,23 +1364,25 @@ class MainWindow(QMainWindow):
             logger.exception("_on_dot_clicked: error")
 
     def toggle_agent_notch(self):
-        """Summon/hide the compact agent notch at the top-center of the screen.
+        """Hotkey: summon the agent bar, or toggle bar ↔ bubble.
 
-        This is the quick agent call from the hotkey. The builder (graph) is
-        hidden while the notch is up: the graph UI and the agent UI are never
-        shown at the same time.
+        On the canvas it summons the bar that follows the pointer (the builder
+        is hidden while it is up: the graph UI and the agent UI are never shown
+        at the same time).  Once in agent mode the SAME hotkey never leaves
+        agent mode - it shrinks the bar into its avatar bubble and back; the
+        builder comes back from the chat panel's back button.
         """
         notch = getattr(self, '_agent_notch', None)
         if notch is None:
             return
-        if notch.isVisible():
-            self.exit_agent_mode()
-            return
-        # An open panel gives way to the notch (stay in agent mode).
+        # An open panel gives way to the bar again (stay in agent mode).
         overlay = getattr(self, '_agent_overlay', None)
         if overlay is not None and overlay.isVisible():
-            overlay._keep_web_server = True
-            overlay.hide()
+            self.collapse_agent_to_notch()
+            return
+        if self._agent_mode_active:
+            notch.toggle_compact()
+            return
         self._show_agent_notch()
 
     def _show_agent_notch(self):
@@ -1258,13 +1408,9 @@ class MainWindow(QMainWindow):
             self.showMinimized()
         except Exception:
             pass
-        # Left slot of the notch: the selected system chain's procedural avatar,
-        # so the user can see who they are talking to.
-        try:
-            seed = overlay.current_chain_seed() if overlay is not None else ""
-            notch.set_chain_avatar(seed)
-        except Exception:
-            pass
+        # Left slot of the bubble: the SELECTED agent's procedural avatar (and
+        # its colour for the bar and the arrow) - see _sync_agent_identity.
+        self._sync_agent_identity()
         notch.summon()   # repositions and drops in from the screen edge
         self._agent_mode_active = True
         self._notch_active = True
@@ -1307,12 +1453,11 @@ class MainWindow(QMainWindow):
         self.enter_agent_mode()
 
     def _on_notch_submitted(self, text):
-        """Enter in the notch input — dispatch the request and KEEP the notch.
+        """Send the bar's query, then fold the bar into its avatar bubble.
 
-        The compact notch is the agent UI in use, so it stays on screen while the
-        run processes (it turns red, and only leaves for each screen read). It is
-        NOT swapped for the maximized panel here — clicking the notch opens that,
-        to read the reply.
+        The bubble stays on screen and keeps following the pointer while the
+        run processes (it turns red, and only leaves for each screen read).
+        Clicking it opens the maximized panel, to read the reply.
         """
         overlay = getattr(self, '_agent_overlay', None)
         if overlay is None:
@@ -1324,6 +1469,11 @@ class MainWindow(QMainWindow):
                 overlay._submit_text(text)
             except Exception:
                 logger.exception("_on_notch_submitted: dispatch failed")
+            # The query is in flight: the bar folds into its bubble, which
+            # keeps following the pointer and turns red while the run lasts.
+            notch = getattr(self, '_agent_notch', None)
+            if notch is not None:
+                notch.compact()
 
     def _on_execution_state(self, executing: bool):
         """Reflect agent execution on the notch; the cursor arrow follows suit."""
@@ -1398,11 +1548,6 @@ class MainWindow(QMainWindow):
     def _screen_hide_now(self):
         """GUI thread: hide the window for a screen read/action."""
         self._screen_restore_timer.stop()
-        # Acting: the cursor goes back to a plain arrow while the runtime
-        # drives the desktop (thinking shows the node animation instead).
-        dot = getattr(self, '_agent_dot', None)
-        if dot is not None:
-            dot.set_thinking(False)
         # Re-check visibility instead of trusting the flag: another path may
         # have re-shown the window mid-run, and a capture must never see it.
         if not self.isVisible() or self.isMinimized():
@@ -1418,19 +1563,21 @@ class MainWindow(QMainWindow):
 
         Restoring WITHOUT activation keeps the keyboard focus on the app the
         automation is driving, so a sequence that resumes right after still
-        types into the right window.
+        types into the right window.  The attribute alone is not enough on
+        Windows - a window that comes back under the cursor can still end up
+        holding the foreground (and a maximized restore re-activates it), which
+        is what made a following desktop write land in Arrow while the target
+        element received nothing - so the pre-show foreground is put back.
         """
         if not self._screen_hidden:
             return
         self._screen_hidden = False
-        # Back to thinking: the manual run keeps the node animation on the cursor.
-        dot = getattr(self, '_agent_dot', None)
-        if dot is not None and getattr(self, '_manual_run_live', False):
-            dot.set_thinking(True)
         was_shown, was_max = self._screen_was_shown, self._screen_was_max
         self._screen_was_shown = False
         if not was_shown:
             return
+        # Who owns the keyboard right now - the app the chain is driving.
+        target = self._foreign_foreground()
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         try:
             if was_max:
@@ -1439,6 +1586,23 @@ class MainWindow(QMainWindow):
                 self.showNormal()
         finally:
             self.setAttribute(Qt.WA_ShowWithoutActivating, False)
+        self._hand_back_foreground(target)
+
+    def _foreign_foreground(self):
+        """HWND of the foreground window when it is NOT this app (else 0)."""
+        try:  # LoOper/ on sys.path: the app and the test suite both run that way
+            from player.desktop_focus import current_foreign_window
+        except ImportError:  # imported as LoOper.*
+            from ..player.desktop_focus import current_foreign_window
+        return current_foreign_window()
+
+    def _hand_back_foreground(self, hwnd):
+        """Give the keyboard back to *hwnd* after this window came back."""
+        try:  # LoOper/ on sys.path: the app and the test suite both run that way
+            from player.desktop_focus import hand_back_foreground
+        except ImportError:  # imported as LoOper.*
+            from ..player.desktop_focus import hand_back_foreground
+        hand_back_foreground(hwnd)
     
     def new_chain(self):
         """Clears the graph to start a new chain."""
@@ -1928,8 +2092,10 @@ class MainWindow(QMainWindow):
             #                    thread below, and PyQt creates that timer in the
             #                    event-loop-less worker thread, so it never fires.
             #   rec_mouse_down - set while a button is held, so the overlay hides
-            #                    its marks and never bakes into the 35x35 click
-            #                    template the replayer matches on.
+            #                    its marks and never bakes into the click
+            #                    template the replayer matches on (the right-Ctrl
+            #                    drag-crop box is the one exception: it IS the
+            #                    template).
             rec_stop = threading.Event()
             rec_mouse_down = threading.Event()
             # The cursor arrow sits on the click point, so it must stay blank
@@ -2003,6 +2169,12 @@ class MainWindow(QMainWindow):
                             overlay.set_visual_provider(recorder.visual_marker_active)
                         except Exception:
                             pass
+                        try:
+                            # The live hand-drawn visual-search box (right Ctrl
+                            # + drag), drawn while the button is held.
+                            overlay.set_crop_provider(recorder.visual_crop_rect)
+                        except Exception:
+                            pass
                     
                     print(f"\n🟢 Recording '{sequence_name}'. Try all actions now!")
                     print("🖱 Drag >10px to trigger drag, else click")
@@ -2018,7 +2190,7 @@ class MainWindow(QMainWindow):
                                 rec_mouse_down.set()
                                 recorder.on_mouse_press(x, y, button, pressed)
                             else:
-                                # The 35x35 template crop is captured inside
+                                # The template crop is captured inside
                                 # on_mouse_release; clear the flag only AFTER it,
                                 # so the overlay stays hidden across the whole
                                 # press -> capture window.
@@ -2058,8 +2230,18 @@ class MainWindow(QMainWindow):
                     
                     # Start listeners
                     thread_logger.debug("Creating mouse and keyboard listeners")
+                    # A right-Ctrl visual-search box TELLS the recorder what to
+                    # search for, so its press must never reach the app under
+                    # the cursor (that is what turns the box into a real file
+                    # drag / canvas stroke).  The shield swallows it at the hook
+                    # and hands it to on_click by hand - suppressing aborts
+                    # pynput's own dispatch, so the recording still sees it.
+                    shield = LeftClickShield(recorder.visual_marker_active, on_click)
                     try:
-                        mouse_listener = mouse.Listener(on_move=on_move, on_click=on_click, on_scroll=on_scroll)
+                        mouse_listener = mouse.Listener(
+                            on_move=on_move, on_click=on_click, on_scroll=on_scroll,
+                            **shield.listener_options())
+                        shield.bind(mouse_listener)
                         keyboard_listener = keyboard.Listener(on_press=on_press, on_release=on_release)
                         thread_logger.info("Listeners created successfully")
                     except Exception as e:

@@ -2,6 +2,10 @@ import ast
 import os
 import logging
 import re
+import time
+
+from ....desktop_focus import wait_for_foreground_handoff
+from ....execution_overlay_bus import bus as _screen_bus
 
 logger = logging.getLogger(__name__)
 
@@ -490,16 +494,23 @@ class InputMixin:
                     ah = self.action_handlers
                     if hasattr(ah, 'handle_type_string_action'):
                         logger.info("[INPUT] Typing %d chars on screen", len(result))
-                        ah.handle_type_string_action(
-                            0,
-                            {
-                                "text": result,
-                                "force_typing": True,
-                                "batch_size": 5,
-                                "batch_delay": 0.01,
-                            },
-                            stop_flag,
-                        )
+                        # Typing on the desktop IS a desktop action: leave the
+                        # screen for it, exactly like a sequence does.  With the
+                        # window up it can hold the keyboard focus a pop-up
+                        # handed to it, and the text lands in Arrow - the log
+                        # says "typed", the app the chain drives gets nothing.
+                        with _screen_bus.screen_access():
+                            wait_for_foreground_handoff(what="the typed text")
+                            ah.handle_type_string_action(
+                                0,
+                                {
+                                    "text": result,
+                                    "force_typing": True,
+                                    "batch_size": 5,
+                                    "batch_delay": 0.01,
+                                },
+                                stop_flag,
+                            )
                 except Exception as e:
                     logger.warning("[INPUT] Failed to type text on screen: %s", e)
             else:

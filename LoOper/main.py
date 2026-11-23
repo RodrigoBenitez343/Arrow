@@ -40,6 +40,7 @@ os.environ["FLAGS_enable_mkldnn"] = "0"
 
 import atexit
 import multiprocessing
+import hashlib
 import subprocess
 import threading
 import time
@@ -187,6 +188,7 @@ from AI.model_cache import get_model_cache, load_models_at_startup
 from NGUI.app import main
 import logging
 from logging_setup import setup_logging, uvicorn_log_config
+from version import APP_VERSION
 
 logger = logging.getLogger("looper.main")
 
@@ -403,75 +405,33 @@ def start_api_server():
         return None
 
 
-def _show_license_error(title: str, message: str):
-    """Show the platform's error dialog for license errors (frozen builds)."""
-    error_box(title, message)
+def _log_machine_id() -> None:
+    """Log this machine's hardware-bound id (never blocks startup).
+
+    Licensing no longer gates the app; the fingerprint is kept because the
+    planned P2P instance counter needs one stable id per machine.  Only a
+    short hash reaches run.log, so board/CPU serials stay out of it.
+    """
+    try:
+        from keygen.license_core import get_hardware_fingerprint
+        fingerprint = get_hardware_fingerprint()
+        if fingerprint:
+            logger.info(
+                "Machine ID: %s (hardware-bound)",
+                hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:16],
+            )
+    except Exception as e:
+        logger.warning("Machine ID unavailable: %s", e)
 
 
 def _check_license() -> bool:
-    """Check that a valid hardware-bound license exists.
+    """Retired license gate: record the machine id, always allow startup.
 
-    In frozen (compiled) builds the license.bin is expected next to the
-    executable.  In development mode we skip the check for convenience.
+    Kept because run_app() calls it.  A machine with no license.bin and no
+    validator now starts normally instead of exiting.
     """
-    # Skip in development mode
-    if not getattr(sys, "frozen", False):
-        return True
-
-    exe_dir = os.path.dirname(sys.executable)
-    license_path = os.path.join(exe_dir, "license.bin")
-
-    if not os.path.exists(license_path):
-        _show_license_error(
-            "License Not Found",
-            "arrow license not found.\n\n"
-            "Please install arrow using the official installer, or contact\n"
-            "support to obtain a valid license.",
-        )
-        return False
-
-    # Try to run the validator to check the license
-    try:  # LoOper/ on sys.path: the app and the test suite both run that way
-        from platform_gate import exe_name
-    except ImportError:  # imported as LoOper.*
-        from .platform_gate import exe_name
-    validator_path = os.path.join(exe_dir, exe_name("license_validator"))
-    if os.path.exists(validator_path):
-        try:
-            result = subprocess.run(
-                [validator_path, "--check", exe_dir],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-            )
-            if result.returncode == 0:
-                return True
-            logger.error(f"License validation failed (exit code {result.returncode}).")
-            _show_license_error(
-                "License Invalid",
-                "The arrow license on this machine is invalid or has been tampered with.\n\n"
-                "Please reinstall arrow or contact support.",
-            )
-        except Exception as e:
-            logger.error(f"License validator error: {e}")
-    else:
-        logger.warning("license_validator.exe not found, checking license.bin header...")
-        try:
-            with open(license_path, "rb") as f:
-                data = f.read()
-            if data.startswith(b"ARWLIC\x00\x01"):
-                return True
-        except Exception:
-            pass
-        _show_license_error(
-            "License Invalid",
-            "The arrow license file is corrupted or missing.\n\n"
-            "Please reinstall arrow or contact support.",
-        )
-        return False
-
-    return False
+    _log_machine_id()
+    return True
 
 
 def _log_native_deps() -> None:
@@ -618,7 +578,7 @@ def run_app():
         sys.exit(1)
 
     # Load AI configuration
-    logger.info("LocalOperator starting up...")
+    logger.info("LocalOperator starting up... v%s", APP_VERSION)
     logger.info("Loading AI configuration...")
     config = load_ai_config()
 
@@ -644,6 +604,15 @@ def run_app():
         run_provisioning(block=False)
     except Exception as e:
         logger.error("Startup provisioning error: %s", e)
+
+    # Peer auto-update: start the background check on a worker thread.  The
+    # worker is Qt-free, so it can begin before the QApplication exists; the
+    # result is surfaced by NGUI/app.py once the GUI is up.
+    try:
+        from updater_ui import start_background_check
+        start_background_check()
+    except Exception as e:
+        logger.error("Updater: failed to start background check: %s", e)
 
     # Start the GUI application
     main()

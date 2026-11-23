@@ -511,9 +511,36 @@ class ChainImportMixin:
                     return None
                 
                 if not success:
-                    logger.error(f"Imported chain execution failed: {resolved_chain_path}")
-                    # Continue to next loop iteration
-                    continue
+                    # A failed sub-chain is a FAILED NODE.  Logging and
+                    # `continue`-ing let the node report COMPLETED, so the
+                    # parent loop carried on as if the work had happened (the
+                    # LinkedIn run looped straight back into its own
+                    # STALL-DEADEND).  Propagate the child's recorded reason and
+                    # fail the node so the run stops visibly.
+                    _child_reason = ""
+                    try:
+                        _child_le = getattr(
+                            getattr(imported_player, "workflow_executor", None),
+                            "llm_executor", None,
+                        )
+                        if _child_le is not None:
+                            _child_reason = str(_child_le.get_variable(
+                                "_chain_failure_reason") or "").strip()
+                    except Exception:
+                        pass
+                    _fail_text = "imported chain '%s' failed%s" % (
+                        resolved_chain_path,
+                        ": " + _child_reason if _child_reason else "",
+                    )
+                    logger.error("[CHAIN-IMPORT] %s — failing this node", _fail_text)
+                    try:
+                        _fail_id = node.get('node_id') or node.get('id') or ""
+                        if self.llm_executor and _fail_id:
+                            self.llm_executor.set_variable(
+                                f"node_{_fail_id}_error", _fail_text)
+                    except Exception:
+                        pass
+                    return None
                 else:
                     logger.info(f"Imported chain executed successfully: {resolved_chain_path}")
                     summary = None
@@ -634,8 +661,17 @@ class ChainImportMixin:
                 logger.error(f"Error during chain import execution: {e}")
                 import traceback
                 logger.error(f"Full traceback: {traceback.format_exc()}")
-                # Continue to next loop iteration
-                continue
+                # Same contract as a failed sub-chain: a crashed import is a
+                # failed node, never a silent 'completed' pass.
+                try:
+                    _fail_id = node.get('node_id') or node.get('id') or ""
+                    if self.llm_executor and _fail_id:
+                        self.llm_executor.set_variable(
+                            f"node_{_fail_id}_error",
+                            f"chain import crashed: {e}")
+                except Exception:
+                    pass
+                return None
             
             # Add extra delay between loops if specified
             if extra_delay > 0 and i < loop_count - 1:  # Don't delay after the last loop

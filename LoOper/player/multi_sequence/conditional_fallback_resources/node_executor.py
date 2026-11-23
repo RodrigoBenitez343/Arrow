@@ -1080,8 +1080,9 @@ enablecredsspsupport:i:1
     
         def _capture_region():
             """Capture the screen region at the expected position."""
+            origin_x = origin_y = 0
             try:
-                screen = self.template_matcher.capture_screen()
+                screen, origin_x, origin_y = self.template_matcher.capture_screen_full()
             except Exception:
                 screen = None
             if screen is None:
@@ -1113,9 +1114,11 @@ enablecredsspsupport:i:1
             except Exception:
                 return None
     
-            # Calculate region bounds centered on expected position
-            left = int(expected_x_i - (expected_w_i // 2))
-            top = int(expected_y_i - (expected_h_i // 2))
+            # Calculate region bounds centered on expected position.  The target
+            # is a SCREEN position while the capture covers the whole virtual
+            # desktop, which may start left of / above the primary display.
+            left = int(expected_x_i - (expected_w_i // 2)) - origin_x
+            top = int(expected_y_i - (expected_h_i // 2)) - origin_y
             right = int(left + expected_w_i)
             bottom = int(top + expected_h_i)
     

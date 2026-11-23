@@ -568,6 +568,80 @@ def test_right_ctrl_click_records_a_visual_match_without_element():
     assert recorder._right_ctrl_move_capture is None
 
 
+def test_right_ctrl_drag_records_a_visual_click_of_the_drawn_box():
+    """Right Ctrl + drag draws the template by hand: that box IS the replay
+    template (cropped from a frame grabbed before the box was drawn) and its
+    centre is the click - never also a drag&drop."""
+    rec_mod = pytest.importorskip("recorder.element_recorder")
+    recorder, captured, _crops = _recorder_with_marker(rec_mod, visual=True)
+    recorder.mouse_handler = rec_mod.MouseHandler()
+    regions = []
+
+    class _SM:
+        def capture_region_screenshot(self, region, frame=None):
+            regions.append((region, frame))
+            return "b64box"
+
+        def capture_click_screenshot(self, x, y, element_rect=None):
+            raise AssertionError("the drawn box must be the template")
+
+    recorder.screenshot_manager = _SM()
+    recorder.keyboard_handler.flush_current_string = lambda: None
+    frame = object()
+    recorder.on_mouse_press(400, 300, "left", True)
+    assert recorder.visual_crop_rect() is None       # no box drawn yet
+    recorder._visual_crop["frame"] = frame           # grabbed during the drag
+    recorder.on_mouse_release(520, 340, "left")
+
+    assert len(captured) == 1
+    action = captured[0]
+    assert action["type"] == "click"                # a box is not a drag&drop
+    assert action["match"] == "visual"
+    assert "element" not in action
+    assert action["coordinates"] == {"x": 460, "y": 320}
+    assert action["screenshot_data"] == "b64box"
+    assert regions == [((400, 300, 120, 40), frame)]
+
+
+def test_right_ctrl_press_without_a_drag_keeps_the_legacy_patch():
+    rec_mod = pytest.importorskip("recorder.element_recorder")
+    recorder, captured, crops = _recorder_with_marker(rec_mod, visual=True)
+    recorder.mouse_handler = rec_mod.MouseHandler()
+
+    recorder.on_mouse_press(500, 400, "left", True)
+    recorder.on_mouse_release(502, 401, "left")
+
+    assert len(captured) == 1
+    assert captured[0]["match"] == "visual"
+    assert crops == [None]          # legacy 35px cursor crop, not a box
+
+
+def test_right_ctrl_crop_does_not_also_record_the_hover_gesture():
+    """Right Ctrl + move is the hover gesture; a crop drag must consume it,
+    or replay would click and then move somewhere else."""
+    rec_mod = pytest.importorskip("recorder.element_recorder")
+    recorder, captured, _crops = _recorder_with_marker(rec_mod, visual=True)
+    recorder.mouse_handler = rec_mod.MouseHandler()
+
+    class _SM:
+        def capture_region_screenshot(self, region, frame=None):
+            return "b64box"
+
+    recorder.screenshot_manager = _SM()
+    recorder.keyboard_handler.flush_current_string = lambda: None
+    # Moving with the marker held arms the hover capture (a move_to on right
+    # Ctrl release); the crop gesture must consume it.
+    recorder._right_ctrl_move_capture = {"start": (100, 100), "last": (410, 305)}
+    recorder.on_mouse_press(400, 300, "left", True)
+    assert recorder._right_ctrl_move_capture is None
+    recorder.on_mouse_move(520, 340)
+    recorder.on_mouse_release(520, 340, "left")
+
+    assert len(captured) == 1
+    assert captured[0]["type"] == "click"
+    assert recorder._right_ctrl_move_capture is None
+
+
 def test_plain_click_keeps_the_element_template_and_descriptor():
     rec_mod = pytest.importorskip("recorder.element_recorder")
     recorder, captured, crops = _recorder_with_marker(rec_mod, visual=False)

@@ -12,6 +12,7 @@ from recorder.screenshot_manager import (
     MAX_ELEMENT_REGION,
     click_crop_region,
     element_crop_region,
+    visual_crop_region,
 )
 
 
@@ -53,6 +54,25 @@ def test_click_crop_region_falls_back_to_the_legacy_square():
 
 def test_click_crop_region_uses_the_element_box_when_known():
     assert click_crop_region(500, 400, (440, 380, 560, 420)) == (440, 380, 120, 40)
+
+
+def test_visual_crop_is_the_box_the_user_drew():
+    # Right Ctrl + drag: the hand-drawn box IS the template, in either drag
+    # direction, and its centre is the recorded click point.
+    assert visual_crop_region((500, 400), (420, 360)) == (420, 360, 80, 40)
+    assert visual_crop_region((420, 360), (500, 400)) == (420, 360, 80, 40)
+
+
+def test_visual_crop_needs_a_real_box():
+    # A short/no drag is a click, not a box: the legacy square still applies.
+    assert visual_crop_region((500, 400), (503, 401)) is None
+    assert visual_crop_region((500, 400), (500, 400)) is None
+    assert visual_crop_region("garbage", (500, 400)) is None
+
+
+def test_visual_crop_is_kept_on_screen():
+    assert visual_crop_region((10, 10), (2000, 1200),
+                              screen_size=(1920, 1080)) == (10, 10, 1910, 1070)
 
 
 # ---------------------------------------------------------------- click jitter

@@ -21,6 +21,9 @@ it.
 import json
 import os
 import re
+from types import SimpleNamespace
+
+from player.code_agent_ops.constants import code_language
 
 from . import artifacts as _artifacts
 from . import ports as _ports
@@ -158,9 +161,13 @@ def _template(props):
     """How a check names the picture it looks for ('' when none is attached)."""
     img = _image_label(props)
     if img:
-        return '"%s"' % img
+        return 'the image %s' % _quoted(img)
+    if str((props or {}).get('image_path') or '').strip():
+        # An attached crop nobody could name (no caption, no usable file name).
+        # It is still a picture, so the sentence must not claim otherwise.
+        return 'the captured screen region'
     if str((props or {}).get('image_data') or '').strip():
-        return 'pasted into the node'
+        return 'the image pasted into the node'
     return ''
 
 
@@ -220,12 +227,32 @@ def _json_list(value):
             if str(item).strip()] if isinstance(data, list) else []
 
 
+#: A captured trigger's file name: a timestamp, never a description
+#: (``trigger_1763....png``, written by trigger_dialogs.py).
+_TRIGGER_NAME = re.compile(r'^trigger_?\d+\.(png|jpg|jpeg|bmp)$', re.IGNORECASE)
+
+
 def _image_label(props):
-    """A visual check's target by the file it looks for (basename, not path)."""
-    path = str((props or {}).get('image_path') or '').strip()
+    """What a visual check looks for: the vision caption, else the file name.
+
+    The caption is written ONCE by the bundled LFM2.5-VL when the author
+    attaches the image (``AI/vision_caption.py``); it says what the crop shows
+    ("Apply button"), which is the fact the reader needs.  Without one, the
+    file name is used — except a captured trigger, whose name is a timestamp
+    and described nothing (every image check read "checks that the image
+    trigger_1763....png is on the screen").
+    """
+    props = props or {}
+    caption = ' '.join(str(props.get('image_caption') or '').split())
+    if caption:
+        return _clip_text(caption, 80)
+    path = str(props.get('image_path') or '').strip()
     if not path:
         return ''
-    return _clip_text(os.path.basename(path.replace('\\', '/')), 50)
+    name = os.path.basename(path.replace('\\', '/'))
+    if _TRIGGER_NAME.match(name):
+        return ''
+    return _clip_text(name, 50)
 
 
 def _branch_targets(node, snapshot):
@@ -239,7 +266,8 @@ def _branch_targets(node, snapshot):
         return ''
     legs = []
     for role, word in ((_ports.BRANCH_TRUE, 'true'),
-                       (_ports.BRANCH_FALSE, 'false')):
+                       (_ports.BRANCH_FALSE, 'false'),
+                       (_ports.BRANCH_EXHAUSTED, 'exhausted')):
         names = []
         for edge in snapshot.edges:
             if (edge.src_id != node.id or edge.src_role != role
@@ -265,6 +293,43 @@ _DESKTOP_ABSENCE = ('absence', 'absence_trigger', 'wait_absence')
 _DESKTOP_OCR = ('ocr', 'ocr_trigger', 'ocr_text', 'text', 'text_present')
 _DESKTOP_LAYOUT = ('layout_match', 'layout_match_trigger',
                    'layout_match_conditional')
+
+#: The node lists a CHAIN IMPORT CARRIES — the imported chain itself, stored in
+#: the parent chain file (a chain import is a chain used as one node).  Mapped
+#: to the builder's short type so every carried node is described by the same
+#: sentence it would get on a canvas.  One list, shared with ``artifacts``:
+#: two copies drifted apart means a file and its carried copy disagree.
+_CHAIN_LISTS = _artifacts.CHAIN_LISTS
+
+
+def _carried_chain(props, limit=4, each=60):
+    """What the chain a node IMPORTS does, from the copy that node carries.
+
+    A chain import holds the referenced chain's whole node lists, so the
+    sentence survives the referenced file being moved away.  The imported
+    chain's own description is the better source and is asked first
+    (``artifacts.chain_behavior``); this is what answers when there is none.
+    Nested imports are skipped: what they run lives in their own file, and
+    following them would describe a chain the reader is not looking at.
+    """
+    props = props or {}
+    trail = []
+    for key, kind in _CHAIN_LISTS:
+        entries = props.get(key)
+        if not isinstance(entries, (list, tuple)):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            sentence = ' '.join(str(acting(SimpleNamespace(
+                type=kind, name=str(entry.get('name') or ''),
+                properties=entry)) or '').split())
+            if not sentence or sentence in trail:
+                continue
+            trail.append(_clip_text(sentence, each))
+            if len(trail) >= limit:
+                return trail
+    return trail
 
 
 def acting(node, snapshot=None):
@@ -463,9 +528,9 @@ def acting(node, snapshot=None):
                         'false branch%s' % (verb, tail))
             thr = str(props.get('threshold') or props.get('confidence')
                       or '').strip()
-            return ('checks that the image %s %s%s%s'
-                    % (named, verb, (' (match ≥ %s)' % thr) if thr
-                       and named.startswith('"') else '', tail))
+            return ('checks that %s %s%s%s'
+                    % (named, verb, (' (match ≥ %s)' % thr) if thr else '',
+                       tail))
         if lowered in _DESKTOP_OCR:
             _n, want = _value(node, 'ocr_text', 'target_text')
             _n, region = _value(node, 'region')
@@ -482,7 +547,7 @@ def acting(node, snapshot=None):
         if lowered in _DESKTOP_LAYOUT:
             named = _template(props) or 'its template'
             spot = _spot(props)
-            return ('scrolls the screen until the image %s reaches the target '
+            return ('scrolls the screen until %s reaches the target '
                     'spot%s%s' % (named, (' (%s)' % spot) if spot else '',
                                   tail))
         if lowered == 'wait':
@@ -502,7 +567,21 @@ def acting(node, snapshot=None):
         return ('branches on the condition "%s", whose settings are empty — '
                 're-open the node and pick what it should check%s'
                 % (_clip_text(kind or 'unset', 60), tail))
-    if ntype in ('sequence', 'web_sequence', 'chain_import'):
+    if ntype == 'chain_import':
+        # A chain import IS a chain used as one node, so its sentence is the
+        # imported chain's own purpose — not its file name and a node count.
+        # When that chain says nothing about itself, ``derived`` says what its
+        # steps do (its derived trail, else each node of the file).
+        _what, _derived, _problem = _artifacts.chain_behavior(props)
+        if _what:
+            return _what
+        if _derived:
+            return 'runs its imported chain: %s' % _derived
+        carried = _carried_chain(props)
+        if carried:
+            return 'runs its imported chain: %s' % ' → '.join(carried)
+        return _problem
+    if ntype in ('sequence', 'web_sequence'):
         artifact = _artifacts.describe(ntype, props)
         return artifact['text'] or artifact['problem']
     if ntype == 'form_filler':
@@ -529,12 +608,14 @@ def acting(node, snapshot=None):
         code = props.get('code')
         _n, outs = _value(node, 'output_vars')
         tail = ('; hands on %s' % _clip_text(outs, 80)) if outs else ''
+        runs = ('runs JavaScript in the shared browser'
+                if code_language(props) == 'js' else 'runs Python')
         if code:
-            return 'runs Python: %s%s' % (_code_head(code), tail)
+            return '%s: %s%s' % (runs, _code_head(code), tail)
         # No code attached: the sentence about the node is all it says.
         _n, described = _value(node, 'description')
-        return ('runs Python that %s%s' % (_clip_text(described, 130), tail)) \
-            if described else ('runs Python code%s' % tail)
+        return ('%s that %s%s' % (runs, _clip_text(described, 130), tail)) \
+            if described else ('%s code%s' % (runs, tail))
     if ntype == 'handle':
         _n, goal = _value(node, 'goal_description', 'target_description')
         _n, action = _value(node, 'action_type')
@@ -678,6 +759,7 @@ def wiring_brief(snapshot, node):
         parts.append('hands execution to ' + ', '.join(
             '%s%s' % ({_ports.BRANCH_TRUE: 'true→',
                        _ports.BRANCH_FALSE: 'false→',
+                       _ports.BRANCH_EXHAUSTED: 'exhausted→',
                        _ports.LOOP_OUT: 'loop→'}.get(e.src_role, '→'), e.dst_id)
             for e in outgoing))
     elif not node.is_passive:
@@ -720,7 +802,8 @@ def resolve(snapshot, ref):
 def _branch_order(node, edges):
     """Exec edges of one node in walk order (output, true, false, loop)."""
     order = {_ports.EXEC_OUT: 0, _ports.BRANCH_TRUE: 1,
-             _ports.BRANCH_FALSE: 2, _ports.LOOP_OUT: 3}
+             _ports.BRANCH_FALSE: 2, _ports.BRANCH_EXHAUSTED: 3,
+             _ports.LOOP_OUT: 4}
     return sorted(edges, key=lambda e: (order.get(e.src_role, 9),
                                         e.dst_port))
 
@@ -763,6 +846,8 @@ def walk(snapshot):
                 marker = 'true '
             elif role == _ports.BRANCH_FALSE:
                 marker = 'false '
+            elif role == _ports.BRANCH_EXHAUSTED:
+                marker = 'exhausted '
             elif role == _ports.LOOP_OUT:
                 marker = 'loop '
             for edge in group:
@@ -1230,6 +1315,7 @@ def subtree(snapshot, ref, limit=DIGEST_LIMIT):
                         node.role or '?', (' — via %s' % via) if via else ''))
         for edge in _branch_order(node, snapshot.exec_out_edges(node_id_)):
             marker = {_ports.BRANCH_TRUE: 'true', _ports.BRANCH_FALSE: 'false',
+                      _ports.BRANCH_EXHAUSTED: 'exhausted',
                       _ports.LOOP_OUT: 'loop'}.get(edge.src_role, '')
             visit(edge.dst_id, depth + 1, path | {node_id_},
                   marker or None)

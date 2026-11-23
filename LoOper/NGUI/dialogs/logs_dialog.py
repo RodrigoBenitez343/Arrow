@@ -86,13 +86,22 @@ def nearest_record(records, seconds_of_day):
 def _logs_dir():
     """Where the session Markdown logs live."""
     try:
-        from ...logging_setup import resolve_logs_dir
-        return resolve_logs_dir()
+        # ``logging_setup`` is a top-level module in both source and frozen
+        # builds (main.py imports it the same way).  The old relative
+        # ``from ...logging_setup`` assumed a LoOper.NGUI.dialogs package, but
+        # the frozen build imports this module as NGUI.dialogs, so the 3-dot
+        # import raised ImportError and the fallback pointed the inspector at
+        # _internal/logs (read-only bundle) instead of runtime\logs.
+        from logging_setup import resolve_logs_dir
     except Exception:
-        # source layout: LoOper/NGUI/dialogs/logs_dialog.py -> LoOper/logs
-        return os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(
-                os.path.abspath(__file__)))), "logs")
+        try:
+            from LoOper.logging_setup import resolve_logs_dir
+        except Exception:
+            # source layout: LoOper/NGUI/dialogs/logs_dialog.py -> LoOper/logs
+            return os.path.join(
+                os.path.dirname(os.path.dirname(os.path.dirname(
+                    os.path.abspath(__file__)))), "logs")
+    return resolve_logs_dir()
 
 
 def _tail_lines(path, max_lines=_TAIL_LINES):
@@ -179,9 +188,20 @@ class LogsDialog(ModernDialog):
     """Browse / search / filter the Markdown session logs."""
 
     def __init__(self, parent=None):
-        super().__init__(parent, title=_("Logs"))
+        super().__init__(parent, title=_("Logs"), maximizable=True)
         self.setModal(False)
-        self.resize(1040, 720)
+        # A log browser is read, not filled in: it opens as a big window and
+        # must never be squeezed to its content hint (which is what made the
+        # old dialog a small box around a long log).
+        self._auto_fit = False
+        self._min_w, self._min_h = 900, 600
+        self.setMinimumSize(self._min_w, self._min_h)
+        avail = self._available_geometry()
+        if avail is not None:
+            self.resize(max(1040, int(avail.width() * 0.86)),
+                        max(720, int(avail.height() * 0.86)))
+        else:
+            self.resize(1040, 720)
         self._levels = {lv: lv != "DEBUG" for lv in _LEVELS}
         self._records = []
         self._kept_records = []

@@ -1,11 +1,16 @@
 # element_recorder.py
-from .screenshot_manager import ScreenshotManager
+from .screenshot_manager import ScreenshotManager, visual_crop_region
 from .scroll_manager import ScrollManager
 from .keyboard_handler import KeyboardHandler
 from .mouse_handler import MouseHandler
 from .sequence_manager import SequenceManager
 from pynput import keyboard
 import time
+
+try:  # LoOper/ on sys.path: the app and the test suite both run that way
+    from platform_gate import screenshot as capture_screen
+except ImportError:  # imported as LoOper.*
+    from LoOper.platform_gate import screenshot as capture_screen
 
 
 def attach_click_offset(desc, x, y):
@@ -69,6 +74,15 @@ class ElementRecorder:
         self._drag_from_element = None
         self._right_ctrl_move_capture = None
         self._relative_click_reference = None
+        # Live right-Ctrl drag-crop: {'start', 'last', 'frame'}.  The box the
+        # user draws by hand becomes the click's replay template, so the same
+        # gesture that used to fix a square around the cursor now selects the
+        # exact region to search for.
+        self._visual_crop = None
+        # True from the start of a right-Ctrl press until right Ctrl is
+        # released: the hover gesture (right Ctrl + move) must not also fire
+        # during or after a crop, so the two never step on each other.
+        self._visual_gesture_used = False
         
         print("Desktop recorder started. Drag, copy, paste now reliable.")
 
@@ -81,6 +95,39 @@ class ElementRecorder:
             return provider()
         except Exception:
             return None
+
+    @staticmethod
+    def _screen_size():
+        """(width, height) of the desktop in physical pixels, or None."""
+        try:
+            import pyautogui
+            return tuple(pyautogui.size())
+        except Exception:
+            return None
+
+    @staticmethod
+    def _grab_frame():
+        """Full-desktop frame grabbed while the crop box is still un-drawn.
+
+        The crop is cut from this frame at release, so the overlay's own
+        selection rectangle can never bake into the replay template.
+        """
+        try:
+            return capture_screen(None)
+        except Exception:
+            return None
+
+    def visual_crop_rect(self):
+        """Live hand-drawn crop box (l, t, w, h) physical px, or None.
+
+        Public: the recording overlay polls this to draw the box while the
+        button is held (every other mark hides then).
+        """
+        crop = self._visual_crop
+        if not crop:
+            return None
+        return visual_crop_region(crop.get('start'), crop.get('last'),
+                                  screen_size=self._screen_size())
 
     def _element_descriptor(self, x, y):
         """UIA element descriptor at (x, y) with this click's offset, or None."""
@@ -269,13 +316,40 @@ class ElementRecorder:
         """Handle mouse press events"""
         self.mouse_handler.handle_mouse_press(x, y, button, pressed)
         self._drag_from_element = None
-        if pressed and self.mouse_handler.drag_start is not None:
-            # Capture the SOURCE element NOW: by release a move-drag has already
-            # taken it away from that point.
-            self._drag_from_element = self._element_descriptor(x, y)
+        if not (pressed and self.mouse_handler.drag_start is not None):
+            return
+        if self.visual_marker_active():
+            # Right Ctrl held: this press starts a HAND-DRAWN visual-search box
+            # (drag) - release inside a real box records that box as the
+            # click's template.  A press/release without a drag stays the
+            # legacy 35px visual click (on_mouse_release falls through).
+            self._visual_crop = {'start': (int(x), int(y)),
+                                 'last': (int(x), int(y)),
+                                 'frame': None}
+            self._visual_gesture_used = True
+            # The gesture owns right Ctrl from here: no hover capture.
+            self._right_ctrl_move_capture = None
+            print("\n[VISUAL] Draw the search box - release to record it")
+            return
+        # Capture the SOURCE element NOW: by release a move-drag has already
+        # taken it away from that point.
+        self._drag_from_element = self._element_descriptor(x, y)
 
     def on_mouse_release(self, x, y, button):
         """Handle mouse release events"""
+        crop = self._visual_crop
+        if crop is not None and str(button).lower().endswith('left'):
+            self._visual_crop = None
+            region = visual_crop_region(crop.get('start'), (x, y),
+                                        screen_size=self._screen_size())
+            if region is not None:
+                # The drag DREW the template: it was never a click or a
+                # drag&drop, so drop the pending mouse state.
+                self.mouse_handler.cancel_pending()
+                self._right_ctrl_move_capture = None
+                self._record_visual_crop(region, crop.get('frame'))
+                return
+            # Too small to be a box - the legacy visual click below handles it.
         action = self.mouse_handler.handle_mouse_release(x, y, button)
         if action:
             # Right Ctrl held marks the click as VISUAL: replay must use the
@@ -372,13 +446,51 @@ class ElementRecorder:
             if action.get('type') in ('drag_drop', 'relative_drag_drop'):
                 print(f"  → action count: {self.sequence_manager.get_action_count()}")
 
+    def _record_visual_crop(self, region, frame=None):
+        """Record a click whose replay template is the hand-drawn box.
+
+        The template is the box the user selected and the click point is its
+        centre - exactly what replay reproduces (match the template, click its
+        centre), so the sequence needs no new replay field.
+        """
+        left, top, width, height = region
+        cx, cy = left + width // 2, top + height // 2
+        data = self.screenshot_manager.capture_region_screenshot(region, frame=frame)
+        if not data:
+            # Capture failed: keep the click, fall back to the legacy patch.
+            data = self.screenshot_manager.capture_click_screenshot(
+                cx, cy, element_rect=None)
+        self.flush_current_string()
+        action = {
+            'type': 'click',
+            'button': 'left',
+            'coordinates': {'x': cx, 'y': cy},
+            'screenshot_data': data,
+            'match': 'visual',
+            'timestamp': time.time(),
+        }
+        self._emit_action(action, cx, cy)
+        print(f"\n[VISUAL] Box {width}x{height} at ({left}, {top}) - "
+              f"click centre ({cx}, {cy})")
+
     def on_mouse_move(self, x, y):
+        crop = self._visual_crop
+        if crop is not None:
+            crop['last'] = (int(x), int(y))
+            if (crop.get('frame') is None
+                    and visual_crop_region(crop.get('start'), crop['last']) is not None):
+                # Grab the frame now: the overlay has had a tick to hide its
+                # marks, and the selection box is not drawn into it.
+                crop['frame'] = self._grab_frame()
+            return None
         mods = self.keyboard_handler.modifiers or {}
-        if mods.get('ctrl_r'):
+        if mods.get('ctrl_r') and not self._visual_gesture_used:
             if not self._right_ctrl_move_capture:
                 self._right_ctrl_move_capture = {'start': (x, y), 'last': (x, y)}
             else:
                 self._right_ctrl_move_capture['last'] = (x, y)
+        elif not mods.get('ctrl_r'):
+            self._visual_gesture_used = False
         return None
 
     def handle_keypress(self, key):
@@ -397,6 +509,10 @@ class ElementRecorder:
         action = self.keyboard_handler.handle_keyrelease(key)
         if action:
             self.sequence_manager.add_action(action)
+        if key == keyboard.Key.ctrl_r:
+            # Next right-Ctrl hold is a fresh gesture: hover capture is allowed
+            # again (this hold may have been consumed by a crop box).
+            self._visual_gesture_used = False
         if key == keyboard.Key.ctrl_r and self._right_ctrl_move_capture:
             start_x, start_y = self._right_ctrl_move_capture.get('start', (None, None))
             last_x, last_y = self._right_ctrl_move_capture.get('last', (None, None))

@@ -33,6 +33,7 @@ import subprocess
 import tempfile
 import time
 
+from ....desktop_focus import wait_for_foreground_handoff
 from ....human_cursor import glide_os_cursor
 
 logger = logging.getLogger(__name__)
@@ -187,6 +188,14 @@ class HandleMixin:
                 action_type,
             )
             action_type = 'click'
+
+        # The click must land on the app the chain is driving: while this
+        # process still owns the foreground (the window that just left the
+        # screen, a prompt that just closed) the action hits a window on its
+        # way out and the app receives nothing.  Web mode drives the page
+        # instead - the OS foreground is not involved there.
+        if not web_mode:
+            wait_for_foreground_handoff(what="the handle action")
 
         # ── Determine grounding prompts: agent mode vs manual ──
         grounding_prompt = goal_description

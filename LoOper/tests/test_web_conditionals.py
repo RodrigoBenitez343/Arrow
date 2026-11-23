@@ -1181,6 +1181,19 @@ def test_web_recorder_hover_hold_js():
     assert data["formSelector"] == 'form#survey input[name="q1"]'
     assert data["textInputSelector"] == 'input[type="text"]'
     assert data["switchSelector"] == 'div#settings div[role="switch"]'
+    # Held Insert BARS the press: the marked click is recorded and then swallowed
+    # (default prevented, propagation stopped) so the page never sees it - a
+    # marked row is usually a link, and navigating there made the second mark -
+    # and therefore the row set - impossible.  One recording per press, never
+    # two, and a press without the marker still lands.
+    assert data["barrierPresses"] == 2
+    assert data["barrierSelector"] == "div.barlist > a.brow"
+    assert data["barrierPageSaw"] == 1     # only the non-marking press landed
+    assert data["barrierOk"] is True
+    assert data["barrierOffOk"] is True
+    # Once the hold DEFINED the row set, the clicks that follow the release
+    # navigate the site and stay plain - never a second repeating action.
+    assert data["plainAfterPairEntity"] is False
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")

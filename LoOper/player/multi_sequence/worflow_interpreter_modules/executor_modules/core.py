@@ -64,6 +64,8 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
         self._runtime_needed = False
         self.last_node_summary = None
         self.last_node_id = None
+        # Open screen-access stretch (see _hold_screen_stretch), or None.
+        self._screen_stretch = None
         # Track conditional loops for graph-based while/until loops that
         # need to loop back to the conditional after their branch completes.
         # Keys are conditional node IDs, values track iteration state.
@@ -72,6 +74,17 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
         # ran NO work node (only outputs/conditionals passed through) cannot
         # make progress - it is a dead end, not a loop, and must not re-iterate.
         self._loop_pass_exec = set()
+        # Conditionals a loop-back just reset.  The reset is literal: the
+        # conditional takes a fresh look and decides again, so neither branch
+        # may be armed on the previous iteration's verdict - both wait until it
+        # completes (or is settled) in this pass.
+        self._pending_decisions = set()
+        # The loop subgraph the most recent loop-back just reset.  These nodes
+        # ARE the cycle: a pending verdict from inside the same cycle must not
+        # hold them, or a 3+ node loop deadlocks (head waits on the gating
+        # conditional that waits on the head) and the run dies as
+        # STALL-DEADEND with every loop member still un-completed.
+        self._loop_path_nodes = set()
         # Track how many times each node has been executed (used by Input node
         # loop-awareness: a re-executed Input during loop must show dialog
         # even in agent mode).
@@ -86,7 +99,10 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
         self._code_retry_counts = {}
         self.last_node_summary = None
         self.last_node_id = None
+        self._screen_stretch = None
         self._graph_loop_state.clear()
+        self._pending_decisions.clear()
+        self._loop_path_nodes = set()
         self._node_execution_count.clear()
         # We don't reset runtime environment to avoid reloading venv unnecessarily,
         # but we reset the initialization flags to ensure checks happen if needed.
@@ -129,6 +145,46 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
         if self._node_needs_screen(node):
             return _screen_bus.screen_access()
         return nullcontext()
+
+    # ── Desktop stretch ──────────────────────────────────────────────────
+    # Per-node hide/restore popped the window back into the linger gap between
+    # two desktop nodes (sequence -> an Input node's desktop write), and every
+    # pop-up is a chance for Windows to hand the keyboard back to Arrow - the
+    # next node then typed into the app while the element the replay had
+    # focused received nothing.  A stretch keeps ONE hide open across
+    # adjacent desktop nodes and ends as soon as a node that only thinks (or
+    # drives the browser) starts, so progress still comes back on screen.
+
+    def _holds_window_off(self, node):
+        """True while the app must stay off screen for *node*."""
+        if self._node_needs_screen(node):
+            return True
+        # An Input node looks like a thinking node but can still write on the
+        # desktop (its resolved value goes to the focused element), so it must
+        # not end the stretch.
+        return node.get('type') == 'input'
+
+    def _hold_screen_stretch(self):
+        """Open the desktop stretch (no-op when one is already open)."""
+        if getattr(self, '_screen_stretch', None) is not None:
+            return
+        cm = _screen_bus.screen_access()
+        cm.__enter__()
+        self._screen_stretch = cm
+        logger.debug("Desktop stretch open: app off screen for the desktop phase")
+
+    def _release_screen_stretch(self):
+        """Close the desktop stretch so the window may come back (after the
+        GUI's linger).  Safe to call at any time, any number of times."""
+        cm = getattr(self, '_screen_stretch', None)
+        if cm is None:
+            return
+        self._screen_stretch = None
+        try:
+            cm.__exit__(None, None, None)
+            logger.debug("Desktop stretch ended: window may come back")
+        except Exception:
+            pass
 
     def execute_workflow(self, stop_flag=None, action_handlers=None, chain_file=None, on_node_failed=None, on_output_ready=None, chain_identity=None):
         """
@@ -483,10 +539,21 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
                         'skipped': _stall_id in self.skipped_nodes,
                     }
                     logger.error("[STALL] Node %s details: %s", _stall_id, _stall_deets)
+                    # Loud failure: every stuck node is marked in the GUI, not
+                    # only logged (a stalled run used to end with red nowhere).
+                    if on_node_failed:
+                        try:
+                            on_node_failed(
+                                _stall_id, _stall_node.get('type', 'unknown'),
+                                _stall_node)
+                        except Exception as cb_err:
+                            logger.warning(
+                                f"on_node_failed callback error: {cb_err}")
                 self._record_chain_failure(
                     'stall', '', '',
-                    'Workflow stalled — cannot proceed. Remaining: %s'
-                    % ', '.join(_dead_labels))
+                    'Workflow stalled — cannot proceed. Remaining: %s '
+                    '(deadlock: each remaining node waits on another node of '
+                    'the same loop)' % ', '.join(_dead_labels))
                 self._cleanup_run_context()
                 return False
             
@@ -555,6 +622,15 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
             except Exception:
                 pass
             
+            # Keep the app off screen for a whole desktop stretch: adjacent
+            # desktop nodes (and Input nodes that may write on the desktop)
+            # share one hide, so the window cannot pop back into the gap and
+            # take the keyboard with it.  A node that only thinks ends it.
+            if self._holds_window_off(node):
+                self._hold_screen_stretch()
+            else:
+                self._release_screen_stretch()
+
             # Execute the node based on its type
             success = False
             conditional_result = None
@@ -567,6 +643,21 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
                     success = self._execute_sequence_node(node, stop_flag) is not None
             elif node['type'] == 'web_sequence':
                 success = self._execute_web_sequence_node(node, stop_flag) is not None
+                # The repeating-element set running out is this node's branch
+                # verdict: with the 'entity_exhausted' toggle ON the node routes
+                # that port instead of its base 'output'.  Without the toggle the
+                # node is not a branch source and this value is never read.
+                if success and self._is_branch_source(node):
+                    conditional_result = bool(getattr(
+                        self.sequence_executor, '_web_entity_exhausted', False))
+                    # Kept on the node like a conditional's verdict: the branch
+                    # marker and the dependency gate re-derive the taken port
+                    # from it after a reload/loop-back.
+                    node['last_conditional_result'] = conditional_result
+                    logger.info(
+                        "Web sequence %s entity_exhausted=%s",
+                        current_node_id, conditional_result,
+                    )
             elif node['type'] == 'conditional':
                 # For conditional nodes, evaluate the condition and store the result
                 conditional_data = node['data']
@@ -688,6 +779,7 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
             if success:
                 # Mark node as completed
                 completed_nodes.add(current_node_id)
+                self._pending_decisions.discard(current_node_id)
                 last_completed_node_id = current_node_id
                 self.last_node_id = current_node_id
                 self._record_last_node_summary(current_node_id, node, conditional_result)
@@ -725,16 +817,26 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
 
                 # ── Mirror captured web page data into the port-scoped store ──
                 # The web sequence executor holds the browser; it stashes the
-                # user-toggled page items after replay.  Publish them here so
-                # downstream nodes reading the ctx_out data port (LLM/code/
-                # conditional) see the page content.
+                # user-toggled page items after replay.  Each item is published
+                # under the port's OWN name (its toggle put a port on the node),
+                # so an edge from 'page_text'/'url'/... resolves the value - and
+                # the named-variable channel is mirrored too, which is what
+                # code/LLM conditions and Output nodes read.
                 if node['type'] == 'web_sequence':
                     try:
                         _ws_data = getattr(self.sequence_executor, '_web_page_data', {}) or {}
                         if _ws_data:
-                            self.port_store.set_output(
-                                self.chain_id, current_node_id, 'ctx_out', _ws_data
-                            )
+                            for _ws_port, _ws_val in _ws_data.items():
+                                # Data ports only: 'entity_exhausted' is the
+                                # BRANCH verdict, published as a line of the
+                                # rendered context, never as a data channel.
+                                if _ws_port not in _WEB_DATA_PORTS:
+                                    continue
+                                self.port_store.set_output(
+                                    self.chain_id, current_node_id, _ws_port, _ws_val)
+                                self.llm_executor.set_variable(
+                                    f"node_{current_node_id}_output_{_ws_port}",
+                                    _ws_val)
                             _ws_text = _render_web_page_data(_ws_data)
                             self.port_store.set_output(
                                 self.chain_id, current_node_id, 'context', _ws_text
@@ -748,7 +850,7 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
                             # the full page text into the prompt, bypassing
                             # ComoRAG consolidation and overflowing the
                             # llama.cpp context (206k tokens > 20480 cap).
-                            # Page data travels via ctx_out/context ports only.
+                            # Page data travels via its named ports/context only.
                     except Exception as _ws_err:
                         logger.warning(
                             "web ctx mirror failed for %s: %s",
@@ -812,18 +914,15 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
                 chain_logger.info(f"Node {current_node_id} COMPLETED successfully")
                 self._apply_extra_delay(node, stop_flag)
                 
-                # Handle branching (conditionals and branch-capable inputs)
+                # Handle branching (conditionals, branch-capable inputs and
+                # toggle-branched web sequences)
                 branch_node = None
                 if self._is_branch_source(node):
-                    # Determine which branch to follow.  Orchestrators branch
-                    # on fulfilment ('output' achieved / 'route' not);
-                    # conditionals and decision Inputs branch on true/false.
-                    if self._is_orchestrator_like(node):
-                        _chosen_bucket = 'output' if conditional_result else 'route'
-                        _unchosen_bucket = 'route' if conditional_result else 'output'
-                    else:
-                        _chosen_bucket = 'true' if conditional_result else 'false'
-                        _unchosen_bucket = 'false' if conditional_result else 'true'
+                    # Which two buckets this node chooses between: conditionals
+                    # and decision Inputs branch on true/false, orchestrators on
+                    # output/route, a web sequence on output/entity_exhausted.
+                    _chosen_bucket, _unchosen_bucket = self._branch_buckets(
+                        node, conditional_result)
                     branch_node = self._get_conditional_branch_node(node, conditional_result)
                     if branch_node:
                         # Mark the chosen branch in the conditional node
@@ -864,10 +963,12 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
                 if self._is_branch_source(node):
                     if branch_node:
                         next_nodes.append(branch_node)
-                    # Orchestrator ports are multi-output: EVERY target of the
-                    # taken bucket drives, not only the first (which serves as
-                    # the chosen-branch marker for the dependency gate).
-                    if self._is_orchestrator_like(node):
+                    # Orchestrator and WEB SEQUENCE branch ports are
+                    # multi-output: EVERY target of the taken bucket drives,
+                    # not only the first (which serves as the chosen-branch
+                    # marker for the dependency gate).
+                    if (self._is_orchestrator_like(node)
+                            or str(node.get('type')) == 'web_sequence'):
                         _b_conns = node.get('connections', {}) or {}
                         if isinstance(_b_conns, dict):
                             for _c in (_b_conns.get(_chosen_bucket) or []):
@@ -896,26 +997,30 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
                         )
                         # Initialize/update loop iteration state for the source node
                         if current_node_id not in self._graph_loop_state:
-                            _max_l = int(
-                                conditional_data.get('max_loops', 100)
-                                if node['type'] == 'conditional' else 100
-                            )
-                            if node['type'] != 'conditional':
-                                # A loop driven by a sequence/code node around
-                                # a conditional honors the conditional's
-                                # max_loops cap instead of the generic 100.
+                            # Only a real graph loop (loop_type set on the
+                            # conditional) is capped by max_loops.  A plain
+                            # branch back-edge retries until its exit branch is
+                            # taken or ESC: 0 == unlimited.
+                            _max_l = 0
+                            if node['type'] == 'conditional':
+                                if str((conditional_data or {}).get('loop_type', '') or '').strip():
+                                    _max_l = int(conditional_data.get('max_loops', 10) or 0)
+                            else:
+                                # A loop driven by a sequence/code node around a
+                                # loop conditional honors that conditional's
+                                # max_loops cap instead of none at all.
                                 try:
                                     for _pid in self._collect_downstream_path(
                                         current_node_id, target_id
                                     ):
                                         _pnd = self.workflow_graph.get(_pid, {}) or {}
                                         if _pnd.get('type') == 'conditional':
-                                            _max_l = int(
-                                                (_pnd.get('data', {}) or {}).get(
-                                                    'max_loops', 100
-                                                ) or 100
-                                            )
-                                            break
+                                            _pnd_data = _pnd.get('data', {}) or {}
+                                            if str(_pnd_data.get('loop_type', '') or '').strip():
+                                                _max_l = int(
+                                                    _pnd_data.get('max_loops', 10) or 0
+                                                )
+                                                break
                                 except Exception:
                                     pass
                             self._graph_loop_state[current_node_id] = {
@@ -934,16 +1039,39 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
                         # conditional if a runaway loop ever becomes a risk.
                         path_nodes = self._collect_downstream_path(current_node_id, target_id)
                         logger.info(
-                            "[LOOP] Iteration %d/%d for source %s (%s) → %s (%s), "
+                            "[LOOP] Iteration %d%s for source %s (%s) → %s (%s), "
                             "reset path: %s",
-                            state['iteration'], state['max_iterations'],
+                            state['iteration'],
+                            f"/{state['max_iterations']}"
+                            if state['max_iterations'] > 0 else "/∞",
                             current_node_id, _source_node_type,
                             target_id, _target_node_type,
                             list(path_nodes),
                         )
+                        # Mark the reset subgraph as the ACTIVE loop path.  Its
+                        # members re-arm through the normal dependency order
+                        # (the head runs first); they are not held by verdicts
+                        # from the same cycle they belong to.
+                        self._loop_path_nodes = set(path_nodes)
                         for nid in path_nodes:
                             completed_nodes.discard(nid)
                             self.skipped_nodes.discard(nid)
+                            _path_node = self.workflow_graph.get(nid, {}) or {}
+                            if _path_node.get('type') == 'conditional':
+                                # The reset is literal: the conditional looks at
+                                # the screen again and decides again, so its
+                                # previous verdict must not gate either branch.
+                                # Both stay blocked until it re-runs.
+                                _path_node.pop('chosen_branch_node', None)
+                                _path_node.pop('last_conditional_result', None)
+                                (_path_node.get('data') or {}).pop(
+                                    'chosen_branch_node', None)
+                                # The loop-back SOURCE already decided in the
+                                # pass that produced this back-edge, and the
+                                # loop re-enters upstream of it: holding its
+                                # dependents would deadlock the cycle.
+                                if nid != current_node_id:
+                                    self._pending_decisions.add(nid)
                         # Also dequeue any node that has an input from a loop-path
                         # node (e.g. Context node connected to Router's context
                         # port).  These sit on side branches and would otherwise
@@ -994,6 +1122,19 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
                         # just-completed loop iteration.  Nodes outside the path
                         # (e.g. the entry Input node, prior Conditional outputs)
                         # are stale across loop iterations.
+                        # Payload feeders: nodes OUTSIDE the loop path whose
+                        # output feeds a path node (e.g. the job-list import
+                        # that seeds the loop head).  Their output must survive
+                        # the iteration: clearing it left the head re-running on
+                        # an empty input while its edge stayed wired.
+                        _loop_feeds = set()
+                        for _pnode_id in path_nodes:
+                            _pnode = self.workflow_graph.get(_pnode_id, {}) or {}
+                            for _inp in _pnode.get('inputs', []) or []:
+                                if str(_inp.get('input_port', 'input')) not in ('input', '', None):
+                                    continue
+                                _loop_feeds.add(_inp.get('from_node'))
+                        _loop_feeds -= set(path_nodes)
                         _cleared_nodes = []
                         _preserved_nodes = []
                         try:
@@ -1006,7 +1147,8 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
                                 # re-iteration (the sub-chain LLM would
                                 # generate without context from iteration 2
                                 # onwards).
-                                if _nid in path_nodes or _n.get('type') == 'context':
+                                if (_nid in path_nodes or _nid in _loop_feeds
+                                        or _n.get('type') == 'context'):
                                     _preserved_nodes.append(_nid)
                                     continue
                                 self.port_store.clear_node(chain_id, _nid)
@@ -1174,6 +1316,9 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
 
         This method is idempotent — multiple calls are safe.
         """
+        # The run is over: no desktop stretch may outlive it, or the window
+        # would stay hidden forever.
+        self._release_screen_stretch()
         # Prevent double-cleanup (e.g. stop-flag return + normal exit)
         if getattr(self, '_cleanup_done', False):
             return
@@ -1452,20 +1597,43 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
         'handle', 'input', 'chain_import', 'orchestrator', 'container',
     })
 
+    # Conditions that re-read the screen.  Their verdict can flip on a later
+    # pass even when no work node ran, so a decision-only pass through one is a
+    # retry, not a dead end.
+    _SCREEN_CONDITIONS = frozenset({
+        'presence', 'absence', 'ocr', 'presence_trigger', 'absence_trigger',
+        'ocr_trigger', 'layout_match',
+    })
+
     def _loop_pass_is_dead_end(self, target_id):
         """True when a just-finished loop pass is a dead end, not a loop.
 
         A back-edge whose pass executed only outputs/conditionals (no work
-        node) can never make progress, so re-iterating it just spins - e.g. a
-        decision ladder whose every branch evaluates false.  Such a pass must
-        end the chain instead of being treated as a repeatable loop.
+        node) and re-read no screen condition can never make progress, so
+        re-iterating it just spins - e.g. a decision ladder whose every branch
+        evaluates false.  Such a pass must end the chain instead of being
+        treated as a repeatable loop.  A pass that DID read the screen is a
+        legitimate retry: the next pass may see something different.
         """
         if self.workflow_graph.get(target_id, {}).get('type') != 'conditional':
             return False
-        return not any(
-            (self.workflow_graph.get(_p, {}) or {}).get('type') in self._WORK_NODE_TYPES
-            for _p in self._loop_pass_exec
-        )
+        _pass_nodes = [
+            self.workflow_graph.get(target_id, {}) or {}
+        ] + [
+            self.workflow_graph.get(_p, {}) or {} for _p in self._loop_pass_exec
+        ]
+        if any(_n.get('type') in self._WORK_NODE_TYPES for _n in _pass_nodes):
+            return False
+        for _n in _pass_nodes:
+            if _n.get('type') != 'conditional':
+                continue
+            _nd = _n.get('data') or {}
+            _ct = str(
+                _nd.get('condition_type') or _nd.get('trigger_type') or 'presence'
+            ).strip().lower()
+            if _ct in self._SCREEN_CONDITIONS:
+                return False
+        return True
 
     def _collect_branch_nodes(self, conditional_id):
         """
@@ -1705,6 +1873,19 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
                         
                     cond_node['last_conditional_result'] = fresh_result
                     state['loop_result'] = fresh_result
+                    # Publish the FRESH decision too.  The branch nodes are
+                    # about to be reset, and they gate on chosen_branch_node -
+                    # leaving the previous iteration's target there lets an
+                    # already-reset branch node fire out of turn.
+                    try:
+                        _fresh_branch = self._get_conditional_branch_node(
+                            cond_node, fresh_result)
+                        if _fresh_branch:
+                            cond_node['chosen_branch_node'] = _fresh_branch
+                            (cond_node.get('data') or {})[
+                                'chosen_branch_node'] = _fresh_branch
+                    except Exception:
+                        pass
             except Exception as e:
                 logger.error(f"Error re-evaluating graph loop condition: {e}", exc_info=True)
                 should_loop = False
@@ -1813,10 +1994,16 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
 
 def _render_web_page_data(data):
     """Render the extracted page items dict as labeled text for LLM/legacy
-    variable consumption (the structured dict stays on the ctx_out port)."""
+    variable consumption (each item ALSO lands on its own named port)."""
     parts = []
     for key, val in (data or {}).items():
         if val is not None and str(val).strip():
             parts.append(f"[{key}]\n{val}")
     return "\n\n".join(parts)
+
+
+#: Web-sequence page items that are published as DATA (port + named variable).
+#: 'entity_exhausted' is deliberately absent: it is a BRANCH port (execution
+#: routing), so publishing a value would make it look like a data channel.
+_WEB_DATA_PORTS = ('page_text', 'page_html', 'title', 'url')
 

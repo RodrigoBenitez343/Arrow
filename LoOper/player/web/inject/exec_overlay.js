@@ -8,10 +8,16 @@
 // Python engine (window.__wvpExecMark).  Every node is pointer-events:none (and
 // tagged data-wvp-exec) so it never intercepts or re-records anything.
 //
-// The cursor is the whole point: the browser owns its own pointer here, so a web
-// sequence never drags the user's real mouse (and the desktop player's animated
-// cursor with it) across the screen.  Its glide carries the same human read the
-// desktop path has - a curved, eased, distance-timed path (player/human_cursor).
+// The cursor is not a second cursor: the REAL pointer carries the app's arrow
+// (player/human_cursor) into the same point this overlay boxes, so the page is
+// walked with the ONE cursor the user knows.  The drawn arrow below is only a
+// fallback for a headless / parked OS pointer (window.__wvpExecOs(false)).
+//
+// When the real pointer is the cursor, the TRAIL is its trail too: it comes from
+// the page's own mousemove events (the engine glides the OS pointer, and the
+// trusted CDP moves it dispatches along the same path reach this listener), not
+// from a private page cursor.  That private cursor started at the viewport
+// centre and drew a line across Chrome, unrelated to where the pointer was.
 //
 // Gated on a sessionStorage flag (per-origin, survives same-origin navigation)
 // exactly like the recording overlay, and re-asserted on every page / DOM
@@ -29,14 +35,29 @@
   if (window.__wvpExec) return;
   window.__wvpExec = true;
   var ON_KEY = 'looper.web.execOverlay';
+  var OS_KEY = 'looper.web.execOsCursor';
   var TTL = 5000;            // ms a mark / trail point stays visible
   var COLOR = '255,140,0';   // orange
+  // The cursor is the APP'S OWN arrow (NGUI/widgets/agent_dot.py), never the
+  // platform cursor: same 4-point head - tip at the local origin, body down-
+  // right, so it points up-left like a real pointer - and the same red while a
+  // run is executing (agent_dot.DOT_EXECUTE_COLOR).
+  var CURSOR_RGB = '239,68,68';
+  var CURSOR_TIP_RGB = '255,143,58';  // its hue-shifted tip tint
+  var CURSOR_HALO = 0.27;             // the desktop halo's alpha (70/255)
+  var CURSOR_HALO_W = 6;
+  var CURSOR_PTS = [[0, 0], [21, 10], [12, 12], [10, 21]];
   // Virtual-cursor glide, mirroring player/human_cursor.py: a nearby target
   // still reads as motion, a far one never reads as "scripted slow".
   var GLIDE_MIN_MS = 180;
   var GLIDE_MAX_MS = 550;
   var GLIDE_PX_PER_S = 1600;
   var TRAIL_SAMPLE_MS = 45;  // how often the walked path drops a trail point
+  // The arrow turns its TIP into the direction it is travelling, so it rides
+  // the trail it draws instead of pointing at a fixed corner for a whole walk.
+  var HEADING_BASE = -Math.PI * 3 / 4;  // the head as drawn points UP-LEFT
+  var HEADING_EASE = 0.35;          // per frame: follows the path, never snaps
+  var HEADING_MIN_PX = 0.6;         // below this a frame is noise, not movement
 
   var canvas = null;
   var banner = null;
@@ -44,6 +65,11 @@
   var marks = [];            // {x, y, w, h, t, label, click}
   var cursor = null;         // {x, y} where the virtual pointer rests
   var glide = null;          // in-flight walk to the action's target
+  var heading = HEADING_BASE;  // where the arrow currently points (radians)
+  // True while the REAL pointer is the cursor (the app's arrow rides it): the
+  // page must then draw the trail and the boxes ONLY, never a second arrow.
+  var osCursor = false;
+  try { osCursor = sessionStorage.getItem(OS_KEY) === 'on'; } catch (e) {}
   var trailedAt = 0;
   var action = '';
   var raf = null;
@@ -131,6 +157,7 @@
     // The walk dies with the canvas: a later enable() must not resume it from a
     // position this page no longer shows.
     cursor = glide = null;
+    heading = HEADING_BASE;
   }
 
   function start() {
@@ -171,15 +198,36 @@
     return dur;
   }
 
+  // The REAL pointer's own movement, which is what the trail must draw.  It
+  // arrives as the engine glides the OS pointer, and as the trusted CDP moves
+  // it dispatches over the same curve - either way these are the page's real
+  // pointer coordinates, so the line is attached to the cursor the user sees.
+  function onPointerMove(e) {
+    if (!osCursor || !wanted()) return;
+    var x = e.clientX, y = e.clientY;
+    if (!isFinite(x) || !isFinite(y)) return;
+    if (cursor) turnHeading(x - cursor.x, y - cursor.y);
+    cursor = { x: x, y: y };
+    var now = Date.now();
+    if (now - trailedAt > TRAIL_SAMPLE_MS) {
+      trailedAt = now;
+      pts.push({ x: x, y: y, t: now });
+    }
+    if (raf === null) start();   // its own events keep the frame loop alive
+  }
+  document.addEventListener('mousemove', onPointerMove, true);
+
   // Advance the walk; returns the cursor position for THIS frame.
   function stepGlide(now) {
     if (!glide) return cursor;
+    var was_x = cursor ? cursor.x : null, was_y = cursor ? cursor.y : null;
     var u = Math.min(1, (now - glide.t0) / Math.max(1, glide.dur));
     var e = easeInOut(u), m = 1 - e;
     cursor = {
       x: m * m * glide.x0 + 2 * m * e * glide.cx + e * e * glide.x1,
       y: m * m * glide.y0 + 2 * m * e * glide.cy + e * e * glide.y1,
     };
+    if (was_x !== null) turnHeading(cursor.x - was_x, cursor.y - was_y);
     // Sample the path as it is WALKED, so the trail is the cursor's own line
     // instead of one straight hop between action points.
     if (now - trailedAt > TRAIL_SAMPLE_MS) {
@@ -190,23 +238,42 @@
     return cursor;
   }
 
+  // Aim the arrow along its own motion, eased so it follows the drawn line
+  // instead of snapping from one angle to the next.  A sub-pixel step is
+  // noise (the eased curve crawls near its end): it must not spin the arrow.
+  function turnHeading(dx, dy) {
+    var len = Math.sqrt(dx * dx + dy * dy);
+    if (!isFinite(len) || len < HEADING_MIN_PX) return;
+    var target = Math.atan2(dy, dx);
+    var diff = Math.atan2(Math.sin(target - heading), Math.cos(target - heading));
+    heading += diff * HEADING_EASE;
+  }
+
   function drawCursor(ctx, x, y) {
     ctx.save();
+    // The TIP is the anchor: the arrow turns ABOUT it, so the point stays
+    // exactly on the walked position while the body swings into the heading.
+    ctx.translate(x, y);
+    ctx.rotate(heading - HEADING_BASE);  // local up-left -> travel direction
     ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(x, y + 17);
-    ctx.lineTo(x + 4.5, y + 12.5);
-    ctx.lineTo(x + 7.6, y + 19);
-    ctx.lineTo(x + 10.6, y + 17.2);
-    ctx.lineTo(x + 7.6, y + 11);
-    ctx.lineTo(x + 13, y + 11);
+    ctx.moveTo(CURSOR_PTS[0][0], CURSOR_PTS[0][1]);
+    for (var i = 1; i < CURSOR_PTS.length; i++) {
+      ctx.lineTo(CURSOR_PTS[i][0], CURSOR_PTS[i][1]);
+    }
     ctx.closePath();
-    ctx.fillStyle = 'rgba(255,255,255,0.95)';
-    ctx.fill();
-    ctx.lineWidth = 1.4;
+    // Soft halo in the same hue (no hard border), exactly like the desktop
+    // arrow, so the red head reads on a white page as well as a dark one.
+    ctx.lineWidth = CURSOR_HALO_W;
     ctx.lineJoin = 'round';
-    ctx.strokeStyle = 'rgba(' + COLOR + ',0.95)';
+    ctx.strokeStyle = 'rgba(' + CURSOR_RGB + ',' + CURSOR_HALO + ')';
     ctx.stroke();
+    // Fill: the desktop gradient - the hue-shifted tint at the tip falling to
+    // the base red at the back.
+    var grad = ctx.createLinearGradient(0, 0, 12, 12);
+    grad.addColorStop(0, 'rgb(' + CURSOR_TIP_RGB + ')');
+    grad.addColorStop(1, 'rgb(' + CURSOR_RGB + ')');
+    ctx.fillStyle = grad;
+    ctx.fill();
     ctx.restore();
   }
 
@@ -266,7 +333,7 @@
 
     // The action sits BESIDE the EXECUTING tag (one line), not under it.
     if (banner) banner.textContent = 'EXECUTING  \u00b7  ' + (action || '...');
-    if (pen) drawCursor(ctx, pen.x, pen.y);
+    if (pen && !osCursor) drawCursor(ctx, pen.x, pen.y);
     prune(now);
     // Keep animating only while there is something to show (marks / trail fade
     // out after TTL, the cursor keeps walking until it reaches its target).
@@ -291,7 +358,11 @@
       // The overlay is gated on the sessionStorage flag: with it OFF nothing is
       // drawn, so parking the cursor (no walk) is the honest state.
       if (wanted()) {
-        dur = startGlide(tx, ty);
+        // With the REAL pointer as the cursor there is nothing to walk: the
+        // engine glides it (same distance-based duration), and the pointer's own
+        // mousemove draws the trail.  0 = "let the caller's curve pace it",
+        // which is the same curve human_cursor uses.
+        dur = osCursor ? 0 : startGlide(tx, ty);
       } else {
         cursor = { x: tx, y: ty };
         pts.push({ x: tx, y: ty, t: now });
@@ -301,9 +372,26 @@
     return dur;
   };
 
+  // The real pointer is the cursor (default): the engine glides it with the
+  // app's arrow.  "off" draws the in-page arrow instead - a headless run, or a
+  // machine where the OS pointer must stay untouched.
+  window.__wvpExecOs = function (on) {
+    osCursor = !!on;
+    try { sessionStorage.setItem(OS_KEY, osCursor ? 'on' : 'off'); } catch (e) {}
+    if (osCursor) {
+      // Drop any synthetic walk/trail: what is drawn from now on must come from
+      // the real pointer, never from the private page cursor's stale position.
+      glide = null;
+      cursor = null;
+      pts = [];
+    }
+    try { start(); } catch (e) {}
+  };
+
   window.__wvpExecOn = function () {
     try { sessionStorage.setItem(ON_KEY, 'on'); } catch (e) {}
     pts = []; marks = []; action = ''; cursor = null; glide = null;
+    heading = HEADING_BASE;
     try { reassert(); } catch (e) {}
   };
   window.__wvpExecOff = function () {

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Paths the FileProvider may serve to the package installer. -->
+<paths>
+  <files-path name="files" path="." />
+  <cache-path name="cache" path="." />
+  <external-files-path name="external" path="." />
+</paths>
