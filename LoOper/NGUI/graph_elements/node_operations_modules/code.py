@@ -71,6 +71,7 @@ class CodeOperationsMixin:
                 node.set_property('description', description)
                 node.set_property('gen_model', gen_model)
                 node.set_property('gen_prompt', gen_prompt)
+                node.set_property('llamacpp_kv_type', code_node_data.get('llamacpp_kv_type', '') or '')
                 node.set_property('dependencies', json.dumps(dependencies))
                 node.set_property('memory_context', json.dumps(memory_context))
 
@@ -123,6 +124,7 @@ class CodeOperationsMixin:
                 node.set_property('timeout', str(config.get('timeout', 30)))
                 node.set_property('gen_model', config.get('gen_model', 'llama3.2:latest'))
                 node.set_property('gen_prompt', config.get('gen_prompt', ''))
+                node.set_property('llamacpp_kv_type', config.get('llamacpp_kv_type', '') or '')
                 node.set_property('description', config.get('description', ''))
                 # New fields
                 node.set_property('dependencies', json.dumps(config.get('dependencies', [])))

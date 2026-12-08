@@ -986,3 +986,13 @@ def test_is_kv_cache_oom():
     )
     assert not lce._is_kv_cache_oom("")
 
+
+def test_server_truncated_reads_llama_server_limit_fields():
+    # llama-server never sends "truncated"; a budget stop is stopped_limit.
+    assert lce._server_truncated({"stopped_limit": True, "stopped_eos": False})
+    assert lce._server_truncated({"stop_type": "limit"})
+    assert not lce._server_truncated({"stopped_limit": False, "stopped_eos": True})
+    assert not lce._server_truncated({})
+    assert not lce._server_truncated(None)
+    # An explicit field still wins (fake servers in tests use it).
+    assert lce._server_truncated({"truncated": True})

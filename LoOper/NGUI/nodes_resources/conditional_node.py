@@ -122,6 +122,7 @@ class ConditionalNode(BaseNode):
             'Condition to evaluate: [user describes the condition here]')
         self.create_property('llm_timeout', '10.0')
         self.create_property('llm_use_vision', 'false')  # capture screenshot + send to VLM
+        self.create_property('llm_kv_type', '')          # KV cache quant (local engine)
         
         # Loop-specific fields (empty by default — only set by loop conditional dialog)
         self.create_property('loop_type', '')
@@ -156,6 +157,7 @@ class ConditionalNode(BaseNode):
         self.create_property('web_llm_model', '')
         self.create_property('web_llm_prompt', '')
         self.create_property('web_llm_timeout', '10.0')
+        self.create_property('web_llm_kv_type', '')
         # layout_match target window rect + scroll behaviour
         self.create_property('web_layout_x', '')
         self.create_property('web_layout_y', '')
@@ -286,6 +288,7 @@ class ConditionalNode(BaseNode):
             self.set_property('llm_prompt', condition_data.get('prompt', self.get_property('llm_prompt') or ''))
             self.set_property('llm_timeout', str(condition_data.get('timeout', float(self.get_property('llm_timeout') or 10.0))))
             self.set_property('llm_use_vision', str(condition_data.get('use_vision', self.get_property('llm_use_vision') or 'false')).lower())
+            self.set_property('llm_kv_type', str(condition_data.get('kv_type') or ''))
     
     def get_condition_config(self):
         """Get the condition configuration for this node"""
@@ -325,7 +328,8 @@ class ConditionalNode(BaseNode):
                 'model': self.get_property('llm_model') or self.condition_data.get('model', ''),
                 'prompt': self.get_property('llm_prompt') or self.condition_data.get('prompt', ''),
                 'timeout': float(self.get_property('llm_timeout') or self.condition_data.get('timeout', 10.0)),
-                'use_vision': self.get_property('llm_use_vision') or self.condition_data.get('use_vision', 'false')
+                'use_vision': self.get_property('llm_use_vision') or self.condition_data.get('use_vision', 'false'),
+                'kv_type': self.get_property('llm_kv_type') or '',
             })
         
         return config

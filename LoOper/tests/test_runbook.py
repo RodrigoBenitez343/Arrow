@@ -83,9 +83,9 @@ def test_markdown_renders_modes_and_ports():
 
 
 def test_docs_file_matches_the_runbook():
-    """docs/NODE_RUNBOOK.md must be byte-equal to render_markdown()."""
+    """LoOper/docs/NODE_RUNBOOK.md must be byte-equal to render_markdown()."""
     here = os.path.dirname(os.path.abspath(__file__))
-    path = os.path.join(os.path.dirname(os.path.dirname(here)),
+    path = os.path.join(os.path.dirname(here),
                         'docs', 'NODE_RUNBOOK.md')
     if not os.path.isfile(path):
         pytest.skip('generated runbook doc is not present')

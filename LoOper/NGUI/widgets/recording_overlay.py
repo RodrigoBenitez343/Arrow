@@ -50,7 +50,8 @@ import queue
 import threading
 import time
 
-from PyQt5.QtCore import QRect, Qt, QTimer
+from PyQt5.QtCore import QRect, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import QApplication, QFrame, QLabel, QWidget
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,11 @@ _DRAW_MS = 16          # GUI redraw + button-watch cadence
 _HIT_MIN_MOVE = 3      # px the cursor must move before a new UIA hit-test
 _HIT_IDLE_S = 0.03     # worker sleep between polls
 _ANCESTOR_LIMIT = 12   # control-view ancestors captured per element
+_ACTION_TTL_S = 2.5
+_FINISH_S = 2.2
+_GAP = 20
+_EDGE = 8
+_FOLLOW = 0.35
 
 _BOX_QSS = "background: transparent; border: 2px solid #00e0b8;"
 _LABEL_QSS = (
@@ -82,6 +88,16 @@ _CHEAT_QSS = (
     "background: rgba(0,32,26,0.82); color: #00e0b8;"
     "border: 1px solid rgba(0,224,184,0.55); border-radius: 6px;"
     "padding: 8px 12px; font: 11px monospace;"
+)
+_BUBBLE_QSS = (
+    "background: rgba(0,50,42,0.92); color: #d6fff5;"
+    "border: 1px solid rgba(0,224,184,0.85); border-radius: 6px;"
+    "padding: 5px 10px; font: 12px monospace;"
+)
+_FINISH_QSS = (
+    "background: #00e0b8; color: #00201a;"
+    "border: 1px solid #d6fff5; border-radius: 6px;"
+    "padding: 6px 12px; font: bold 12px monospace;"
 )
 # The desktop recorder's real gestures (recorder/element_recorder.py):
 _CHEAT_TEXT = (
@@ -114,6 +130,55 @@ _CONTROL_TYPES = {
     50027: "Thumb", 50028: "DataGrid", 50029: "DataItem", 50030: "Document",
     50031: "SplitButton", 50032: "Window", 50033: "Pane",
 }
+
+
+def _action_text(action) -> str:
+    """One short, human-readable label for a recorded desktop action."""
+    kind = str((action or {}).get("type") or "action").strip().lower()
+    element = (action or {}).get("element")
+    element = element if isinstance(element, dict) else {}
+    target = " ".join(str(element.get("name") or element.get("label") or "").split())[:36]
+    if kind in ("click", "double_click", "ctrl_click", "shift_click",
+                "relative_click", "absolute_click"):
+        label = kind.replace("_", " ")
+        button = str((action or {}).get("button") or "left")
+        if kind == "click" and button != "left":
+            label = f"{button} {label}"
+        if (action or {}).get("match") == "visual":
+            label = "visual click"
+        if target:
+            label += f' "{target}"'
+        return label
+    if kind in ("drag_drop", "relative_drag_drop"):
+        return "drag & drop"
+    if kind == "type_string":
+        count = len(str((action or {}).get("text") or ""))
+        return f"type {count} chars" if count else "type text"
+    if kind == "typing":
+        try:
+            count = int((action or {}).get("count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        return f"typing {count} {'char' if count == 1 else 'chars'}" if count else "typing"
+    if kind == "key_event":
+        modifiers = [str(m).title() for m in ((action or {}).get("modifiers") or [])]
+        combo = "+".join(modifiers + [str((action or {}).get("key") or "key")])
+        state = str((action or {}).get("state") or "")
+        return f"key {combo} {state}".rstrip()
+    if kind == "keystroke":
+        return f"key {(action or {}).get('key') or 'key'}"
+    if kind == "clipboard":
+        return str((action or {}).get("operation") or "clipboard")
+    if kind == "scroll":
+        delta = (action or {}).get("total_delta") or 0
+        direction = (action or {}).get("direction") or ("down" if delta > 0 else "up")
+        return f"scroll {direction} {abs(int(delta))} px"
+    if kind == "move_to":
+        point = (action or {}).get("coordinates") or {}
+        return f"move to ({point.get('x', '?')}, {point.get('y', '?')})"
+    if kind in ("wait", "sleep", "delay"):
+        return f"wait {(action or {}).get('duration', '')}".rstrip()
+    return kind.replace("_", " ")
 
 # COM objects are apartment-bound, so the IUIAutomation instance is per-thread.
 # The platform gate owns that singleton.
@@ -284,7 +349,9 @@ def element_at(x, y):
 
 
 class RecordingOverlay(QWidget):
-    """Click-through element marker + modifier cheat sheet for recording."""
+    """Click-through element marker, action bubble, and recording cheat sheet."""
+
+    _finishRequested = pyqtSignal(str)
 
     def __init__(self, stop_event: threading.Event,
                  mouse_down_event: threading.Event, parent=None, title=''):
@@ -303,6 +370,10 @@ class RecordingOverlay(QWidget):
         # queued here and answered by _hit_loop, the thread that owns UIA.
         self._req = queue.Queue()
         self._serving = threading.Event()
+        self._action_queue = queue.Queue()
+        self._action_text = ""
+        self._action_shown_at = 0.0
+        self._finishing = threading.Event()
 
         self.setWindowFlags(
             Qt.FramelessWindowHint
@@ -321,6 +392,14 @@ class RecordingOverlay(QWidget):
         self._label = QLabel(self)
         self._label.setStyleSheet(_LABEL_QSS)
         self._label.hide()
+
+        # One row beside the pointer, matching the execution overlay's bubble.
+        self._bubble = QLabel(self)
+        self._bubble.setStyleSheet(_BUBBLE_QSS)
+        self._bubble.setWordWrap(False)
+        self._bubble.setMaximumWidth(560)
+        self._bubble.hide()
+        self._finishRequested.connect(self._show_finished)
 
         # Template-crop preview (see _draw_crop): the region that becomes the
         # click's replay template, so the user sees what replay will search
@@ -371,6 +450,30 @@ class RecordingOverlay(QWidget):
             self._crop.hide()
             self._crop_label.hide()
             self._cheat.hide()
+            self._bubble.hide()
+
+    @property
+    def finishing(self) -> bool:
+        """True while the saved-recording indicator owns the overlay."""
+        return self._finishing.is_set()
+
+    def record_action(self, action) -> None:
+        """Queue a recorded action for the GUI thread's single status bubble."""
+        if self._kill.is_set() or self._finishing.is_set():
+            return
+        try:
+            label = _action_text(action)
+        except Exception:
+            return
+        if label:
+            self._action_queue.put((time.monotonic(), f"RECORDED  {label}"))
+
+    def finish(self, text="Recording finished") -> None:
+        """Show a clear saved indicator before tearing the overlay down."""
+        if self._kill.is_set() or self._finishing.is_set():
+            return
+        self._finishing.set()
+        self._finishRequested.emit(str(text))
 
     def start(self) -> None:
         """Cover the virtual desktop and begin marking elements."""
@@ -422,6 +525,8 @@ class RecordingOverlay(QWidget):
 
     def stop(self) -> None:
         """Hide and stop both the draw timer and the hit-test thread."""
+        if self._finishing.is_set():
+            return
         self._kill.set()
         self._timer.stop()
         self.hide()
@@ -524,9 +629,14 @@ class RecordingOverlay(QWidget):
 
     def _paint(self) -> None:
         """GUI timer: draw the published mark, unless recording ended/pressed."""
+        if self._finishing.is_set():
+            self._follow_bubble()
+            return
         if self._stop.is_set():
             self.stop()
             return
+
+        self._pump_action(time.monotonic())
 
         # While a button is held, hide EVERY mark: the replay template is
         # captured across press -> release, and any mark over it would ruin the
@@ -536,6 +646,7 @@ class RecordingOverlay(QWidget):
             self._box.hide()
             self._label.hide()
             self._cheat.hide()
+            self._bubble.hide()
             crop = self._live_crop()
             if crop is None:
                 self._crop.hide()
@@ -548,6 +659,7 @@ class RecordingOverlay(QWidget):
 
         # Paused (the user is inside the shared browser): no desktop marks.
         if not self._active:
+            self._bubble.hide()
             return
 
         with self._hit_lock:
@@ -590,6 +702,78 @@ class RecordingOverlay(QWidget):
             self._label.show()
         else:
             self._label.hide()
+
+    def _show_finished(self, text: str) -> None:
+        """GUI thread: replace every recording mark with the saved indicator."""
+        self._box.hide()
+        self._label.hide()
+        self._crop.hide()
+        self._crop_label.hide()
+        self._cheat.hide()
+        self._bubble.setText(text)
+        self._bubble.setStyleSheet(_FINISH_QSS)
+        self._bubble.adjustSize()
+        self._bubble.show()
+        self._bubble.raise_()
+        self.raise_()
+        self._follow_bubble(snap=True)
+        QTimer.singleShot(int(_FINISH_S * 1000), self._finish_done)
+
+    def _finish_done(self) -> None:
+        self._finishing.clear()
+        self._stop.set()
+        self.stop()
+
+    def _pump_action(self, now: float) -> None:
+        """Keep only the newest recorded action on the pointer-side bubble."""
+        while True:
+            try:
+                _, text = self._action_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._action_text = text
+            self._action_shown_at = now
+        if not self._action_text or now - self._action_shown_at > _ACTION_TTL_S:
+            self._action_text = ""
+            self._bubble.hide()
+            return
+        if self._bubble.text() != self._action_text:
+            self._bubble.setText(self._action_text)
+            self._bubble.adjustSize()
+        self._bubble.show()
+        self._bubble.raise_()
+        self._follow_bubble()
+
+    def _bubble_pos(self, cursor, size, area):
+        """Place the bubble beside the pointer, flipping and clamping at edges."""
+        cx, cy = cursor
+        width, height = size
+        area_w, area_h = area
+        x = cx + _GAP
+        y = cy + _GAP
+        if x + width > area_w - _EDGE:
+            x = cx - width - _GAP
+        if y + height > area_h - _EDGE:
+            y = cy - height - _GAP
+        x = max(_EDGE, min(x, area_w - width - _EDGE))
+        y = max(_EDGE, min(y, area_h - height - _EDGE))
+        return int(x), int(y)
+
+    def _follow_bubble(self, snap: bool = False) -> None:
+        """Ease the bubble beside the real pointer using Qt's global mapping."""
+        cursor = self.mapFromGlobal(QCursor.pos())
+        target = self._bubble_pos(
+            (cursor.x(), cursor.y()),
+            (self._bubble.width(), self._bubble.height()),
+            (self.width(), self.height()))
+        here = self._bubble.pos()
+        if snap:
+            x, y = target
+        else:
+            x = int(round(here.x() + (target[0] - here.x()) * _FOLLOW))
+            y = int(round(here.y() + (target[1] - here.y()) * _FOLLOW))
+        if (x, y) != (here.x(), here.y()):
+            self._bubble.move(x, y)
 
     def _to_logical(self, rect):
         """Physical (UIA/pyautogui) rect -> the widget's logical coordinates."""

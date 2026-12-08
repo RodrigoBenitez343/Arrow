@@ -4989,7 +4989,7 @@ class OrchestratorMixin:
 
         def _runner():
             try:
-                if engine in ('llamacpp', 'llama.cpp', 'llama_cpp'):
+                if engine in ('llamacpp', 'llama.cpp', 'llama_cpp', 'arrow-native'):
                     import requests as _requests
                     from ...llm_executor_resources.config_utils import (
                         get_default_api_url, resolve_llamacpp_model_path,

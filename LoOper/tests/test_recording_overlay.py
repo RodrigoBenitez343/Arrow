@@ -63,14 +63,56 @@ def test_paint_hides_every_mark_while_a_button_is_held():
     ov = _overlay()
     ov._hit = {"rect": (100, 200, 300, 260), "label": 'Button  "OK"',
                "element": True, "x": 200, "y": 230}
+    ov.record_action({"type": "scroll", "total_delta": 120})
     ov._paint()
     assert not ov._box.isHidden() and not ov._crop.isHidden()
+    assert not ov._bubble.isHidden()
 
     ov._mouse_down.set()
     ov._paint()
     assert (ov._box.isHidden() and ov._label.isHidden()
             and ov._crop.isHidden() and ov._crop_label.isHidden()
-            and ov._cheat.isHidden())
+            and ov._cheat.isHidden() and ov._bubble.isHidden())
+
+
+def test_action_bubble_names_the_newest_recorded_action():
+    ov = _overlay()
+    ov.record_action({"type": "click", "element": {"name": "Save"}})
+    ov.record_action({"type": "type_string", "text": "secret"})
+    ov._paint()
+    assert ov._bubble.text() == "RECORDED  type 6 chars"
+    assert "secret" not in ov._bubble.text()
+    assert not ov._bubble.isHidden()
+
+
+def test_action_bubble_tracks_live_typing_count():
+    ov = _overlay()
+    ov.record_action({"type": "typing", "count": 1})
+    ov._paint()
+    assert ov._bubble.text() == "RECORDED  typing 1 char"
+    ov.record_action({"type": "typing", "count": 2})
+    ov._paint()
+    assert ov._bubble.text() == "RECORDED  typing 2 chars"
+
+
+def test_finish_shows_saved_indicator_before_teardown():
+    ov = _overlay()
+    ov.show()
+    ov._box.show()
+    ov._cheat.show()
+
+    ov.finish("Recording finished - 1 action saved")
+    assert ov.finishing
+    assert ov._bubble.text() == "Recording finished - 1 action saved"
+    assert not ov._bubble.isHidden()
+    assert ov._box.isHidden() and ov._cheat.isHidden()
+    assert not ov._stop.is_set()
+
+    ov.stop()
+    assert not ov.isHidden()  # completion owns the overlay until its timer ends
+    ov._finish_done()
+    assert not ov.finishing
+    assert ov._stop.is_set() and ov.isHidden()
 
 
 def test_paint_draws_the_template_crop_region_under_the_cursor():

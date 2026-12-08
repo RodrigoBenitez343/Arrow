@@ -1,10 +1,13 @@
 """float_dock.py — the compact dock row that opens the canvas panels.
 
-The overlay bars are no longer edge-docked: a single floating row of three
-toggle buttons sits where the top bar used to be, and each button slides its
-panel down from under the row (see ``UIComponents.toggle_panel``). One panel
-open at a time, so the canvas stays readable and the builder chat keeps its
-column.
+The overlay bars are no longer edge-docked: a single floating row of toggle
+buttons sits where the top bar used to be, and each button slides its panel
+down from under the row (see ``UIComponents.toggle_panel``). One panel open at
+a time, so the canvas stays readable and the builder chat keeps its column.
+
+The action buttons (record / load / save / run / copy / paste / undo / redo)
+are NOT here: they live as a plain bar in the same row, always visible, so the
+most-used commands are never a click away inside a dropdown.
 """
 
 import logging
@@ -18,9 +21,9 @@ from ..icons import tabler_qicon
 
 logger = logging.getLogger(__name__)
 
-#: (key, icon, label) for the panels the dock opens.
+#: (key, icon, label) for the panels the dock opens. The actions bar is not a
+#: panel: it rides the top row on its own (see UIComponents._floating_bars).
 DOCK_ITEMS = (
-    ('actions', 'ADJUSTMENTS', _("Actions")),
     ('library', 'LIBRARY', _("Library")),
     ('nodes', 'PUZZLE', _("Nodes")),
 )

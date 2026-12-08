@@ -8,6 +8,7 @@ by one installer per update.  Skipped when the bundled bare runtime is missing
 """
 import json
 import os
+import socket
 import subprocess
 import time
 
@@ -19,6 +20,47 @@ BARE = os.path.join(PEER, "node_modules", "bare-runtime-win32-x64", "bin", "bare
 
 pytestmark = pytest.mark.skipif(not os.path.isfile(BARE),
                                 reason="bundled bare runtime not installed")
+
+# Set by the `local_dht` fixture below, handed to every peer it spawns.
+BOOTSTRAP = ""
+
+
+def _free_udp_port():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+    finally:
+        sock.close()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def local_dht():
+    """One DHT node on this machine, and every peer bootstraps from it.
+
+    Without it each test dials the public DHT: after a few killed peer
+    processes its routing table is full of announcements for machines that are
+    gone, lookups come back empty and a two-peer test spends three minutes
+    waiting for a connection that was never going to be made.
+    """
+    global BOOTSTRAP
+    port = _free_udp_port()
+    script = (f"const D = require('hyperdht');"
+              f"const node = D.bootstrapper({port}, '127.0.0.1');"
+              f"node.ready().then(() => console.log('ready'))"
+              f".catch((err) => console.log('error ' + err.message));")
+    proc = subprocess.Popen(
+        [BARE, "-e", script], cwd=PEER, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True,
+    )
+    line = (proc.stdout.readline() or "").strip()
+    assert line == "ready", f"local DHT did not start: {line}"
+    BOOTSTRAP = f"127.0.0.1:{port}"
+    try:
+        yield BOOTSTRAP
+    finally:
+        proc.kill()
+        proc.wait(timeout=30)
 
 
 def _store_bytes(root):
@@ -37,13 +79,19 @@ def _versions(root):
 class Peer:
     """The real peer process, driven over its line protocol."""
 
-    def __init__(self, root, channel, version=None, publish=False):
+    def __init__(self, root, channel, version=None, publish=False, install=None):
         cmd = [BARE, os.path.join(PEER, "main.js"), "--root", root,
                "--channel", channel]
         # A publisher has no build of its own - it keeps what it published last
         # (ReleasePeer.prune). Omitting the flag is what says so.
         if version is not None:
             cmd += ["--version", str(version)]
+        # The tree this machine runs: what it compares an update against and
+        # what it serves to the room.
+        if install is not None:
+            cmd += ["--install", str(install)]
+        if BOOTSTRAP:
+            cmd += ["--bootstrap", BOOTSTRAP]
         if publish:
             cmd.append("--publish")
         self.proc = subprocess.Popen(
@@ -51,16 +99,22 @@ class Peer:
             stderr=subprocess.STDOUT, text=True, bufsize=1,
         )
         self._ids = 0
+        self._events = self._next()
         self.ready()
 
     def _next(self):
-        for line in self.proc.stdout:
+        # ONE reader for the whole process: a fresh generator per call abandons
+        # a half-read line, and the peer's answers then arrive out of step.
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                return
             line = line.strip()
             if line:
                 yield json.loads(line)
 
     def ready(self):
-        for event in self._next():
+        for event in self._events:
             if event.get("event") == "ready":
                 return event
         raise AssertionError("the peer never became ready")
@@ -72,7 +126,7 @@ class Peer:
         self.proc.stdin.write(json.dumps(command) + "\n")
         self.proc.stdin.flush()
         wanted = command.get("id")
-        for event in self._next():
+        for event in self._events:
             if event.get("error"):
                 raise AssertionError(f"peer error: {event['error']}")
             if event.get("id") == wanted:
@@ -89,6 +143,19 @@ class Peer:
                 return last
             time.sleep(1)
         raise AssertionError(f"no peer in the room after {timeout} s: {last}")
+
+    def check(self, version, tries=4):
+        """A check while the room is still forming: a connected peer can drop
+        between the stats answer and the manifest read, and the peer then
+        reports 'nobody answered' for that one attempt."""
+        last = None
+        for _ in range(tries):
+            try:
+                return self.send({"cmd": "check", "version": str(version)})
+            except AssertionError as err:
+                last = err
+                time.sleep(3)
+        raise last
 
     def close(self):
         try:
@@ -119,8 +186,8 @@ def test_publish_keeps_only_the_newest_release(tmp_path):
         for index, version in enumerate(("1.0.0", "1.0.1", "1.0.2")):
             answers.append(peer.send({
                 "id": index + 1, "cmd": "publish", "version": version, "notes": "",
-                "files": [{"platform": "win32", "arch": "x64", "kind": "installer",
-                           "name": "Arrow_setup.zip", "src": asset, "total": len(payload)}],
+                "files": [{"platform": "win32", "arch": "x64", "kind": "file",
+                           "name": "Arrow_setup.zip", "src": asset}],
             }))
 
     assert all(a.get("ok") for a in answers), answers
@@ -139,26 +206,35 @@ def test_publish_keeps_only_the_newest_release(tmp_path):
     assert kept_bytes < 3 * len(payload) * 0.9, kept_bytes
 
 
-def test_catalog_announces_only_the_running_build(tmp_path):
-    """A peer advertises every release it holds, and says which one it runs."""
+def test_catalog_announces_only_what_the_install_holds(tmp_path):
+    """A peer advertises the release its INSTALL holds, and marks what it runs.
+
+    The manifest names the files; the tree on disk holds them. A version is
+    advertised only when every file it names is here - which is what a manual
+    install can say from its first session, having never pulled anything.
+    """
     root = tmp_path / "peer"
     root.mkdir()
-    (root / "seeded.json").write_text(json.dumps({"versions": {
-        "1.0.0": {"files": [{"name": "a.zip", "size": 1}], "at": 1},
-        "1.0.1": {"files": [{"name": "a.zip", "size": 1}], "at": 2},
-    }}), encoding="utf-8")
+    install = root / "install"
+    install.mkdir()
+    (install / "a.dll").write_bytes(b"held")
+    sha = __import__("hashlib").sha256(b"held").hexdigest()
+    (root / "seeded.json").write_text(json.dumps({
+        "files": {"a.dll": {"size": 4, "mtimeMs": 0, "sha256": sha,
+                            "file": str(install / "a.dll")}},
+        "versions": {"1.0.1": {"at": 2, "complete": True}},
+    }), encoding="utf-8")
     # Both are held, so both are advertised - the dialog reads this to say who
     # can hand a release over. Only one of them is what this machine runs, and
     # that is what `running` marks.
     script = (
         "const {ReleasePeer} = require('./lib/peer');"
-        f"const peer = new ReleasePeer({{root: {json.dumps(str(root))}, version: '1.0.1'}});"
+        f"const peer = new ReleasePeer({{root: {json.dumps(str(root))}, version: '1.0.1',"
+        f"  installDir: {json.dumps(str(install))}}});"
         "const versions = peer.catalog().versions;"
-        "if (versions.length !== 2) throw new Error('catalog ' + JSON.stringify(versions));"
-        "if (versions[0].version !== '1.0.0' || versions[0].running)"
-        "  throw new Error('oldest ' + JSON.stringify(versions[0]));"
-        "if (versions[1].version !== '1.0.1' || !versions[1].running)"
-        "  throw new Error('running ' + JSON.stringify(versions[1]));"
+        "if (versions.length !== 1) throw new Error('catalog ' + JSON.stringify(versions));"
+        "if (versions[0].version !== '1.0.1' || !versions[0].running)"
+        "  throw new Error('running ' + JSON.stringify(versions[0]));"
     )
     done = subprocess.run([BARE, "-e", script], cwd=PEER, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
@@ -195,8 +271,8 @@ def test_a_neighbour_serves_a_release_the_publisher_no_longer_has(tmp_path):
     asset = str(tmp_path / "Arrow_setup.zip")
     with open(asset, "wb") as fh:
         fh.write(payload)
-    release = [{"platform": "win32", "arch": "x64", "kind": "installer",
-                "name": "Arrow_setup.zip", "src": asset, "total": len(payload)}]
+    release = [{"platform": "win32", "arch": "x64", "kind": "file",
+                "name": "Arrow_setup.zip", "src": asset}]
 
     publisher = Peer(str(tmp_path / "publisher"), channel, version="1.0.0", publish=True)
     neighbour = None
@@ -206,7 +282,7 @@ def test_a_neighbour_serves_a_release_the_publisher_no_longer_has(tmp_path):
 
         neighbour = Peer(str(tmp_path / "neighbour"), channel, version="0.9.0")
         neighbour.wait_connected()
-        info = neighbour.send({"cmd": "check", "version": "0.9.0"})
+        info = neighbour.check("0.9.0")
         assert info.get("status") == "available", info
         pulled = neighbour.send({"cmd": "download", "version": "1.0.0",
                                  "dir": str(tmp_path / "neighbour" / "files")})
@@ -223,7 +299,7 @@ def test_a_neighbour_serves_a_release_the_publisher_no_longer_has(tmp_path):
         newcomer = Peer(str(tmp_path / "newcomer"), channel, version="0.9.0")
         try:
             newcomer.wait_connected()
-            info = newcomer.send({"cmd": "check", "version": "0.9.0"})
+            info = newcomer.check("0.9.0")
             assert info.get("status") == "available", info
             assert info.get("version") == "1.0.0", info
             pulled = newcomer.send({"cmd": "download", "version": "1.0.0",
@@ -238,6 +314,72 @@ def test_a_neighbour_serves_a_release_the_publisher_no_longer_has(tmp_path):
     served = tmp_path / "newcomer" / "files" / "Arrow_setup.zip"
     assert served.is_file(), "the newcomer got no file from its neighbour"
     assert served.read_bytes() == payload
+
+
+def test_an_update_moves_only_the_files_that_changed(tmp_path):
+    """A peer that already holds most of a build transfers only the delta.
+
+    This is the whole point of publishing the file set: the comparison is
+    against the tree on disk, so an install from the website zip (which never
+    pulled anything) updates by copying the few files that differ - and the
+    files the new build drops are named beside them, because robocopy copies
+    and never deletes.
+    """
+    channel = str(tmp_path / "arrow-channel.json")
+    # What 0.9.0 shipped: the tree this machine has installed.
+    old = tmp_path / "old"
+    (old / "sub").mkdir(parents=True)
+    (old / "arrow.exe").write_bytes(b"exe-v1")
+    (old / "sub" / "a.dll").write_bytes(b"same-bytes")
+    (old / "sub" / "dropped.dll").write_bytes(b"gone-in-v2")
+
+    tree = tmp_path / "build"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "arrow.exe").write_bytes(b"exe-v2")
+    (tree / "sub" / "a.dll").write_bytes(b"same-bytes")
+    (tree / "b.dll").write_bytes(b"new-bytes")
+
+    install = tmp_path / "install"
+    for base, _dirs, files in os.walk(old):
+        for name in files:
+            src = os.path.join(base, name)
+            dest = install / os.path.relpath(src, old)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(open(src, "rb").read())
+
+    publisher = Peer(str(tmp_path / "publisher"), channel, version="1.0.0", publish=True)
+    try:
+        answer = publisher.send({"cmd": "publish", "version": "0.9.0",
+                                 "notes": "", "dir": str(old)})
+        assert answer.get("ok"), answer
+        answer = publisher.send({"cmd": "publish", "version": "1.0.0",
+                                 "notes": "", "dir": str(tree)})
+        assert answer.get("ok"), answer
+        assert answer.get("assets") == 3, answer
+
+        reader = Peer(str(tmp_path / "reader"), channel, version="0.9.0",
+                      install=str(install))
+        try:
+            reader.wait_connected()
+            info = reader.check("0.9.0")
+            assert info.get("status") == "available", info
+            pulled = reader.send({"cmd": "download", "version": "1.0.0",
+                                  "dir": str(tmp_path / "staged")})
+            assert pulled.get("ok"), pulled
+            moved = sorted(f["name"] for f in pulled["files"] if f.get("staged"))
+            assert moved == ["arrow.exe", "b.dll"], pulled["files"]
+            assert pulled.get("removed") == ["sub/dropped.dll"], pulled
+        finally:
+            reader.close()
+    finally:
+        publisher.close()
+
+    assert (tmp_path / "staged" / "b.dll").read_bytes() == b"new-bytes"
+    assert not (tmp_path / "staged" / "sub" / "a.dll").exists()
+    # The delete list travels with the staged files, in the form a batch file
+    # can read.
+    listed = (tmp_path / "staged" / "_removed.txt").read_text().split()
+    assert listed == ["sub\\dropped.dll"], listed
 
 
 def test_prune_downloads_keeps_only_the_release_being_installed(tmp_path, monkeypatch):

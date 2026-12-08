@@ -85,6 +85,7 @@ class InputNode(BaseNode):
         self.create_property('decision_criterion', '')
         self.create_property('decision_evaluator', 'llm')   # llm | laya
         self.create_property('decision_model', '')          # blank = borrow chain LLM node
+        self.create_property('decision_kv_type', '')        # KV cache quant level (local engine)
         self.create_property('decision_default', False)     # fail-closed default branch
         # Question modes: what the user is asked when user_prompt fires.
         self.create_property('question_mode', 'text')       # text | yes_no | choice
@@ -185,6 +186,7 @@ class InputNode(BaseNode):
             'decision_criterion': self.get_property('decision_criterion') or '',
             'decision_evaluator': str(self.get_property('decision_evaluator') or 'llm'),
             'decision_model': self.get_property('decision_model') or '',
+            'decision_kv_type': self.get_property('decision_kv_type') or '',
             'decision_default': bool(self.get_property('decision_default')),
             'question_mode': str(self.get_property('question_mode') or 'text'),
             'choices': self.get_property('choices') or '[]',

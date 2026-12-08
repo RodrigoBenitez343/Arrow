@@ -463,9 +463,12 @@ class UpdateDialog(ModernDialog):
                         if published else "-")
             except (ValueError, OSError, OverflowError):
                 when = "-"
-            assets = info.get("assets") or []
-            megabytes = int(sum((a.get("size") or 0) for a in assets) / 1048576)
-            build = (f"{megabytes} MB" if megabytes else "-")
+            # A release is a file LIST now, so the row says its size and how
+            # many files it carries instead of naming one installer.
+            count = int(info.get("files") or 0)
+            megabytes = int((info.get("bytes") or 0) / 1048576)
+            build = (f"{megabytes} MB, {count} files" if megabytes else
+                     (f"{count} files" if count else "-"))
             # `"".splitlines()` is empty, and `[0]` on it raised IndexError -
             # inside a slot, which aborts the whole app in PyQt5. A release
             # published without notes is normal.
@@ -497,9 +500,7 @@ class UpdateDialog(ModernDialog):
                 if column == 2:
                     item.setToolTip(notes)
                 elif column == 3:
-                    # The file names belong in the tooltip: a long line of them
-                    # in the cell only ever elided.
-                    item.setToolTip(", ".join(a.get("name") or "?" for a in assets) or build)
+                    item.setToolTip(_("{count} file(s) in this release").format(count=count))
                 elif column == 4:
                     # What this machine can hand out is the point of the table:
                     # colour it, do not leave it as another grey word. Either

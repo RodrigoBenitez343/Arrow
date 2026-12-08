@@ -53,12 +53,19 @@ class ByokRateLimitError(ByokProviderError):
 #: Local pseudo-provider served by the gateway's built-in engine.
 LOCAL_ENGINE = "llamacpp"
 
+#: Local BitNet provider — the gateway's built-in engine running the
+#: bitnet.cpp llama.cpp fork (I2_S/TL kernels) with the bundled BitNet model.
+ARROW_NATIVE = "arrow-native"
+
 #: Future P2P compute pool — visible but disabled until it ships.
 POOL_PROVIDER = "pool"
 
 POOL_COMING_SOON_MSG = (
     "Compute Pool is coming soon — it is not available in this build yet."
 )
+
+#: Default address of the local Arrow_inference_pool node this app talks to.
+POOL_DEFAULT_URL = os.getenv("ARROW_POOL_URL", "http://127.0.0.1:3000")
 
 #: Cloud provider ids (OpenAI-compatible chat completions + /models).
 CLOUD_PROVIDER_IDS = (
@@ -222,7 +229,6 @@ PROVIDER_MANIFEST: Dict[str, Dict[str, Any]] = {
         "base_url": "",
         "auth": "none",
         "model_normalization": "default",
-        "coming_soon": True,
     },
 }
 
@@ -244,9 +250,9 @@ MAX_RATE_LIMIT_RETRY_MS = 10_000
 #: Role keys: which provider serves each capability (cross-device routing).
 ROLE_KEYS = ("chat", "embeddings", "vision")
 
-#: Providers the builder can pick for a role (manifest order + local engine).
-ROLE_PROVIDER_IDS = (LOCAL_ENGINE, "ollama", "lm-studio") + CLOUD_PROVIDER_IDS + \
-    CLI_PROVIDER_IDS
+#: Providers the builder can pick for a role (manifest order + local engines).
+ROLE_PROVIDER_IDS = (LOCAL_ENGINE, ARROW_NATIVE, "ollama", "lm-studio",
+                     POOL_PROVIDER) + CLOUD_PROVIDER_IDS + CLI_PROVIDER_IDS
 
 
 def is_provider_id(value: Any) -> bool:
@@ -256,16 +262,22 @@ def is_provider_id(value: Any) -> bool:
 
 
 def is_resolvable_provider_id(value: Any) -> bool:
-    """Ids valid in a model prefix / role: manifest ids + ``llamacpp``."""
-    return value == LOCAL_ENGINE or is_provider_id(value)
+    """Ids valid in a model prefix / role: manifest ids + the two local
+    engines (``llamacpp``, ``arrow-native``)."""
+    return value == LOCAL_ENGINE or value == ARROW_NATIVE or is_provider_id(value)
+
+
+def is_local_engine_id(value: Any) -> bool:
+    """True for a concrete local-engine id (``llamacpp`` or ``arrow-native``)."""
+    return _as_str(value).strip().lower() in (LOCAL_ENGINE, ARROW_NATIVE)
 
 
 def is_local_engine(value: Any) -> bool:
-    """True for the built-in llama.cpp engine's spellings (the in-process
+    """True for the built-in local engines' spellings (the in-process
     GGUF path).  Everything else (``ollama``, cloud ids, ...) is served by a
     server — the gateway for BYOK providers."""
     return _as_str(value).strip().lower() in (
-        "", LOCAL_ENGINE, "llama.cpp", "llama_cpp")
+        "", LOCAL_ENGINE, "llama.cpp", "llama_cpp", ARROW_NATIVE)
 
 
 def split_model_ref(model: Any) -> Tuple[str, str]:
@@ -320,6 +332,8 @@ def provider_choices(include_disabled: bool = True) -> List[Dict[str, Any]]:
     """UI list: (id, label, family, coming_soon) in pick order."""
     choices: List[Dict[str, Any]] = [
         {"id": LOCAL_ENGINE, "label": "llama.cpp (local engine)",
+         "family": "local-server", "coming_soon": False},
+        {"id": ARROW_NATIVE, "label": "Arrow Native (BitNet)",
          "family": "local-server", "coming_soon": False},
     ]
     for pid, entry in PROVIDER_MANIFEST.items():
@@ -1278,6 +1292,62 @@ def _codex_cli_models(prov: Dict[str, Any]) -> List[Dict[str, str]]:
 # ------------------------------------------------------------------- façade
 
 
+def _pool_url(prov: Dict[str, Any]) -> str:
+    """The pool node address from settings, else the env default."""
+    url = _as_str(prov.get("url")).strip()
+    return url or POOL_DEFAULT_URL
+
+
+def _pool_generate(model: str, prompt: str, instructions: str,
+                   settings: Optional[Dict[str, Any]] = None) -> str:
+    """Run the distributed probe sweep on the pool node (raises ByokProviderError)."""
+    settings = load_settings() if settings is None else settings
+    prov = get_provider_settings(settings, POOL_PROVIDER)
+    url = _pool_url(prov)
+    api_key = _as_str(prov.get("api_key")).strip()
+    try:
+        from AI import pool_bridge
+    except Exception as exc:
+        raise ByokProviderError("Compute Pool bridge unavailable: " + str(exc))
+    # The node's assembled prompt may embed its context; the pool node derives
+    # material from it and runs the distributed probe sweep.
+    combined = ("%s\n\n%s" % (instructions, prompt)).strip() if instructions else prompt
+    try:
+        return pool_bridge.PoolClient(url, api_key).ask(combined)
+    except Exception as exc:
+        raise ByokProviderError("Compute Pool unreachable (%s): %s" % (url, exc))
+
+
+def _pool_stream(model: str, prompt: str, instructions: str,
+                 settings: Optional[Dict[str, Any]] = None) -> Iterator[str]:
+    """The pool answers whole; stream it as one buffered delta."""
+    return iter([_pool_generate(model, prompt, instructions, settings)])
+
+
+def _pool_test_connection(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Health-check the pool node; never raises."""
+    settings = load_settings() if settings is None else settings
+    url = _pool_url(get_provider_settings(settings, POOL_PROVIDER))
+    try:
+        response = requests.get(url.rstrip("/") + "/health", timeout=10)
+        if response.status_code >= 400:
+            return {"ok": False,
+                    "message": "Compute Pool health check failed (HTTP %d)."
+                               % response.status_code, "models": []}
+        data = response.json()
+        peers = int(data.get("peers", 0) or 0)
+        return {"ok": True,
+                "message": "Connected to Compute Pool (%d peer(s))." % peers,
+                "models": []}
+    except requests.exceptions.RequestException as exc:
+        return {"ok": False,
+                "message": "Compute Pool unreachable (%s): %s" % (url, exc),
+                "models": []}
+    except Exception as exc:
+        return {"ok": False, "message": "Compute Pool error: %s" % exc,
+                "models": []}
+
+
 def generate_text(
     provider_id: str,
     model: str,
@@ -1292,7 +1362,7 @@ def generate_text(
     user-readable messages."""
     provider_id = _as_str(provider_id).strip()
     if provider_id == POOL_PROVIDER:
-        raise ByokProviderError(POOL_COMING_SOON_MSG)
+        return _pool_generate(model, prompt, instructions, settings)
     if provider_id == LOCAL_ENGINE:
         raise ByokProviderError(
             "llamacpp is served by the local engine, not the BYOK runtime.")
@@ -1336,7 +1406,7 @@ def generate_stream(
     """Text deltas for cloud/local-server providers; CLI is buffered."""
     provider_id = _as_str(provider_id).strip()
     if provider_id == POOL_PROVIDER:
-        raise ByokProviderError(POOL_COMING_SOON_MSG)
+        return _pool_stream(model, prompt, instructions, settings)
     settings = load_settings() if settings is None else settings
     prov = get_provider_settings(settings, provider_id)
     model = _require_model(
@@ -1363,7 +1433,8 @@ def embed_texts(
     """Embeddings: OpenAI-wire ``/embeddings`` or Ollama ``/api/embed``."""
     provider_id = _as_str(provider_id).strip()
     if provider_id == POOL_PROVIDER:
-        raise ByokProviderError(POOL_COMING_SOON_MSG)
+        raise ByokProviderError(
+            "Compute Pool serves embeddings peer-side, not through this path.")
     entry = PROVIDER_MANIFEST.get(provider_id) or {}
     vendor = entry.get("vendor", provider_id)
     if not entry or entry.get("family") == "cli":
@@ -1445,7 +1516,7 @@ def list_models(
     """Live model list for a provider (``[{id, label}]``)."""
     provider_id = _as_str(provider_id).strip()
     if provider_id == POOL_PROVIDER:
-        raise ByokProviderError(POOL_COMING_SOON_MSG)
+        return [{"id": "pool", "label": "Compute Pool (peer models)"}]
     settings = load_settings() if settings is None else settings
     prov = get_provider_settings(settings, provider_id)
     entry = PROVIDER_MANIFEST.get(provider_id) or {}
@@ -1468,7 +1539,7 @@ def test_connection(
     """``{"ok", "message", "models"}`` — never raises."""
     provider_id = _as_str(provider_id).strip()
     if provider_id == POOL_PROVIDER:
-        return {"ok": False, "message": POOL_COMING_SOON_MSG, "models": []}
+        return _pool_test_connection(settings)
     settings = load_settings() if settings is None else settings
     entry = PROVIDER_MANIFEST.get(provider_id) or {}
     vendor = entry.get("vendor", provider_id)

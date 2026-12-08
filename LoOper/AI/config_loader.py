@@ -3,7 +3,8 @@
 import os
 import sys
 import json
-from typing import Dict, Any
+import shutil
+from typing import Dict, Any, List, Tuple
 
 
 # In frozen builds, __file__ may resolve to a different path than where
@@ -35,41 +36,141 @@ def get_config_path() -> str:
     return _CONFIG_PATH
 
 
+def _frozen_root() -> str:
+    """The folder that holds arrow.exe (NOT _internal)."""
+    return os.path.dirname(sys.executable)
+
+
+# Everything that may live in <install>/AI/models.  This is the build's asset
+# list, not a hint: an update REPLACES the engine and its assets (only chains
+# and workspaces survive), so sync_models_dir() deletes any other .gguf here -
+# files an older build shipped, and files a previous lazy download left behind.
+# Keep it equal to the paths in build_pipeline/LoOperApp.spec
+# (_bundled_model_files); tests/test_models_dir_unify.py fails if they drift.
+BUNDLED_MODEL_FILES = (
+    "BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf",
+    "laya-GGUF/laya_english_ud_q4_k_m.gguf",
+    "laya-GGUF/laya_english_q8_0.gguf",
+    "LFM2.5-VL-450M-GGUF/LFM2.5-VL-450M-Q8_0.gguf",
+    "LFM2.5-VL-450M-GGUF/mmproj-LFM2.5-VL-450m-Q8_0.gguf",
+    "LocateAnything-3B-Q8_0.gguf",
+    "mmproj-LocateAnything-3B-BF16.gguf",
+    "embeddinggemma-300M-Q8_0.gguf",
+    "llama-3.2-3b-instruct-q8_0.gguf",
+    # Not models, but they live in the same folder and must not be swept.
+    "needle2/needle.exe",
+    "README.txt",
+)
+
+
 def get_models_dir() -> str:
-    """Return the AI/models directory for llama.cpp GGUF model files.
+    """Return the ONE AI/models directory for llama.cpp GGUF model files.
 
     In source mode this is <project>/LoOper/AI/models/.
-    In compiled (frozen) mode we try multiple locations because
-    PyInstaller's COLLECT puts data files inside _internal/, but
-    users may also place models alongside the exe.
+    In a compiled build it is <install>/AI/models, beside arrow.exe - the
+    folder the installer writes the bundled GGUFs to.
+
+    _internal is NOT consulted.  PyInstaller nests data files there, so the
+    old "try _internal" fallbacks made the app read a second copies tree while
+    the model picker listed the first one: a model showed up and then failed
+    to load.  migrate_models_dir() folds any legacy copy into this folder.
     The directory may not exist yet — callers should create it if needed.
     """
     if getattr(sys, "frozen", False):
-        exe_dir = os.path.dirname(sys.executable)
-        # 1) Preferred: next to the exe (e.g. dist/arrow/AI/models/)
-        primary = os.path.join(exe_dir, "AI", "models")
-        if os.path.isdir(primary):
-            return primary
-        # 2) PyInstaller onedir: inside _internal/ (e.g. dist/arrow/_internal/AI/models/)
-        internal = os.path.join(exe_dir, "_internal", "AI", "models")
-        if os.path.isdir(internal):
-            return internal
-        # 3) PyInstaller onedir: inside _internal/LoOper/ (e.g. dist/arrow/_internal/LoOper/AI/models/)
-        looper_internal = os.path.join(exe_dir, "_internal", "LoOper", "AI", "models")
-        if os.path.isdir(looper_internal):
-            return looper_internal
-        # 4) One-file build: extracted to sys._MEIPASS
-        meipass = getattr(sys, "_MEIPASS", None)
-        if meipass:
-            for sub in ["", "LoOper"]:
-                mp = os.path.join(meipass, sub, "AI", "models")
-                if os.path.isdir(mp):
-                    return mp
-        # 5) Return primary regardless — caller should create it
-        return primary
+        return os.path.join(_frozen_root(), "AI", "models")
     # Source mode: this module lives at LoOper/AI/config_loader.py,
     # so models are in the sibling 'models' directory.
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
+
+
+def llamacpp_models() -> List[str]:
+    """The GGUFs the built-in engine can load, as models-dir relative paths.
+
+    One scan shared by the model pickers, the chain executors and the compute
+    pool: an mmproj file is a vision PROJECTOR, not a loadable model, so it is
+    never a choice (the engine rejects it as --model).
+    """
+    models_dir = get_models_dir()
+    found: List[str] = []
+    for walk_root, _dirs, files in os.walk(models_dir):
+        for name in files:
+            if name.endswith(".gguf") and "mmproj" not in name.lower():
+                rel = os.path.relpath(os.path.join(walk_root, name), models_dir)
+                found.append(rel.replace("\\", "/"))
+    return sorted(found)
+
+
+def sync_models_dir() -> Tuple[List[str], List[str]]:
+    """Make <install>/AI/models match THIS build exactly.
+
+    Two jobs, one pass, frozen builds only:
+
+    1. Fold a legacy _internal/AI/models tree in - builds that shipped the
+       GGUFs as PyInstaller data left them under _internal, so the picker
+       listed one tree and the engine loaded the other.  Files that already
+       exist at the destination are never overwritten; the stale tree is
+       removed.
+    2. Sweep .gguf files that this build does not ship.  An update replaces
+       the engine and its assets - chains and workspaces are the only things
+       that carry over - so an old model must not survive as dead weight.
+
+    Only *.gguf is swept, and only exact paths outside BUNDLED_MODEL_FILES.
+    Returns (moved, removed) relative paths.  Source mode is untouched (a dev
+    tree keeps whatever GGUFs it has).
+    """
+    if not getattr(sys, "frozen", False):
+        return [], []
+    dest = get_models_dir()
+    allowed = {os.path.normcase(rel.replace("/", os.sep))
+               for rel in BUNDLED_MODEL_FILES}
+    moved: List[str] = []
+    removed: List[str] = []
+    root_dir = _frozen_root()
+
+    for legacy in (
+        os.path.join(root_dir, "_internal", "AI", "models"),
+        os.path.join(root_dir, "_internal", "LoOper", "AI", "models"),
+    ):
+        if not os.path.isdir(legacy):
+            continue
+        for walk_root, _dirs, files in os.walk(legacy):
+            for name in files:
+                src = os.path.join(walk_root, name)
+                rel = os.path.relpath(src, legacy)
+                dst = os.path.join(dest, rel)
+                if os.path.exists(dst):
+                    continue
+                try:
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.move(src, dst)
+                    moved.append(rel)
+                except OSError:
+                    continue
+        shutil.rmtree(legacy, ignore_errors=True)
+
+    if os.path.isdir(dest):
+        for walk_root, _dirs, files in os.walk(dest):
+            for name in files:
+                if not name.lower().endswith(".gguf"):
+                    continue
+                full = os.path.join(walk_root, name)
+                rel = os.path.relpath(full, dest)
+                if os.path.normcase(rel) in allowed:
+                    continue
+                try:
+                    os.remove(full)
+                    removed.append(rel)
+                except OSError:
+                    continue
+        # Leave no empty folders behind for models that no longer exist.
+        for walk_root, dirs, _files in os.walk(dest, topdown=False):
+            for name in dirs:
+                try:
+                    os.rmdir(os.path.join(walk_root, name))
+                except OSError:
+                    pass
+
+    return moved, removed
 
 def load_ai_config() -> Dict[str, Any]:
     """Load AI configuration from config file and environment variables"""
@@ -143,7 +244,7 @@ def get_llamacpp_config() -> Dict[str, Any]:
     if not llamacpp_config:
         return {
             "enabled": False,
-            "llama_cpp_path": "utils/llama.cpp",
+            "llama_cpp_path": "LoOper/utils/llama.cpp",
             "default_model_path": "",
             "embedding_model_path": "embeddinggemma-300M-Q8_0.gguf",
             "server_port": 8081,

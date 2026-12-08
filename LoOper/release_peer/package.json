@@ -4,6 +4,9 @@
   "private": true,
   "description": "Arrow release channel over the peer network: signed manifest in a Hyperdrive, blocks replicated by every peer that downloaded.",
   "main": "main.js",
+  "scripts": {
+    "test": "node --test lib/pool.test.js"
+  },
   "imports": {
     "fs": {
       "bare": "bare-fs"

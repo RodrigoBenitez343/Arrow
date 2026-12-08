@@ -83,6 +83,7 @@ class FormFillerOperationsMixin:
             node.set_property('temperature', str(cfg['temperature']))
             node.set_property('max_tokens', str(cfg['max_tokens']))
             node.set_property('context_size', str(cfg.get('context_size', 0)))
+            node.set_property('llamacpp_kv_type', cfg.get('llamacpp_kv_type', '') or '')
             node.set_property('web_scope', cfg.get('web_scope', '') or '')
 
             node.set_name(f"Form Filling: {cfg['mode']}")

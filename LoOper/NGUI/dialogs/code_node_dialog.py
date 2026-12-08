@@ -27,11 +27,16 @@ from PyQt5.QtWidgets import (
 
 from .base_dialog import ModernDialog
 from .engine_options import (
+    ARROW_NATIVE,
+    NATIVE_MODEL,
     engine_from_config,
     engine_id,
     fill_engine_combo,
+    fill_kv_combo,
+    kv_value,
     models_for_engine,
     select_engine,
+    set_kv_value,
     store_model,
 )
 from ..constants import (
@@ -92,13 +97,14 @@ class CodeAgentThread(QThread):
     error = pyqtSignal(str)
 
     def __init__(self, conversation_prompt, model, api_url=None,
-                 system=CODING_AGENT_SYSTEM, use_llamacpp=False):
+                 system=CODING_AGENT_SYSTEM, use_llamacpp=False, kv_type=""):
         super().__init__()
         self.prompt = conversation_prompt
         self.model = model
         self.api_url = api_url
         self.system = system
         self.use_llamacpp = use_llamacpp
+        self.kv_type = kv_type
 
     def run(self):
         try:
@@ -119,6 +125,7 @@ class CodeAgentThread(QThread):
                     "system": self.system or "",
                     "temperature": 0.3,
                     "max_tokens": 4096,
+                    "kv_type": self.kv_type or "",
                 }
                 resp = requests.post(
                     f"{api_url}/llamacpp/chat",
@@ -426,6 +433,27 @@ class CodeNodeDialog(ModernDialog):
             f"selection-color: #000; }}"
         )
         layout.addWidget(self.model_combo)
+
+        # KV cache quantisation (llama.cpp engine only)
+        self.kv_label = QLabel(_("KV Cache:"))
+        self.kv_label.setStyleSheet(f"color: {TEXT_COLOR}; font-size: 12px; font-weight: 600;")
+        layout.addWidget(self.kv_label)
+        self.kv_combo = QComboBox()
+        fill_kv_combo(self.kv_combo)
+        self.kv_combo.setFixedHeight(28)
+        self.kv_combo.setMinimumWidth(160)
+        self.kv_combo.setStyleSheet(
+            f"QComboBox {{ background-color: {CONTROL_BG}; color: {TEXT_COLOR}; "
+            f"border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; "
+            f"padding: 2px 10px; font-size: 12px; }}"
+            f"QComboBox::drop-down {{ border: none; width: 20px; }}"
+            f"QComboBox QAbstractItemView {{ background-color: {CONTROL_BG}; "
+            f"color: {TEXT_COLOR}; selection-background-color: {ACCENT_COLOR}; "
+            f"selection-color: #000; }}"
+        )
+        self.kv_combo.setToolTip(
+            _("KV cache quantisation (cache only, never the model weights)."))
+        layout.addWidget(self.kv_combo)
 
         # Refresh button (Ollama only)
         self.refresh_btn = QPushButton(_("R"))
@@ -1034,13 +1062,16 @@ class CodeNodeDialog(ModernDialog):
         # Build conversation prompt
         prompt = self._build_conversation_prompt()
         _chat_engine = engine_id(self.engine_combo)
-        use_llamacpp = _chat_engine == "llamacpp"
-        if use_llamacpp:
+        use_llamacpp = _chat_engine in ("llamacpp", ARROW_NATIVE)
+        if _chat_engine == ARROW_NATIVE:
+            model = NATIVE_MODEL
+        elif use_llamacpp:
             model = self.llamacpp_combo.currentText()
         else:
             model = store_model(_chat_engine, self.model_combo.currentText())
 
-        self._gen_thread = CodeAgentThread(prompt, model, use_llamacpp=use_llamacpp)
+        self._gen_thread = CodeAgentThread(prompt, model, use_llamacpp=use_llamacpp,
+                                           kv_type=kv_value(self.kv_combo))
         self._gen_thread.finished.connect(self._on_ai_response)
         self._gen_thread.error.connect(self._on_ai_error)
         self._gen_thread.start()
@@ -1089,8 +1120,9 @@ class CodeNodeDialog(ModernDialog):
         self._scroll_chat_to_bottom()
 
         _loop_engine = engine_id(self.engine_combo)
-        use_llamacpp = _loop_engine == "llamacpp"
-        model = (self.llamacpp_combo.currentText() if use_llamacpp
+        use_llamacpp = _loop_engine in ("llamacpp", ARROW_NATIVE)
+        model = (NATIVE_MODEL if _loop_engine == ARROW_NATIVE
+                 else self.llamacpp_combo.currentText() if use_llamacpp
                  else store_model(_loop_engine, self.model_combo.currentText()))
         api_url = get_default_api_url()
 
@@ -1120,6 +1152,7 @@ class CodeNodeDialog(ModernDialog):
             model=model,
             api_url=api_url,
             use_llamacpp=use_llamacpp,
+            kv_type=kv_value(self.kv_combo),
             initial_code=self.current_code,
             max_iterations=self._max_iterations,
             test_args=test_args,
@@ -1375,12 +1408,19 @@ class CodeNodeDialog(ModernDialog):
             self.config.get('gen_model', '')))
         self._use_llamacpp = engine_id(self.engine_combo) == 'llamacpp'
         self._apply_engine_visibility()
+        set_kv_value(self.kv_combo, self.config.get('llamacpp_kv_type') or '')
 
     def _on_engine_changed(self, engine):
         """Handle engine selection change."""
-        use_llamacpp = (engine == "llama.cpp")
+        kind = engine_id(self.engine_combo)
+        use_llamacpp = (kind == "llamacpp")
+        native = (kind == ARROW_NATIVE)
         self._use_llamacpp = use_llamacpp
         self._apply_engine_visibility()
+
+        # Arrow Native carries its own model — nothing to refresh.
+        if native:
+            return
 
         # Refresh GGUF list when switching to llama.cpp
         if use_llamacpp:
@@ -1396,10 +1436,12 @@ class CodeNodeDialog(ModernDialog):
 
     def _apply_engine_visibility(self):
         """Show/hide model widgets based on engine selection."""
-        use_llamacpp = self._use_llamacpp
-        self.model_label.setVisible(not use_llamacpp)
-        self.model_combo.setVisible(not use_llamacpp)
-        self.refresh_btn.setVisible(not use_llamacpp)
+        kind = engine_id(self.engine_combo)
+        use_llamacpp = (kind == "llamacpp")
+        native = (kind == ARROW_NATIVE)
+        self.model_label.setVisible(not use_llamacpp and not native)
+        self.model_combo.setVisible(not use_llamacpp and not native)
+        self.refresh_btn.setVisible(not use_llamacpp and not native)
         self.llamacpp_label.setVisible(use_llamacpp)
         self.llamacpp_combo.setVisible(use_llamacpp)
 
@@ -1785,6 +1827,7 @@ class CodeNodeDialog(ModernDialog):
             'gen_model': (store_model(_gen_engine, self.model_combo.currentText())
                           if not use_llamacpp else 'llamacpp'),
             'llamacpp_model_path': self.llamacpp_combo.currentText() if use_llamacpp else '',
+            'llamacpp_kv_type': kv_value(self.kv_combo),
             'gen_prompt': '',
             'description': self.desc_edit.text(),
             'dependencies': self._dependencies,

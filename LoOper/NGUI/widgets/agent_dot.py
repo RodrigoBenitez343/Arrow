@@ -11,10 +11,15 @@ transparent one while the arrow is up, and restored whenever it hides, at
 exit, and once at start-up (so a previous crash cannot leave a cursorless
 user).
 
-The arrow turns its TIP into the direction the pointer is travelling, so it
-reads like a real pointer riding the motion instead of a sticker glued in one
-orientation - the same rule the in-page web cursor follows
-(``player/web/inject/exec_overlay.js``).
+While the APP is driving the pointer (a replay / web run, the executing state),
+the arrow turns its TIP into the direction of travel, so it reads like a real
+pointer riding the motion instead of a sticker glued in one orientation - the
+same rule the in-page web cursor follows
+(``player/web/inject/exec_overlay.js``, which only exists during a run).
+
+While the USER drives the pointer (idle, recording, agent mode) the head rests
+in its drawn orientation: a pointer that keeps turning under the user's own
+hand reads as broken, not as alive.
 
 The overlay is transparent for input: it sits exactly under the OS cursor and
 must never swallow a click (recording and replay drive real mouse input).
@@ -85,6 +90,49 @@ def _arrow_points():
     """Arrowhead polygon with its tip at ARROW_TIP (unrotated, widget space)."""
     tipx, tipy = ARROW_TIP
     return [QPointF(x.x() + tipx, x.y() + tipy) for x in _local_points()]
+
+
+def paint_arrow(painter, cx, cy, heading, color, scale=1.0) -> None:
+    """Paint the brand pointer: tip at (cx, cy), turned into *heading*.
+
+    A plain function rather than a method because the start-up splash
+    (``LoOper/app_entry.py``) draws the SAME pointer: both surfaces must show the real
+    arrow, not a look-alike.  The halo goes down first, then the hue-shifted
+    tip gradient falling off to the base hue.  *scale* is the splash's alone
+    (a cursor is finger-sized, the writing arrow is not).
+    """
+    base = QColor(color)
+    painter.save()
+    # Pivot on the TIP and swing the head into its heading: the walked
+    # position (the hotspot) never drifts as the body turns around it.
+    painter.translate(cx, cy)
+    painter.rotate(math.degrees(heading - HEADING_BASE))
+    if scale != 1.0:
+        painter.scale(scale, scale)
+    poly = QPolygonF(_local_points())
+
+    # Soft halo in the same hue (no hard border) so it reads on any screen.
+    # Its width is held in DEVICE pixels: a scaled-up splash arrow must not
+    # carry a scaled-up halo (2x turned the pointer into a pale blob).
+    halo = QColor(base)
+    halo.setAlpha(70)
+    pen = QPen(halo)
+    pen.setWidthF(6.0 / scale)
+    pen.setJoinStyle(Qt.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+    painter.drawPolygon(poly)
+
+    hue, sat, val, _ = base.getHsv()
+    tip = QColor.fromHsv((hue + 25) % 360, min(255, sat + 15),
+                         min(255, val + 35))
+    grad = QLinearGradient(poly.at(0), poly.at(2))
+    grad.setColorAt(0.0, tip)
+    grad.setColorAt(1.0, base)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QBrush(grad))
+    painter.drawPolygon(poly)
+    painter.restore()
 
 
 # ── OS pointer blanking (platform gate: Win32 cursors, X11 XFixes) ───
@@ -285,6 +333,9 @@ class AgentDot(QWidget):
         pointer has been going - and may not turn more than HEADING_MAX_STEP on
         any frame, which turns every kink into an arc.
         """
+        if not self._execute_mode:
+            self._settle_heading()
+            return
         if math.hypot(dx, dy) < HEADING_MIN_PX:
             return
         vx = self._vel[0] * HEADING_DECAY + dx
@@ -295,6 +346,21 @@ class AgentDot(QWidget):
         target = math.atan2(vy, vx)
         delta = math.atan2(math.sin(target - self._heading),
                            math.cos(target - self._heading))
+        self._heading += max(-HEADING_MAX_STEP,
+                             min(HEADING_MAX_STEP, delta * HEADING_EASE))
+
+    def _settle_heading(self):
+        """User-driven pointer: ease the head back to the orientation as drawn.
+
+        The heading is left wherever the last run pointed it, so a frozen
+        mid-turn arrow would greet the user; this walks it home at the same
+        per-frame cap instead of snapping.
+        """
+        self._vel = (0.0, 0.0)
+        delta = math.atan2(math.sin(HEADING_BASE - self._heading),
+                           math.cos(HEADING_BASE - self._heading))
+        if abs(delta) < 1e-4:
+            return
         self._heading += max(-HEADING_MAX_STEP,
                              min(HEADING_MAX_STEP, delta * HEADING_EASE))
 
@@ -347,35 +413,8 @@ class AgentDot(QWidget):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        base = self._base_color()
-        poly = QPolygonF(_local_points())
-
-        # Pivot on the TIP and swing the head into its heading: the walked
-        # position (the hotspot) never drifts as the body turns around it.
-        painter.translate(ARROW_TIP[0], ARROW_TIP[1])
-        painter.rotate(math.degrees(self._heading - HEADING_BASE))
-
-        # Soft halo in the same hue (no hard border) so it reads on any screen.
-        halo = QColor(base)
-        halo.setAlpha(70)
-        pen = QPen(halo)
-        pen.setWidthF(6.0)
-        pen.setJoinStyle(Qt.RoundJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.NoBrush)
-        painter.drawPolygon(poly)
-
-        # Modern fill: hue-shifted tint at the tip falling off to the base hue.
-        hue, sat, val, _ = base.getHsv()
-        tip = QColor.fromHsv((hue + 25) % 360, min(255, sat + 15),
-                             min(255, val + 35))
-        grad = QLinearGradient(poly.at(0), poly.at(2))
-        grad.setColorAt(0.0, tip)
-        grad.setColorAt(1.0, base)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(grad))
-        painter.drawPolygon(poly)
-
+        paint_arrow(painter, ARROW_TIP[0], ARROW_TIP[1], self._heading,
+                    self._base_color())
         painter.end()
 
     def _base_color(self) -> QColor:
@@ -396,9 +435,16 @@ class AgentDot(QWidget):
             self.update()
 
     def set_execute_mode(self, executing: bool):
-        """Switch between idle (teal) and executing (red) appearance."""
+        """Switch between idle (teal) and executing (red) appearance.
+
+        This also arms the heading: the head only turns into the travel while
+        the APP drives the pointer.  Leaving the state drops the travel memory
+        so the next run starts from the resting orientation, not the old one.
+        """
         if self._execute_mode != executing:
             self._execute_mode = executing
+            if not executing:
+                self._vel = (0.0, 0.0)
             self.update()
 
 

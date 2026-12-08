@@ -51,13 +51,14 @@ class ElementRecorder:
     """Main recorder class that coordinates all recording functionality"""
     
     def __init__(self, sequence_name="new_sequence", screenshots_dir=None,
-                 element_rect_provider=None, element_provider=None):
+                 element_rect_provider=None, element_provider=None,
+                 action_callback=None):
         # Initialize all managers
         self.screenshot_manager = ScreenshotManager(screenshots_dir or 'sequences/screenshots')
         self.scroll_manager = ScrollManager()
-        self.keyboard_handler = KeyboardHandler()
+        self.keyboard_handler = KeyboardHandler(on_activity=action_callback)
         self.mouse_handler = MouseHandler()
-        self.sequence_manager = SequenceManager()
+        self.sequence_manager = SequenceManager(on_action=action_callback)
         self.sequence_name = sequence_name
         # Callable returning the hovered element's bbox (l, t, r, b) in screen
         # pixels, or None.  Supplied by the recording overlay (UI Automation);

@@ -482,6 +482,14 @@ class MainWindow(QMainWindow):
                     background-color: {bar_bg};
                     color: {TEXT_COLOR};
                 }}
+                /* The corner clusters (mode switch, graph + agent controls,
+                   window controls) are plain QWidgets, so the app-wide dark
+                   rule paints them opaque on top of the bar - and in agent
+                   mode that read as two solid blocks on a see-through bar.
+                   They carry no colour of their own: the bar supplies it. */
+                QMenuBar QWidget {{
+                    background: transparent;
+                }}
                 QMenuBar::item {{
                     background: transparent;
                     padding: 5px 12px;
@@ -693,7 +701,19 @@ class MainWindow(QMainWindow):
         self._relayout_top_bar()
 
     def _agent_dot_live(self) -> bool:
-        """True while a recording, a replay, or an agent surface is on screen."""
+        """True while the Arrow pointer should replace the OS cursor.
+
+        The custom cursor IS the app's pointer, so it is on by default while
+        the window is up - not only during a run or an agent surface.  A
+        recording, a replay or an agent surface keeps it on even when the
+        window itself is minimised (those branches come after the default).
+        """
+        try:
+            if self.isVisible() and not self.isMinimized():
+                return True
+        except Exception:
+            logger.debug("main window state unavailable for the cursor arrow",
+                         exc_info=True)
         if getattr(self, '_agent_mode_active', False):
             return True
         rec = getattr(self, '_recording_overlay', None)
@@ -2157,6 +2177,8 @@ class MainWindow(QMainWindow):
                         # Store the element's UIA identity on the action too, so
                         # replay re-finds it directly instead of template matching.
                         element_provider=element_provider,
+                        # Mirror each saved action to the pointer-side bubble.
+                        action_callback=(overlay.record_action if overlay is not None else None),
                     )
                     thread_logger.info("ElementRecorder initialized successfully")
 
@@ -2215,8 +2237,13 @@ class MainWindow(QMainWindow):
                         try:
                             if key == keyboard.Key.esc:
                                 thread_logger.info("ESC key pressed, saving sequence")
-                                rec_stop.set()  # overlay hides at once
                                 recorder.save_sequence()
+                                count = recorder.sequence_manager.get_action_count()
+                                if overlay is not None:
+                                    suffix = "action" if count == 1 else "actions"
+                                    overlay.finish(f"Recording finished - {count} {suffix} saved")
+                                else:
+                                    rec_stop.set()
                                 return False  # Stop listener
                             recorder.handle_keypress(key)
                         except Exception as e:
@@ -2290,7 +2317,8 @@ class MainWindow(QMainWindow):
                     QTimer.singleShot(0, lambda: self._handle_recording_error(str(e)))
                     raise
                 finally:
-                    rec_stop.set()  # overlay teardown on every exit path
+                    if not getattr(overlay, "finishing", False):
+                        rec_stop.set()  # overlay teardown on every exit path
                     try:
                         os.chdir(original_cwd)
                     except Exception:

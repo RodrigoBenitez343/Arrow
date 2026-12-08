@@ -32,7 +32,7 @@ from .common import (
     logger,
 )
 
-_LOCAL_ENGINES = ("", "llamacpp", "llama.cpp", "llama_cpp")
+_LOCAL_ENGINES = ("", "llamacpp", "llama.cpp", "llama_cpp", "arrow-native")
 
 
 def _ff_engine_is_local(node):

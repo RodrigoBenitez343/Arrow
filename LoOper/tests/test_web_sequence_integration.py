@@ -4440,6 +4440,9 @@ def test_recorder_shows_recording_overlay_and_cheatsheet():
     # manual hooks so a RE-RECORD (payload not re-run) still shows it
     assert "window.__wvpOverlayOn" in js
     assert "window.__wvpOverlayOff" in js
+    assert "data-wvp-action" in js
+    assert "window.__wvpRecordActions" in js
+    assert "window.__wvpRecordingDone" in js
     # the overlay is removed when recording stops
     assert "removeOverlay();" in js
 
@@ -4460,6 +4463,46 @@ def test_set_overlay_calls_in_page_hook():
     assert calls[0][1][1] == "on" and calls[0][1][2] == "__wvpOverlayOn"
     rec._set_overlay(FakeDriver(), False)
     assert calls[1][1][1] == "off" and calls[1][1][2] == "__wvpOverlayOff"
+
+
+def test_live_action_label_masks_typing_and_skips_key_releases():
+    from player.web import recorder as rec
+    from player.web.events import Event, Locator
+
+    typed = Event(type="type", ts=1.0, value="secret",
+                  locator=Locator(tag="input", id="pw"))
+    assert rec._live_action_label(typed) == "type 6 chars into input#pw"
+    assert rec._live_action_label(Event(type="key", ts=2.0, key="Enter", state="up")) == ""
+    assert rec._live_action_label(Event(type="key", ts=3.0, key="Enter", state="down")) == \
+        "press Enter"
+
+
+def test_recording_complete_uses_saved_count_and_user_window():
+    from player.web import recorder as rec
+
+    class Switch:
+        def __init__(self):
+            self.windows = []
+
+        def window(self, handle):
+            self.windows.append(handle)
+
+    class FakeDriver:
+        def __init__(self):
+            self.switch_to = Switch()
+            self.calls = []
+
+        def execute_script(self, script, *args):
+            self.calls.append((script, args))
+
+    driver = FakeDriver()
+    rec._show_recording_complete(driver, 1, "user-window")
+    assert driver.switch_to.windows == ["user-window"]
+    assert "__wvpRecordingDone" in driver.calls[0][0]
+    assert driver.calls[0][1] == ("Recording finished - 1 action saved",)
+
+    rec._show_recording_complete(driver, 0)
+    assert driver.calls[1][1] == ("Recording finished - 0 actions saved",)
 
 
 def test_recorder_drain_collects_shadow_frames():

@@ -275,16 +275,161 @@ def test_the_old_describe_tool_is_gone_from_the_chat():
 
 # -------------------------------------------------------------- a turn
 
-def _answer(actions=(), reply='done'):
+#: What the pre-pass card answers when the message is NOT a change request.
+CARD_NO = json.dumps({'node': '', 'field': '', 'value': ''})
+
+
+def _is_card(prompt):
+    """A pre-pass call: the change card, or the value card for a named field."""
+    text = str(prompt or '')
+    return 'Decide ONE thing' in text or 'SETTING: ' in text
+
+
+def _answer(actions=(), reply='done', card=CARD_NO, value=''):
     calls = []
 
     def fake_generate(prompt, system, settings, on_delta=None, cancel=None):
         calls.append(prompt)
-        if len(calls) == 1 and actions:
+        if _is_card(prompt):
+            if 'SETTING: ' in str(prompt):
+                return json.dumps({'value': value})
+            return card
+        if len([c for c in calls if not _is_card(c)]) == 1 and actions:
             return json.dumps({'reply': '', 'actions': list(actions)})
         return json.dumps({'reply': reply, 'actions': []})
 
     return fake_generate, calls
+
+
+def analyst_calls(calls):
+    return [call for call in calls if not _is_card(call)]
+
+
+def test_the_change_card_writes_the_selection_without_the_analyst_turn(
+        monkeypatch):
+    """One ~300-token card replaces the analyst prefill for a plain change
+    whose field the message does not spell."""
+    from player.builder import assistant
+
+    graph = canvas()
+    fake, calls = _answer(card=json.dumps(
+        {'node': '0x2', 'field': 'model', 'value': 'llama3.2'}))
+    monkeypatch.setattr(assistant._reasoning, 'generate', fake)
+
+    result = assistant.BuilderAssistant(
+        ctx_for(graph, ['0x2']), {'model': 'test'}).route(
+        'make it use llama3.2')
+
+    assert graph.get_node_by_id('0x2').get_property('model') == 'llama3.2'
+    assert result['changed'] is True
+    assert len(calls) == 1, 'no analyst turn is paid for a card-resolved change'
+    assert any('model' in line for line in result['reply'].splitlines())
+
+
+def test_the_named_field_is_written_and_the_description_is_never_touched(
+        monkeypatch):
+    """The card used to answer "description" for "modify the prompt" and the
+    prompt never changed.  Now the user's own words pick the field, the model
+    writes only the value, and the description is not a candidate at all."""
+    from player.builder import assistant
+
+    graph = canvas()
+    fake, calls = _answer(
+        value='Write a friendly email about a possible investment opportunity.',
+        card=json.dumps({'node': '0x2', 'field': 'description',
+                         'value': 'rewrites the description'}))
+    monkeypatch.setattr(assistant._reasoning, 'generate', fake)
+
+    result = assistant.BuilderAssistant(
+        ctx_for(graph, ['0x2']), {'model': 'test'}).route(
+        'modify the prompting of this model to generate an email')
+
+    node = graph.get_node_by_id('0x2')
+    assert node.get_property('prompt').startswith('Write a friendly email')
+    assert 'description' not in node.properties(), \
+        "the node's description is the Describe button's"
+    assert result['changed'] is True
+    assert len(calls) == 1, 'the field was named: one value call, no card'
+    assert 'SETTING: prompt' in calls[0]
+
+
+def test_a_system_prompt_request_writes_the_system_message(monkeypatch):
+    """"system prompt" is not a field: it is how the user says system_message."""
+    from player.builder import assistant
+
+    graph = canvas()
+    fake, calls = _answer(value='You are a lawyer.')
+    monkeypatch.setattr(assistant._reasoning, 'generate', fake)
+
+    assistant.BuilderAssistant(ctx_for(graph, ['0x2']), {'model': 'test'}).route(
+        'rewrite the system prompt to be a lawyer')
+
+    assert graph.get_node_by_id('0x2').get_property('system_message') == \
+        'You are a lawyer.'
+    assert 'SETTING: system_message' in calls[0]
+
+
+def test_a_question_that_names_a_field_writes_nothing(monkeypatch):
+    """A field name alone is not a request for a change."""
+    from player.builder import assistant
+
+    graph = canvas()
+    fake, calls = _answer(reply='It sends the prompt to the model.')
+    monkeypatch.setattr(assistant._reasoning, 'generate', fake)
+
+    result = assistant.BuilderAssistant(ctx_for(graph, ['0x2']),
+                                        {'model': 'test'}).route(
+        'how does the prompt reach the model?')
+
+    assert result['changed'] is False
+    assert graph.get_node_by_id('0x2').get_property('prompt') == 'say hi'
+    assert not any('SETTING: ' in str(call) for call in calls), \
+        'no value was written for a question'
+
+
+def test_a_rewrite_authors_the_text_and_a_set_stores_the_words():
+    from player.builder import assistant
+
+    assert assistant._asks_for_rewrite(
+        'modify this prompt to create emails for people')
+    assert not assistant._asks_for_rewrite('set the prompt to write a haiku')
+    assert not assistant._asks_for_rewrite('put this in the system message')
+
+
+def test_a_card_field_the_node_does_not_declare_is_fed_back(monkeypatch):
+    """The card names a field the node lacks: the refusal seeds the analyst
+    turn, which is where a repair (or an honest 'I cannot') happens."""
+    from player.builder import assistant
+
+    graph = canvas()
+    fake, calls = _answer(reply='Pick one of the declared fields.', card=json.dumps(
+        {'node': '0x2', 'field': 'promt', 'value': 'x'}))
+    monkeypatch.setattr(assistant._reasoning, 'generate', fake)
+
+    result = assistant.BuilderAssistant(
+        ctx_for(graph, ['0x2']), {'model': 'test'}).route('set the promt')
+
+    assert result['changed'] is False
+    assert graph.get_node_by_id('0x2').get_property('prompt') == 'say hi'
+    assert 'REFUSED' in analyst_calls(calls)[0]
+    assert 'no settable promt' in analyst_calls(calls)[0]
+
+
+def test_a_broken_card_falls_through_to_the_normal_turn(monkeypatch):
+    from player.builder import assistant
+    from player.builder.errors import BuilderModelError
+
+    def fake_generate(prompt, system, settings, on_delta=None, cancel=None):
+        if _is_card(prompt):
+            raise BuilderModelError('the card model is unavailable')
+        return json.dumps({'reply': 'It asks, then checks.', 'actions': []})
+
+    monkeypatch.setattr(assistant._reasoning, 'generate', fake_generate)
+    result = assistant.BuilderAssistant(ctx_for(canvas(), ['0x2']),
+                                        {'model': 'test'}).route('what does it do?')
+
+    assert result['reply'] == 'It asks, then checks.'
+    assert result['changed'] is False
 
 
 def test_a_turn_that_changed_the_canvas_reports_it(monkeypatch):
@@ -303,7 +448,8 @@ def test_a_turn_that_changed_the_canvas_reports_it(monkeypatch):
 
     assert result['changed'] is True
     assert graph.get_node_by_id('0x2').get_property('prompt') == 'be kind'
-    assert 'TOOL RESULTS' in calls[1], 'the model sees what the tool did'
+    assert 'TOOL RESULTS' in analyst_calls(calls)[1], \
+        'the model sees what the tool did'
     # ...and the turn still writes no description and starts no walk.
     assert result['flow'] == {} and result['walk'] is False
 
@@ -320,18 +466,118 @@ def test_a_question_turn_changes_nothing(monkeypatch):
     assert result['changed'] is False
 
 
-def test_a_refused_change_is_raised_not_swallowed(monkeypatch):
+def test_a_refused_change_is_raised_when_the_model_never_corrects(monkeypatch):
+    """A refusal goes back to the model for ONE repair round; a model that
+    repeats it forever ends the turn with the refusal, never silence."""
     from player.builder import assistant
     from player.builder.errors import ToolArgumentError
 
-    fake, _calls = _answer([{'name': 'edit_node',
-                             'arguments': {'node': '0x4',
-                                           'values': {'label': 'x'}}}])
-    monkeypatch.setattr(assistant._reasoning, 'generate', fake)
+    prompts = []
+
+    def fake_generate(prompt, system, settings, on_delta=None, cancel=None):
+        prompts.append(prompt)
+        if _is_card(prompt):
+            return CARD_NO
+        return json.dumps({'reply': '',
+                           'actions': [{'name': 'edit_node',
+                                        'arguments': {'node': '0x4',
+                                                      'values': {'label': 'x'}}}]})
+
+    monkeypatch.setattr(assistant._reasoning, 'generate', fake_generate)
 
     with pytest.raises(ToolArgumentError):
         assistant.BuilderAssistant(ctx_for(canvas(), ['0x1']),
                                    {'model': 'test'}).route('rename the report')
+
+    assert 'REFUSED' in analyst_calls(prompts)[1], \
+        'the model is shown what it must correct'
+    assert 'is not selected' in analyst_calls(prompts)[1]
+
+
+def test_a_refused_change_is_repaired_on_the_next_round(monkeypatch):
+    """The error names the field menu; a small model only needs it fed back."""
+    from player.builder import assistant
+
+    graph = canvas()
+    calls = []
+
+    def fake_generate(prompt, system, settings, on_delta=None, cancel=None):
+        calls.append(prompt)
+        if _is_card(prompt):
+            return CARD_NO
+        rounds = len([c for c in calls if not _is_card(c)])
+        if rounds == 1:
+            return json.dumps({'reply': '', 'actions': [
+                {'name': 'edit_node',
+                 'arguments': {'node': '0x2', 'values': {'promt': 'x'}}}]})
+        if rounds == 2:
+            return json.dumps({'reply': '', 'actions': [
+                {'name': 'edit_node',
+                 'arguments': {'node': '0x2', 'values': {'prompt': 'x'}}}]})
+        return json.dumps({'reply': 'Fixed the field name.', 'actions': []})
+
+    monkeypatch.setattr(assistant._reasoning, 'generate', fake_generate)
+    result = assistant.BuilderAssistant(ctx_for(graph, ['0x2']),
+                                        {'model': 'test'}).route('set the prompt')
+
+    assert result['changed'] is True and result['steps'] == 2
+    assert graph.get_node_by_id('0x2').get_property('prompt') == 'x'
+    assert 'no settable promt' in analyst_calls(calls)[1]
+
+
+def test_the_turn_hands_the_model_the_action_shape_and_the_field_names(
+        monkeypatch):
+    """A 3B model answered "change this node" with prose: the call it had to
+    construct was a shape spread over three blocks.  It is now one copy, at the
+    very end of the turn, with the ids and the settable fields inline."""
+    from player.builder import assistant
+
+    fake, calls = _answer(reply='ok')
+    monkeypatch.setattr(assistant._reasoning, 'generate', fake)
+
+    assistant.BuilderAssistant(ctx_for(canvas(), ['0x2']),
+                               {'model': 'test'}).route('change the prompt')
+
+    turn = analyst_calls(calls)[-1]
+    assert '"name": "edit_node"' in turn, turn[-600:]
+    assert '0x2 llm "answer"' in turn
+    assert 'prompt, system_message' in turn, 'the field menu is inline'
+    assert turn.index('edit_node') > turn.index('SELECTED NODES'), \
+        'the shape comes after the evidence, right above the question'
+
+
+def test_read_node_lists_the_fields_even_when_they_are_empty():
+    from player.builder import tools
+
+    text = tools.read_node(ctx_for(canvas(), ['0x2']), {'node': '0x2'})
+
+    assert 'SETTABLE' in text and 'system_message' in text
+
+
+def test_the_small_model_retry_keeps_the_selection(monkeypatch):
+    """The lean retry used to drop the selection AND the change shape, so the
+    one path a small model needed was the one that lost its node."""
+    from player.builder import assistant
+    from player.builder.errors import BuilderModelError
+
+    prompts = []
+
+    def fake_generate(prompt, system, settings, on_delta=None, cancel=None):
+        prompts.append(prompt)
+        if _is_card(prompt):
+            return CARD_NO
+        if len([c for c in prompts if not _is_card(c)]) == 1:
+            raise BuilderModelError(
+                "the prompt is bigger than this model's context window")
+        return json.dumps({'reply': 'ok', 'actions': []})
+
+    monkeypatch.setattr(assistant._reasoning, 'generate', fake_generate)
+    assistant.BuilderAssistant(ctx_for(canvas(), ['0x2']),
+                               {'model': 'test'}).route('change the prompt')
+
+    lean = analyst_calls(prompts)[1]
+    assert '0x2 llm "answer"' in lean
+    assert '"name": "edit_node"' in lean
 
 
 def test_the_prompt_teaches_the_selected_node_rules_and_no_describing():

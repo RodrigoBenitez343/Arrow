@@ -79,6 +79,7 @@ class CodeNode(BaseNode):
         self.create_property('llamacpp_model_path', '')
         self.create_property('llamacpp_gpu_layers', '0')
         self.create_property('llamacpp_threads', '-1')
+        self.create_property('llamacpp_kv_type', '')
         # Dependency management
         self.create_property('dependencies', '[]')
         # Continuous memory (conversation history)
@@ -138,6 +139,7 @@ class CodeNode(BaseNode):
             'llamacpp_model_path': self.get_property('llamacpp_model_path') or '',
             'llamacpp_gpu_layers': int(self.get_property('llamacpp_gpu_layers') or 0),
             'llamacpp_threads': int(self.get_property('llamacpp_threads') or -1),
+            'llamacpp_kv_type': self.get_property('llamacpp_kv_type') or '',
             # New fields
             'dependencies': dependencies,
             'memory_context': memory_context,

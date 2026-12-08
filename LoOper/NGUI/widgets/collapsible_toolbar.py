@@ -34,17 +34,12 @@ logger = logging.getLogger(__name__)
 
 # Module-level helper for modern chevron icons with robust fallback
 def load_tabler_icon(name: str, size: int) -> QIcon:
+    """Tabler icon as a VECTOR QIcon (see NGUI/icons.py)."""
     try:
-        if TablerIcons and OutlineIcon:
-            icon_enum = getattr(OutlineIcon, name, None)
-            if icon_enum is not None:
-                img = TablerIcons.load(icon_enum, size=size, color=TEXT_COLOR, stroke_width=2.0)
-                try:
-                    return QIcon(img.toqpixmap())
-                except Exception:
-                    qimg = ImageQt(img) if ImageQt else None
-                    if qimg:
-                        return QIcon(QPixmap.fromImage(qimg))
+        from ..icons import tabler_qicon
+        icon = tabler_qicon(name, size, TEXT_COLOR)
+        if not icon.isNull():
+            return icon
     except Exception:
         pass
     # Fallback: draw minimal chevrons
@@ -82,80 +77,18 @@ def load_tabler_icon(name: str, size: int) -> QIcon:
 
 
 def make_toggle_triangle_icon(direction: str, size: int, color: str) -> QIcon:
-    """Create a solid filled triangle icon for toolbar toggle buttons."""
-    dpr = 1.0
-    try:
-        scr = QApplication.primaryScreen()
-        dpr = float(getattr(scr, 'devicePixelRatio', lambda: 1.0)()) if scr else 1.0
-    except Exception:
-        dpr = 1.0
-    w = int(size * dpr)
-    h = int(size * dpr)
-    pix = QPixmap(w, h)
-    pix.fill(Qt.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor(color))
-    s = float(size) * dpr
-    if direction == 'LEFT':
-        points = [QPointF(s * 0.8, s * 0.1), QPointF(s * 0.2, s * 0.5), QPointF(s * 0.8, s * 0.9)]
-    elif direction == 'RIGHT':
-        points = [QPointF(s * 0.2, s * 0.1), QPointF(s * 0.8, s * 0.5), QPointF(s * 0.2, s * 0.9)]
-    elif direction == 'UP':
-        points = [QPointF(s * 0.1, s * 0.8), QPointF(s * 0.5, s * 0.2), QPointF(s * 0.9, s * 0.8)]
-    else:  # DOWN
-        points = [QPointF(s * 0.1, s * 0.2), QPointF(s * 0.5, s * 0.8), QPointF(s * 0.9, s * 0.2)]
-    p.drawPolygon(QPolygonF(points))
-    p.end()
-    try:
-        pix.setDevicePixelRatio(dpr)
-    except Exception:
-        pass
-    return QIcon(pix)
+    """Solid filled triangle icon for toolbar toggle buttons (vector)."""
+    from ..icons import triangle_qicon
+    return triangle_qicon(direction, size, color)
 
 
 def _load_tabler_square(icon_enum, size: int, pad: int = 3) -> QIcon:
+    """Tabler glyph inset by *pad* px, as a VECTOR (the pad travels with it)."""
     try:
-        if TablerIcons and icon_enum is not None:
-            img = TablerIcons.load(icon_enum, size=int(size), color=TEXT_COLOR, stroke_width=2.0)
-            try:
-                src = img.toqpixmap()
-            except Exception:
-                qimg = ImageQt(img) if ImageQt else None
-                if qimg:
-                    src = QPixmap.fromImage(qimg)
-                else:
-                    src = None
-            if src is not None:
-                dpr = 1.0
-                try:
-                    scr = QApplication.primaryScreen()
-                    dpr = float(getattr(scr, 'devicePixelRatio', lambda: 1.0)()) if scr else 1.0
-                except Exception:
-                    dpr = 1.0
-                w = int(size * dpr)
-                h = int(size * dpr)
-                target = QPixmap(w, h)
-                target.fill(Qt.transparent)
-                p = QPainter(target)
-                p.setRenderHint(QPainter.Antialiasing)
-                p.setRenderHint(QPainter.SmoothPixmapTransform)
-                inner_w = max(1, int((size - 2*pad) * dpr))
-                inner_h = inner_w
-                scaled = src.scaled(inner_w, inner_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                x = (int(size * dpr) - scaled.width()) // 2
-                y = (int(size * dpr) - scaled.height()) // 2
-                p.drawPixmap(x, y, scaled)
-                p.end()
-                try:
-                    target.setDevicePixelRatio(dpr)
-                except Exception:
-                    pass
-                return QIcon(target)
+        from ..icons import tabler_qicon
+        return tabler_qicon(icon_enum, size, TEXT_COLOR, pad=pad)
     except Exception:
-        pass
-    return QIcon()
+        return QIcon()
 
 
 def _fallback_node_icon(node_type: str, size: int, pad: int = 3) -> QIcon:

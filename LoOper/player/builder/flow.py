@@ -11,11 +11,13 @@ module defines the **permanent flow metadata** a chain can carry instead::
       "steps":    [{"node": "0x1", "does": "what this step does"}]
     }
 
-``sections`` are the BOXES the canvas draws around parts of the chain;
-``nodes`` is what each node does (one line per node, the chain's own words
-where the Builder wrote them, derived from the canvas where it did not) and
-``steps`` is the same thing in execution order, which the visual walkthrough
-speaks.  ``stamp`` fingerprints what was described, so a reader can tell
+``sections`` is the canvas's ONE box: a single entry that names every node
+of the chain and carries the summary (the title is its first sentence, the
+note the rest), so the box on screen says what the automation is FOR instead
+of reciting what each stretch clicks.  ``nodes`` is what each node does (one
+line per node, the chain's own words where the Builder wrote them, derived
+from the canvas where it did not) and ``steps`` is the same thing in execution
+order, which the visual walkthrough speaks.  ``stamp`` fingerprints what was described, so a reader can tell
 whether the chain changed since (`player/chain_refresh.py` rewrites exactly
 those files, with no model and no canvas).
 
@@ -451,7 +453,6 @@ def complete_static(chain, flow=None):
             node_id = str(entry.get('node_id') or entry.get('id') or '').strip()
             if not node_id:
                 continue
-            props = _canonical(entry)
             current = node_stamp(ntype, entry)
             text, written_for = authored.get(node_id, ('', ''))
             if not text:
@@ -462,9 +463,12 @@ def complete_static(chain, flow=None):
                     text = candidates[0]
                     written_for = current
             if not text or written_for != current:
+                # The RAW entry, not ``props``: ``description`` is prose the
+                # sentence must show (a recording's intent), even though the
+                # stamp ignores it (``_BOOKKEEPING``).
                 node = SimpleNamespace(type=ntype,
                                        name=str(entry.get('name') or ''),
-                                       properties=props)
+                                       properties=entry)
                 text = _describe.does_of(None, node)
             nodes.append({'node': node_id, 'does': _clip(text, MAX_DOES),
                           'stamp': current})
@@ -548,155 +552,44 @@ def _section_note(snapshot, node_ids):
     return _clip(' → '.join(part for part in parts if part), MAX_DERIVED_NOTE)
 
 
-def _wired(snapshot, src_id, dst_id):
-    """True when a wire runs from *src_id* to *dst_id* (either kind)."""
-    if src_id is None:
-        return False
-    edges = (list(snapshot.exec_out_edges(src_id))
-             + list(snapshot.data_out_edges(src_id)))
-    return any(edge.dst_id == dst_id for edge in edges)
+def _headline(summary):
+    """``(title, rest)``: the summary's first sentence, then the rest of it.
 
-
-def _phase_groups(snapshot, order):
-    """The walk cut into phases: every CHECK/LOOP closes one, and a phase
-    never jumps between nodes without a wire.
-
-    Topology, not geometry: a section is a stretch of execution ("ask, then
-    draft, then check"), which is what a reader needs.  Splitting on canvas
-    distance instead produced one box per node on a chain laid out wide.
-
-    The walk is depth-first, so it leaves one branch's subtree and enters its
-    SIBLING with no wire between the two: left unfixed, one box held both
-    outcomes of a check (or a branch and an unrelated root) as if they ran
-    together.  A wire is what keeps two steps in one box.
-
-    The cut then leaves a branch's own LEAF alone (the check closes the phase,
-    the leaf follows it with one wire and nothing after it), so every one-node
-    phase joins the phase it is wired to — see ``_absorb_leaves``.
+    The box shows the title in bold above the note, so the goal sentence is
+    what a reader sees first and the paragraph follows it without repeating it.
+    A summary that is ONE sentence is not split: the title is capped at
+    ``MAX_TITLE``, and cutting the chain's only statement there would lose it.
     """
-    groups, current = [], []
-    previous = None
-    for node_id in order:
-        node = snapshot.node(node_id)
-        if node is None:
-            raise FlowMetadataError(
-                'the walk reached unknown node %s' % node_id)
-        if current and not _wired(snapshot, previous, node_id):
-            groups.append(current)
-            current = []
-        current.append(node)
-        previous = node_id
-        if node.role in ('CHECK', 'LOOP'):
-            groups.append(current)
-            current = []
-    if current:
-        groups.append(current)
-    return _absorb_leaves(snapshot, groups, order)
+    if not summary:
+        return 'The chain', ''
+    match = re.match(r'(.+?[.!?…])(\s+|$)', summary)
+    rest = _clip(summary[match.end():], MAX_NOTE) if match else ''
+    if not match or not rest or len(match.group(1)) > MAX_TITLE:
+        return 'The chain', _clip(summary, MAX_NOTE)
+    return match.group(1), rest
 
 
-def _absorb_leaves(snapshot, groups, order):
-    """Fold a one-node phase into the phase it is wired to.
+def sections(snapshot, flow=None):
+    """ONE box around the whole chain, in the chain's own words.
 
-    A check hands execution to two siblings, so the walk visits one branch and
-    then the other: the wire cut closes a phase per leaf, and a leaf that its
-    check feeds directly stood ALONE in a box — a box of its own for a node
-    that shares a wire with the box beside it.  Nothing here joins nodes with
-    no wire between them: a lone node keeps its own box when it is wired to
-    nothing (an orphan on the canvas).
+    The canvas used to cut the walk into phases and draw a frame per stretch,
+    each saying what that stretch clicked and typed — a transcript of the
+    actions that never said what the automation is FOR.  There is one box now:
+    it holds every node, and its text is the summary — the goal sentence in
+    bold, the rest of the paragraph under it.  A chain with no summary falls
+    back to its nodes' own sentences, which is all a canvas can derive without
+    a model.
     """
-    rank = {node_id: index for index, node_id in enumerate(order)}
-    groups = [list(group) for group in groups]
-    changed = True
-    while changed:
-        changed = False
-        for index, group in enumerate(groups):
-            if len(group) != 1:
-                continue
-            node = group[0]
-            for host_index, host in enumerate(groups):
-                if host_index == index:
-                    continue
-                if any(_wired(snapshot, node.id, member.id)
-                       or _wired(snapshot, member.id, node.id)
-                       for member in host):
-                    groups[host_index] = sorted(
-                        host + group, key=lambda n: rank.get(n.id, 0))
-                    del groups[index]
-                    changed = True
-                    break
-            if changed:
-                break
-    return groups
-
-
-def _clean_name(name):
-    """A node name without recording bookkeeping: ``applybutton.stdout_copy``.
-
-    A recording node is named after its file, so a box title read
-    ``P1 applybutton.json_copy_copy → Web Conditional``.  The file name IS the
-    identity, the extension and the ``_copy`` suffixes are not.
-    """
-    text = str(name or '').replace('.json', '')
-    for suffix in ('_copy', ' copy'):
-        while text.endswith(suffix):
-            text = text[:-len(suffix)].rstrip()
-    return text
-
-
-def _box(index, group):
-    """One derived box: a title from its ends, the note filled in later.
-
-    ``name or type``: a form filler (and a few other types) carries no name of
-    its own, and a title ending in "→ " says nothing at all.
-    """
-    first, last = group[0], group[-1]
-    head = _clip(_clean_name(first.name) or first.type, 32)
-    tail = _clip(_clean_name(last.name) or last.type, 32)
-    title = ('P%d %s' % (index + 1, head)
-             if first is last
-             else 'P%d %s → %s' % (index + 1, head, tail))
-    return {'title': title, 'note': '', 'nodes': [n.id for n in group],
-            'hue': HUES[index % len(HUES)]}
-
-
-def sections(snapshot, flow=None, force_notes=False):
-    """The boxes to draw: the stored ones (refs resolved to LIVE ids), else
-    the phases of the walk.
-
-    The fallback exists so boxing works on a loose chain that has never been
-    described: every CHECK/LOOP closes a phase, and a phase never crosses a
-    hop with no wire (``_phase_groups``).  Every box leaves here with a note —
-    the box draws it, so an empty note is a headline with no body.
-
-    ``force_notes`` re-derives the note of every box from the nodes it holds,
-    which is what an explicit "describe now" means: the grouping stays the
-    author's, the wording is regenerated.
-
-    No box is ever invented around nodes the stored sections do not name: a
-    frame is the union of its members, so a guessed group reaches across the
-    canvas and rounds whatever sits in between (the author's adjacency is not
-    the canvas's layout).
-    """
-    stored = (flow or {}).get('sections') or []
-    out = []
-    if stored:
-        for section in stored:
-            where = 'section %r' % section['title']
-            ids = []
-            for ref in section['nodes']:
-                node_id = _resolve(snapshot, ref, where).id
-                if node_id not in ids:
-                    ids.append(node_id)
-            out.append(dict(section, nodes=ids))
-    else:
-        _lines, order, _visited, _steps = _describe.walk(snapshot)
-        out = [_box(index, group) for index, group
-               in enumerate(_phase_groups(snapshot, order))]
-
-    for section in out:
-        if force_notes or not section.get('note'):
-            section['note'] = _section_note(snapshot, section['nodes'])
-    return out
+    ids = [node.id for node in sorted(snapshot.nodes.values(),
+                                      key=lambda node: node.position)]
+    if not ids:
+        return []
+    summary = _clip((flow or {}).get('summary'), MAX_SUMMARY)
+    title, note = _headline(summary)
+    if not summary:
+        note = _section_note(snapshot, ids)
+    return [{'title': title, 'note': _clip(note, MAX_NOTE), 'nodes': ids,
+             'hue': HUES[0]}]
 
 
 def node_texts(flow, snapshot=None):

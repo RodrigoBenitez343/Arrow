@@ -1181,10 +1181,10 @@ class GraphViewWidget(QWidget):
             raise
 
     def _show_stored_flow(self):
-        """Draw the chain's own section boxes as soon as the canvas holds it.
+        """Draw the chain's own box as soon as the canvas holds it.
 
-        The metadata lives in the chain file, so the boxes are why it exists —
-        requiring the user to ask the builder before seeing them is a bug.  A
+        The metadata lives in the chain file, so the box is why it exists —
+        requiring the user to ask the builder before seeing it is a bug.  A
         description that cannot be drawn (it names nodes an older build wrote)
         must not stop the chain from opening: it is logged, and the builder can
         re-describe the chain.

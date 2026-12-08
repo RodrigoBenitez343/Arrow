@@ -4,6 +4,8 @@ from PyQt5.QtWidgets import QMessageBox
 
 from ...dialogs import LLMPropertiesDialog
 from ...dialogs.engine_options import (
+    ARROW_NATIVE,
+    NATIVE_MODEL,
     engine_from_config,
     engine_id,
     select_engine,
@@ -108,6 +110,7 @@ class LLMOperationsMixin:
                 node.set_property("llamacpp_gpu_layers", str(llm_node_data.get("llamacpp_gpu_layers", 0)))
                 node.set_property("llamacpp_threads", str(llm_node_data.get("llamacpp_threads", -1)))
                 node.set_property("llamacpp_context_size", str(llm_node_data.get("llamacpp_context_size", 0)))
+                node.set_property("llamacpp_kv_type", llm_node_data.get("llamacpp_kv_type", ""))
 
                 # Set name
                 semantic_desc = llm_node_data.get("semantic_description", "")
@@ -395,6 +398,7 @@ class LLMOperationsMixin:
                 # together so a reopen (and the executor) resolve the same
                 # engine the dialog showed.
                 _engine = engine_id(dialog.engine_combo)
+                node.set_property("engine", _engine)
                 node.set_property(
                     "model",
                     store_model(_engine, dialog.model_combo.currentText().strip()),
@@ -534,10 +538,12 @@ class LLMOperationsMixin:
                 # ----- llama.cpp config (save) -----
                 node.set_property(
                     "use_llamacpp",
-                    str(_engine == "llamacpp").lower(),
+                    str(_engine in ("llamacpp", ARROW_NATIVE)).lower(),
                 )
                 node.set_property(
-                    "llamacpp_model_path", dialog.llamacpp_model_combo.currentText()
+                    "llamacpp_model_path",
+                    NATIVE_MODEL if _engine == ARROW_NATIVE
+                    else dialog.llamacpp_model_combo.currentText(),
                 )
                 node.set_property(
                     "llamacpp_context_size", str(dialog.context_size_spin.value())

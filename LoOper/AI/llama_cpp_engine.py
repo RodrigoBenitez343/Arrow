@@ -300,6 +300,25 @@ def _strip_reasoning_blocks(text: str) -> str:
 # TOP of the caller's budget.  A non-reasoning model is unaffected: the cap is
 # a ceiling, not a target, so it still answers in one pass and stops at EOS.
 _REASONING_HEADROOM = 1024
+_NATIVE_MAX_TOKENS = 256  # single-step ceiling for the bundled BitNet base model
+
+
+def _server_truncated(result: Dict[str, Any]) -> bool:
+    """True when llama-server stopped because the token/context budget ran out.
+
+    llama-server's /completion replies with ``stopped_limit`` (and
+    ``stopped_eos`` / ``stopped_word`` / ``stop_type``); it has no
+    ``truncated`` field.  Reading a nonexistent key made every generation look
+    complete, so continuation never ran and a base model's 256-token cut was
+    returned as if it were the whole answer.
+    """
+    if not isinstance(result, dict):
+        return False
+    if result.get("truncated") is not None:
+        return bool(result.get("truncated"))
+    if result.get("stop_type") in ("limit", "limit_reached"):
+        return True
+    return bool(result.get("stopped_limit")) and not result.get("stopped_eos")
 
 
 def _budget_for_final_answer(max_tokens: Any) -> Any:
@@ -334,22 +353,35 @@ class LlamaCppEngine:
                   training context)
         """
         self.config = config or {}
+        # LoOper/AI/llama_cpp_engine.py -> LoOper/, beside utils/llama.cpp.
         self.llama_cpp_path = self.config.get(
             "llama_cpp_path",
             os.path.join(
                 os.path.dirname(
-                    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                    os.path.dirname(os.path.abspath(__file__))
                 ),
                 "utils",
                 "llama.cpp",
             ),
         )
+        # Explicit llama-server binary override (the bitnet fork ships a second
+        # llama-server.exe with I2_S/TL kernels; the stock bundled one is not
+        # able to decode those quants).
+        self.server_exe = self.config.get("server_exe", "")
+        # Native (BitNet) engine: the bundled base model rambles/repeats at the
+        # shared sampling defaults, so its sampling is clamped to single-step.
+        self._native = bool(self.server_exe)
         self.model_path = self.config.get("model_path", "")
         self.mmproj_path = self.config.get("mmproj_path", "")
         self.server_port = int(self.config.get("server_port", 8081))
         self.gpu_layers = int(self.config.get("gpu_layers", 0))
         self.threads = int(self.config.get("threads", -1))
         self.context_size = int(self.config.get("context_size", 0))
+        # KV cache quant type ("q8_0", "f16", "q4_0", ...).  Empty means
+        # "engine default": the env-var/global value, resolved in _server_cmd.
+        # A per-node value flows here through the API request so every node
+        # can pick its own cache footprint.
+        self.kv_type = str(self.config.get("kv_type") or "").strip()
         self.batch_size = int(self.config.get("batch_size", 2048))
         # Physical batch (--ubatch-size).  Embedding inputs cannot be split
         # across ubatches, so the embedding server must set this >= the
@@ -382,8 +414,59 @@ class LlamaCppEngine:
         # really started with, never what was merely requested.
         self._kv_flags = {}
 
+    def _native_sampling(self, temperature, repeat_penalty):
+        """Clamp sampling for the bundled BitNet (native) model.
+
+        The native model is a BASE model.  Very low temperatures make it loop
+        verbatim (observed: 0.2 repeated the same block until the budget died),
+        and a disabled repeat penalty makes it ramble.  Keep it in a sane
+        band instead of trusting per-caller values.
+        """
+        if not self._native:
+            return temperature, repeat_penalty
+        try:
+            temp = float(temperature if temperature is not None else 0.7)
+        except (TypeError, ValueError):
+            temp = 0.7
+        try:
+            rp = float(repeat_penalty if repeat_penalty not in (None, 0) else 1.1)
+        except (TypeError, ValueError):
+            rp = 1.1
+        return min(max(temp, 0.5), 0.8), min(max(rp, 1.25), 1.35)
+
+    def _fbudget(self, max_tokens):
+        """Final-answer token budget, capped for the native (BitNet) model.
+
+        The bundled BitNet is a BASE model with no chat/EOS discipline: an
+        uncapped (or reasoning-widened) budget lets it generate forever, so the
+        request hangs for minutes.  Cap it to a single-step ceiling and skip the
+        reasoning headroom (there is no chain of thought to protect).
+        """
+        if not self._native:
+            return _budget_for_final_answer(max_tokens)
+        try:
+            budget = int(max_tokens)
+        except (TypeError, ValueError):
+            budget = -1
+        if budget <= 0:
+            budget = _NATIVE_MAX_TOKENS
+        return min(budget, _NATIVE_MAX_TOKENS)
+
+    def _native_rounds(self, max_rounds):
+        """Continuation rounds, clamped to one for the native (BitNet) model.
+
+        A base model never emits EOS, so every round is truncated and the loop
+        would otherwise re-generate forever.  One shot only.
+        """
+        if not self._native:
+            return max_rounds
+        return 1
+
     def _find_server_executable(self) -> Optional[str]:
         """Find the llama-server executable"""
+        if self.server_exe and os.path.exists(self.server_exe):
+            _eng_logger.info("Using configured llama-server at: %s", self.server_exe)
+            return self.server_exe
         candidates = []
 
         if os.name == "nt":  # Windows
@@ -994,7 +1077,8 @@ class LlamaCppEngine:
         # Every flag is probed first: an unknown argument makes the server
         # exit at startup, and an older WinGet build may predate them.
         if not self._embedding_mode:
-            _kv_type = (os.getenv("LOOPER_LLAMACPP_KV_TYPE", "q8_0")
+            _kv_type = (self.kv_type
+                        or os.getenv("LOOPER_LLAMACPP_KV_TYPE", "q8_0")
                         or "").strip()
             _kv_applied = ""
             if _kv_type and _flag_supported(server_exe, "--cache-type-k"):
@@ -1818,7 +1902,95 @@ class LlamaCppEngine:
             f"Server stopped (port {self.server_port} released)"
         )
 
+    # ------------------------------------------------------------------
+    # Arrow Native (BitNet) stepped build
+    # ------------------------------------------------------------------
+    def native_task(self, prompt: str = "",
+                    messages: Optional[List[Dict[str, Any]]] = None) -> str:
+        """The user-facing request text of a call (system hint + prompt)."""
+        if prompt:
+            return prompt.strip()
+        parts = []
+        for m in messages or []:
+            content = m.get("content")
+            if isinstance(content, list):
+                content = " ".join(
+                    p.get("text", "") for p in content
+                    if isinstance(p, dict) and p.get("type") == "text")
+            text = str(content or "").strip()
+            if text:
+                parts.append(text)
+        return "\n".join(parts).strip()
+
+    def _native_build_wanted(self, task: str, kwargs: Dict[str, Any]) -> bool:
+        """Whether this call should be built in steps instead of one pass.
+
+        ``native_build`` is the caller's verdict: None/absent = autodetect
+        (short or non-artifact requests stay single-pass), False = never,
+        True = always.  Multimodal and streaming passes never build here.
+        """
+        if not self._native:
+            return False
+        flag = kwargs.get("native_build")
+        if flag is False:
+            return False
+        if kwargs.get("images") or kwargs.get("stream"):
+            return False
+        from AI import arrow_native
+        if flag is True:
+            return bool((task or "").strip())
+        return arrow_native.needs_build(task, kwargs.get("max_tokens", -1))
+
+    def native_build(self, task: str, kind: str = "", **kwargs) -> Dict[str, Any]:
+        """Run the stepped build and wrap it in the engine's reply shape."""
+        from AI import arrow_native
+        _eng_logger.info("Arrow Native stepped build: task %d chars",
+                         len(task or ""))
+        text = arrow_native.stepped_generate(self, task, kind=kind)
+        if not text:
+            return {"error": "Arrow Native build produced nothing",
+                    "response": ""}
+        return {
+            "response": text,
+            "model": self.model_path,
+            "usage": {},
+            "done": True,
+            "truncated": False,
+            "stepped": True,
+        }
+
+    def native_build_stream(self, task: str, kind: str = "", **kwargs):
+        """Yield the stepped build piece by piece (one item per chunk)."""
+        from AI import arrow_native
+        _eng_logger.info("Arrow Native stepped build (stream): task %d chars",
+                         len(task or ""))
+        yield from arrow_native.iter_sections(self, task, kind=kind)
+
     def generate(self, prompt: str, **kwargs) -> Dict[str, Any]:
+        """Raw completion; stepped build for long Arrow Native requests.
+
+        The native (BitNet) engine cannot finish a long or artifact-shaped
+        request in one pass — it spends its ~256 coherent tokens and stops
+        mid-file.  Such requests are routed to
+        :meth:`native_build` before the raw path runs, so every caller
+        (LLM node, Code Studio, API routes) gets a finished artifact without
+        having to know the stepped protocol exists.
+
+        Args:
+            prompt: Input prompt
+            **kwargs: max_tokens, temperature, top_p, stop, stream,
+                native_build (None=auto, False=never, True=always)
+
+        Returns:
+            Dict with 'response', 'model', 'usage' keys
+        """
+        if self._native and kwargs.get("native_build") is not False:
+            # One general agent: pass / sweep / build, decided internally.
+            from AI import arrow_native
+            return arrow_native.ArrowNativeAgent(self).generate(prompt, **kwargs)
+        return self._generate_raw(prompt, **kwargs)
+
+    def _generate_raw(self, prompt: str, **kwargs) -> Dict[str, Any]:
         """
         Generate text using llama.cpp server
 
@@ -1860,24 +2032,29 @@ class LlamaCppEngine:
         # Ollama's (top_p 0.95, repeat_penalty 1.0 = disabled) and the
         # difference shows up as repetition/hallucination on small quantized
         # models.  Always send the explicit set below.
+        _temp, _rp = self._native_sampling(
+            kwargs.get("temperature", 0.7), kwargs.get("repeat_penalty", 1.1))
         payload = {
             "prompt": prompt,
             # The caller's max_tokens budgets the ANSWER; the cap is widened so
             # the chain of thought cannot spend the answer's allowance.
-            "n_predict": _budget_for_final_answer(kwargs.get("max_tokens", -1)),
-            "temperature": kwargs.get("temperature", 0.7),
+            "n_predict": self._fbudget(kwargs.get("max_tokens", -1)),
+            "temperature": _temp,
             "top_k": kwargs.get("top_k", 40),
             "top_p": kwargs.get("top_p", 0.9),
             "min_p": kwargs.get("min_p", 0.05),
-            "repeat_penalty": kwargs.get("repeat_penalty", 1.1),
+            "repeat_penalty": _rp,
             "stream": kwargs.get("stream", False),
         }
 
-        # Add stop sequences if provided
-        if "stop" in kwargs and kwargs["stop"]:
-            payload["stop"] = (
-                kwargs["stop"] if isinstance(kwargs["stop"], list) else [kwargs["stop"]]
-            )
+        # Add stop sequences if provided.  The native base model continues
+        # straight into the prompt scaffolding it was given, so cut at every
+        # scaffold label to stop it re-emitting the template.
+        _stop = kwargs.get("stop")
+        if _stop is None and self._native:
+            _stop = ["\nTask:", "\nOutline:", "\nTitles:"]
+        if _stop:
+            payload["stop"] = _stop if isinstance(_stop, list) else [_stop]
 
         # Connection retry: the server may have just finished starting
         # and its socket is not yet fully accepting POST requests.
@@ -1985,24 +2162,26 @@ class LlamaCppEngine:
         # continued below until they finish naturally (see the continuation
         # helper) — never return a half-written response.
         _resp_text = _result.get("content", "") or ""
-        _truncated = bool(_result.get("truncated"))
+        _truncated = _server_truncated(_result)
         _usage = {
             "prompt_tokens": _result.get("tokens_evaluated", 0),
             "completion_tokens": _result.get("tokens_predicted", 0),
         }
         if _truncated and _resp_text:
+            _temp2, _rp2 = self._native_sampling(
+                kwargs.get("temperature", 0.7), kwargs.get("repeat_penalty", 1.1))
             _cont_text, _cont_usage, _still_truncated = (
                 self._completion_with_continuation(
                     payload["prompt"] + "\n" + _resp_text,
                     None,
                     kwargs.get("max_tokens", -1),
-                    kwargs.get("temperature", 0.7),
+                    _temp2,
                     kwargs.get("top_p", 0.9),
-                    repeat_penalty=kwargs.get("repeat_penalty", 1.1),
+                    repeat_penalty=_rp2,
                     # Short structured callers (consolidation hooks) cap this
                     # to 1 so a rambling small model is never continued for
                     # minutes; narrative callers keep the default.
-                    max_rounds=int(kwargs.get("max_rounds") or 8),
+                    max_rounds=self._native_rounds(int(kwargs.get("max_rounds") or 8)),
                 )
             )
             _resp_text += _cont_text
@@ -2062,7 +2241,7 @@ class LlamaCppEngine:
                 "prompt": prompt,
                 # ``max_tokens`` is the FINAL-ANSWER budget; n_predict counts
                 # the chain of thought too, so the cap is widened to match.
-                "n_predict": _budget_for_final_answer(max_tokens),
+                "n_predict": self._fbudget(max_tokens),
                 "temperature": temperature,
                 "top_k": 40,
                 "top_p": top_p,
@@ -2116,7 +2295,7 @@ class LlamaCppEngine:
                 except Exception:
                     pass
             acc += _chunk
-            truncated = bool(_res.get("truncated"))
+            truncated = _server_truncated(_res)
             if not truncated:
                 break
             if not _chunk:
@@ -2148,7 +2327,7 @@ class LlamaCppEngine:
             "messages": messages,
             # ``max_tokens`` is the FINAL-ANSWER budget; the server counts the
             # chain of thought too, so the cap is widened to match.
-            "max_tokens": _budget_for_final_answer(max_tokens),
+            "max_tokens": self._fbudget(max_tokens),
             "temperature": temperature,
             "top_k": 40,
             "top_p": top_p,
@@ -2418,16 +2597,18 @@ class LlamaCppEngine:
             yield "[Error: Server not running]"
             return
 
+        _temp, _rp = self._native_sampling(
+            kwargs.get("temperature", 0.7), kwargs.get("repeat_penalty", 1.1))
         payload = {
             "prompt": prompt,
             # Same final-answer rule as generate(): reasoning is not charged to
             # the caller's budget.
-            "n_predict": _budget_for_final_answer(kwargs.get("max_tokens", -1)),
-            "temperature": kwargs.get("temperature", 0.7),
+            "n_predict": self._fbudget(kwargs.get("max_tokens", -1)),
+            "temperature": _temp,
             "top_k": kwargs.get("top_k", 40),
             "top_p": kwargs.get("top_p", 0.9),
             "min_p": kwargs.get("min_p", 0.05),
-            "repeat_penalty": kwargs.get("repeat_penalty") or 1.1,
+            "repeat_penalty": _rp,
             "stream": True,
         }
 
@@ -2471,10 +2652,18 @@ class LlamaCppEngine:
             yield "[Error: Server not running]"
             return
 
+        if self._native:
+            # Base model with no chat template: the agent owns the whole
+            # request (raw pass, probing sweep, or stepped build).
+            from AI import arrow_native
+            yield from arrow_native.ArrowNativeAgent(self).chat_stream(
+                messages, **kwargs)
+            return
+
         _payload = {
             "messages": messages,
             # Same final-answer rule as the non-streaming chat path.
-            "max_tokens": _budget_for_final_answer(kwargs.get("max_tokens", -1)),
+            "max_tokens": self._fbudget(kwargs.get("max_tokens", -1)),
             "temperature": kwargs.get("temperature", 0.7),
             "top_k": kwargs.get("top_k", 40),
             "top_p": kwargs.get("top_p", 0.9),
@@ -2652,7 +2841,7 @@ class LlamaCppEngine:
                 try:
                     _chat_payload = {
                         "messages": messages,
-                        "max_tokens": _budget_for_final_answer(
+                        "max_tokens": self._fbudget(
                             kwargs.get("max_tokens", -1)
                         ),
                         "temperature": kwargs.get("temperature", 0.7),
@@ -2819,6 +3008,13 @@ class LlamaCppEngine:
 
         # Text-only path: try /chat/completions, fall back to /completion
         prompt = prompt_text or self._messages_to_prompt(messages)
+        if self._native:
+            # The bundled BitNet is a BASE model with no chat template in its
+            # GGUF (GPT-2 tokenizer), so /chat/completions token-explodes the
+            # prompt.  The agent keeps every call on raw /completion and owns
+            # the routing: plain pass, probing sweep, or stepped build.
+            from AI import arrow_native
+            return arrow_native.ArrowNativeAgent(self).chat(messages, **kwargs)
         try:
             _ok, _resp_text, _reasoning, _usage, _truncated = (
                 self._chat_with_continuation(
@@ -2830,7 +3026,7 @@ class LlamaCppEngine:
                     # Short structured callers (consolidation hooks) cap this
                     # to 1 so a rambling small model is never continued for
                     # minutes; narrative callers keep the default.
-                    max_rounds=int(kwargs.get("max_rounds") or 8),
+                    max_rounds=self._native_rounds(int(kwargs.get("max_rounds") or 8)),
                     chat_template_kwargs=kwargs.get("chat_template_kwargs"),
                 )
             )

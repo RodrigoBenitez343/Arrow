@@ -171,9 +171,11 @@ def brief(chain, limit=BRIEF_LIMIT):
         parts.append(summary)
 
     titles = _section_titles(flow)
-    if titles:
+    # ONE box is the chain itself and its title is the summary's first
+    # sentence: listing it would repeat the line this one just opened with.
+    if len(titles) > 1:
         parts.append(' → '.join(titles[:MAX_SECTION_TITLES]))
-    else:
+    elif not titles:
         trail = _node_trail(flow)
         if trail:
             parts.append(' → '.join(trail))

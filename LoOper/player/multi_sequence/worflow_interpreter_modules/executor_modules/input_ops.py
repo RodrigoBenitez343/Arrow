@@ -903,6 +903,7 @@ class InputMixin:
         import time
         engine = str(node_data.get('decision_engine') or 'llamacpp').strip().lower()
         model = str(node_data.get('decision_model') or '').strip()
+        decision_kv_type = str(node_data.get('decision_kv_type') or '').strip()
         # A provider-prefixed model self-routes: the engine follows the
         # prefix, so the gateway leg (not the local GGUF path) serves it.
         try:
@@ -945,7 +946,7 @@ class InputMixin:
 
         def _runner():
             try:
-                if engine in ('llamacpp', 'llama.cpp', 'llama_cpp'):
+                if engine in ('llamacpp', 'llama.cpp', 'llama_cpp', 'arrow-native'):
                     import requests as _requests
                     from ...llm_executor_resources.config_utils import (
                         get_default_api_url, resolve_llamacpp_model_path,
@@ -966,6 +967,7 @@ class InputMixin:
                         "gpu_layers": 0,
                         "threads": -1,
                         "context_size": 0,
+                        "kv_type": decision_kv_type,
                     }
                     resp = _requests.post(f"{api_url}/llamacpp/generate", json=payload, timeout=None)
                     if resp.status_code == 200:
@@ -1089,9 +1091,9 @@ class InputMixin:
         correct text from ``chain_context`` (which carries ``_chain_input_context``
         — the original input that reached the parent router).
 
-        Prefers the already-running llama.cpp server (SmolLM3) when available
-        through the ``_llamacpp_server_url`` variable. Falls back to
-        ``OllamaClient`` via the API gateway otherwise.
+        Prefers the already-running llama.cpp server (BitNet, via the
+        Arrow Native engine) when available through the ``_llamacpp_server_url``
+        variable. Falls back to ``OllamaClient`` via the API gateway otherwise.
 
         Example:
           Label: "Search query"
@@ -1218,12 +1220,12 @@ class InputMixin:
         # ── Call the canonical inference path ──
         # Full app: HTTP POST to the FastAPI /llamacpp/generate gateway.
         # Exported agent (ARROW_DIRECT_ENGINE=1): in-process transport seam —
-        # same payload semantics (SmolLM3, messages, 256 max tokens, 0.1 temp).
+        # same payload semantics (BitNet, messages, 256 max tokens, 0.1 temp).
         try:
             from ...llm_executor_resources.config_utils import get_default_api_url
 
             payload = {
-                "model": "SmolLM3-Q4_K_M.gguf",
+                "model": "BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf",
                 "messages": messages,
                 "max_tokens": 256,
                 "temperature": 0.1,

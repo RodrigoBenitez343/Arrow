@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
     QDialogButtonBox, QLineEdit, QCheckBox, QGroupBox, QComboBox,
 )
 from .base_dialog import ModernDialog
+from .engine_options import fill_kv_combo, kv_value, set_kv_value
 from .tts_dialogs import TTSFieldsWidget
 from ..i18n import _
 
@@ -136,6 +137,15 @@ class InputPropertiesDialog(ModernDialog):
             pass
         decision_layout.addWidget(self.decision_model_combo)
 
+        decision_layout.addWidget(QLabel(_("Decision KV cache (llama.cpp only):")))
+        self.decision_kv_combo = QComboBox()
+        fill_kv_combo(self.decision_kv_combo)
+        self.decision_kv_combo.setToolTip(_(
+            "KV cache quantisation for the local llama.cpp engine (cache only, "
+            "never the model weights). 'Auto' uses the global default."
+        ))
+        decision_layout.addWidget(self.decision_kv_combo)
+
         self.decision_default_cb = QCheckBox(_("Default branch when unanswerable: TRUE (fail-closed FALSE otherwise)"))
         decision_layout.addWidget(self.decision_default_cb)
 
@@ -227,6 +237,7 @@ class InputPropertiesDialog(ModernDialog):
         evaluator = str(cfg.get("decision_evaluator") or "llm").strip().lower()
         self.decision_evaluator_combo.setCurrentText(evaluator if evaluator in ("llm", "laya") else "llm")
         self.decision_model_combo.setCurrentText(cfg.get("decision_model", "") or "")
+        set_kv_value(self.decision_kv_combo, cfg.get("decision_kv_type") or "")
         self.decision_default_cb.setChecked(bool(cfg.get("decision_default", False)))
         self.route_answer_cb.setChecked(bool(cfg.get("route_on_answer", False)))
 
@@ -301,6 +312,7 @@ class InputPropertiesDialog(ModernDialog):
             "decision_criterion": self.decision_criterion_edit.text(),
             "decision_evaluator": self.decision_evaluator_combo.currentText(),
             "decision_model": self.decision_model_combo.currentText().strip(),
+            "decision_kv_type": kv_value(self.decision_kv_combo),
             "decision_default": self.decision_default_cb.isChecked(),
             "question_mode": self.question_mode_combo.currentText(),
             "choices": self._normalized_choices(),

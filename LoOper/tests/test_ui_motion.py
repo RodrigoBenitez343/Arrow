@@ -486,3 +486,61 @@ def test_agent_bar_morphs_between_the_bar_and_the_bubble(app):
     assert bubble_w < mid < bar_w, mid
     assert n.width() == bar_w
     n.deleteLater()
+
+
+def test_action_bar_buttons_are_square(app):
+    """Top action cards keep one square frame; only the height was pinned
+    before, so the row layout stretched every button into a rectangle."""
+    from PyQt5.QtWidgets import QSizePolicy
+
+    from NGUI.widgets.actions_toolbar import (
+        ActionsToolbar, _ACTION_BUTTON_H, _ACTION_ICON_PX)
+    from NGUI.widgets.float_dock import BUTTON_ICON, BUTTON_SIZE
+
+    assert _ACTION_BUTTON_H == BUTTON_SIZE
+    assert _ACTION_ICON_PX == BUTTON_ICON
+
+    host = QWidget()
+    bar = ActionsToolbar(host, host)
+    host.resize(900, 80)
+    host.show()
+    bar.resize(520, 60)
+    bar.show()
+    _pump(50)
+
+    bar._content_frame.resize(520, 60)
+    bar._content_frame.layout().activate()
+    buttons = [btn for btn, _label in bar._label_buttons]
+    assert len(buttons) == 8
+    shapes = [
+        (btn.width(), btn.height(), btn.minimumWidth(), btn.maximumWidth(),
+         btn.minimumHeight(), btn.maximumHeight(),
+         btn.sizeHint().width(), btn.sizeHint().height())
+        for btn in buttons
+    ]
+    for shape, btn in zip(shapes, buttons):
+        assert btn.width() == btn.height() == _ACTION_BUTTON_H, shapes
+        assert btn.maximumWidth() == btn.maximumHeight() == _ACTION_BUTTON_H
+        assert btn.sizePolicy().horizontalPolicy() == QSizePolicy.Fixed
+        assert btn.sizePolicy().verticalPolicy() == QSizePolicy.Fixed
+
+    bar.deleteLater()
+    host.deleteLater()
+
+
+def test_svg_icon_rasterizes_at_the_requested_scale(app):
+    """A scaled request must render fresh SVG pixels, never upscale a bitmap."""
+    from PyQt5.QtCore import QSize
+    from PyQt5.QtGui import QIcon
+
+    from NGUI.icons import SvgIconEngine
+
+    svg = (b'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
+           b'viewBox="0 0 24 24"><path d="M4 4h16v16H4z" fill="#ffffff"/>'
+           b'</svg>')
+    engine = SvgIconEngine(svg)
+    for scale in (1.0, 1.5, 2.0):
+        pm = engine.scaledPixmap(QSize(22, 22), QIcon.Normal, QIcon.Off, scale)
+        assert pm.width() == round(22 * scale)
+        assert pm.height() == round(22 * scale)
+        assert abs(pm.devicePixelRatio() - scale) < 1e-6

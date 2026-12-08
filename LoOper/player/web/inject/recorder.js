@@ -141,6 +141,26 @@
     persistEvents();
   }
 
+  function notifyAction(text) {
+    if (!text || !overlayWanted()) return;
+    if (isTop) {
+      showActionBubble('RECORDED  ' + text, false);
+      return;
+    }
+    try {
+      window.top.postMessage({ __wvpLiveAction: String(text) }, '*');
+    } catch (e) {}
+  }
+
+  if (isTop) {
+    window.addEventListener('message', function (e) {
+      var data = e && e.data;
+      if (data && data.__wvpLiveAction && overlayWanted()) {
+        showActionBubble('RECORDED  ' + String(data.__wvpLiveAction), false);
+      }
+    }, false);
+  }
+
   function baseFields(type, ts, el) {
     var evt = { type: type, ts: ts };
     if (el && el.nodeType === 1) {
@@ -236,6 +256,9 @@
         }
         keyBuffer.text += data;
         keyBuffer.lastTs = nowTs();
+        var chars = keyBuffer.text.length;
+        notifyAction('typing ' + chars + (chars === 1 ? ' char' : ' chars') +
+                     ' into ' + overlayCaption(t));
       }
     } else if (inputType === 'deleteContentBackward' || inputType === 'deleteContentForward') {
       flushKeyBuffer();
@@ -267,6 +290,10 @@
     evt.key = key;
     evt.modifiers = modifiers;
     evt.state = state || 'down';
+    if (evt.state === 'down') {
+      var combo = (modifiers && modifiers.length) ? modifiers.join('+') + '+' : '';
+      notifyAction('key ' + combo + key);
+    }
     emit(evt);
   }
 
@@ -1564,10 +1591,17 @@
   // sees exactly what the next click/type will be recorded as, plus a
   // top-right semi-transparent cheat sheet of the recording modifiers.  Purely
   // visual - every node is pointer-events:none (also ignored by
-  // deepElementFromPoint) so it is never itself recorded.  Removed on stop.
+  // deepElementFromPoint) so it is never itself recorded.  Removed on stop;
+  // a separate completion bubble is shown after the session is saved.
   var overlayBox = null;
   var overlayLabel = null;
   var overlayCheat = null;
+  var overlayAction = null;
+  var overlayActionTimer = null;
+  var overlayPointer = {
+    x: Math.max(0, Math.floor((window.innerWidth || 800) / 2)),
+    y: Math.max(0, Math.floor((window.innerHeight || 600) / 2))
+  };
 
   function overlayEl(tag, css) {
     var el = document.createElement(tag);
@@ -1604,6 +1638,80 @@
     try { return sessionStorage.getItem('looper.web.overlay') === 'on'; } catch (e) { return false; }
   }
 
+  function ensureActionBubble() {
+    if (!isTop) return false;
+    var root = document.documentElement;
+    if (!root) return false;
+    if (overlayAction && overlayAction.isConnected) return true;
+    overlayAction = null;
+    try {
+      overlayAction = overlayEl('div',
+        'position:fixed;inset:auto;margin:0;z-index:2147483647;pointer-events:none;' +
+        'max-width:560px;max-width:calc(100vw - 16px);box-sizing:border-box;' +
+        'background:rgba(0,50,42,0.92);color:#d6fff5;font:12px/1.4 monospace;' +
+        'padding:5px 10px;border:1px solid rgba(0,224,184,0.85);border-radius:6px;' +
+        'box-shadow:0 2px 10px rgba(0,0,0,0.35);white-space:nowrap;' +
+        'overflow:hidden;text-overflow:ellipsis;display:none;');
+      try { overlayAction.setAttribute('data-wvp-action', '1'); } catch (e) {}
+      root.appendChild(overlayAction);
+      raiseTopLayer(overlayAction);
+      return true;
+    } catch (e) { overlayAction = null; return false; }
+  }
+
+  function positionActionBubble() {
+    if (!overlayAction) return;
+    var areaW = window.innerWidth || 800;
+    var areaH = window.innerHeight || 600;
+    var text = overlayAction.textContent || '';
+    var width = overlayAction.offsetWidth || Math.min(560, text.length * 8 + 24);
+    var height = overlayAction.offsetHeight || 30;
+    var x = overlayPointer.x + 20;
+    var y = overlayPointer.y + 20;
+    if (x + width > areaW - 8) x = overlayPointer.x - width - 20;
+    if (y + height > areaH - 8) y = overlayPointer.y - height - 20;
+    x = Math.max(8, Math.min(x, areaW - width - 8));
+    y = Math.max(8, Math.min(y, areaH - height - 8));
+    overlayAction.style.left = x + 'px';
+    overlayAction.style.top = y + 'px';
+  }
+
+  function showActionBubble(text, complete) {
+    if (!ensureActionBubble()) return;
+    try { clearTimeout(overlayActionTimer); } catch (e) {}
+    overlayAction.textContent = String(text || '');
+    overlayAction.style.display = 'block';
+    if (complete) {
+      overlayAction.style.background = '#00e0b8';
+      overlayAction.style.color = '#00201a';
+      overlayAction.style.border = '1px solid #d6fff5';
+      overlayAction.style.fontWeight = 'bold';
+      overlayAction.style.padding = '6px 12px';
+    } else {
+      overlayAction.style.background = 'rgba(0,50,42,0.92)';
+      overlayAction.style.color = '#d6fff5';
+      overlayAction.style.border = '1px solid rgba(0,224,184,0.85)';
+      overlayAction.style.fontWeight = 'normal';
+      overlayAction.style.padding = '5px 10px';
+    }
+    positionActionBubble();
+    var node = overlayAction;
+    overlayActionTimer = setTimeout(function () {
+      node.style.display = 'none';
+    }, complete ? 2200 : 2500);
+  }
+
+  function clearActionBubble() {
+    try { clearTimeout(overlayActionTimer); } catch (e) {}
+    overlayActionTimer = null;
+    try {
+      if (overlayAction && overlayAction.parentNode) {
+        overlayAction.parentNode.removeChild(overlayAction);
+      }
+    } catch (e) {}
+    overlayAction = null;
+  }
+
   // The overlay lives on document.documentElement, which does NOT exist yet
   // when the recorder is injected at document start: CDP
   // Page.addScriptToEvaluateOnNewDocument runs BEFORE <html> is parsed, so an
@@ -1636,6 +1744,7 @@
         raiseTopLayer(overlayLabel);
       } catch (e) { overlayBox = overlayLabel = null; return; }
     }
+    ensureActionBubble();
     if (overlayCheat && overlayCheat.isConnected) return;
     overlayCheat = null;
     try {
@@ -1672,7 +1781,8 @@
   function reassertOverlay() {
     if (!overlayWanted()) return;
     if (overlayBox && overlayBox.isConnected &&
-        (!isTop || (overlayCheat && overlayCheat.isConnected))) return;
+        (!isTop || (overlayCheat && overlayCheat.isConnected &&
+                    overlayAction && overlayAction.isConnected))) return;
     ensureOverlay();
   }
 
@@ -1682,6 +1792,7 @@
       if (overlayLabel && overlayLabel.parentNode) overlayLabel.parentNode.removeChild(overlayLabel);
       if (overlayCheat && overlayCheat.parentNode) overlayCheat.parentNode.removeChild(overlayCheat);
     } catch (e) {}
+    clearActionBubble();
     overlayBox = overlayLabel = overlayCheat = null;
   }
 
@@ -1693,6 +1804,9 @@
   }
 
   function onOverlayMove(e) {
+    overlayPointer.x = e.clientX;
+    overlayPointer.y = e.clientY;
+    if (overlayAction && overlayAction.style.display !== 'none') positionActionBubble();
     if (!overlayBox || !overlayBox.isConnected) reassertOverlay();
     if (!overlayBox) return;
     var el = deepElementFromPoint(e.clientX, e.clientY);
@@ -1725,11 +1839,24 @@
   // ensureOverlay() below runs only once per document.
   window.__wvpOverlayOn = function () {
     try { sessionStorage.setItem('looper.web.overlay', 'on'); } catch (e) {}
+    try { clearActionBubble(); } catch (e) {}
     try { reassertOverlay(); } catch (e) {}
   };
   window.__wvpOverlayOff = function () {
     try { removeOverlay(); } catch (e) {}
     try { sessionStorage.setItem('looper.web.overlay', 'off'); } catch (e) {}
+  };
+  window.__wvpRecordActions = function (labels) {
+    var text = '';
+    var list = Array.isArray(labels) ? labels : [];
+    for (var i = 0; i < list.length; i++) {
+      var candidate = String(list[i] || '').replace(/\s+/g, ' ').trim();
+      if (candidate) text = candidate;
+    }
+    if (text) showActionBubble('RECORDED  ' + text, false);
+  };
+  window.__wvpRecordingDone = function (text) {
+    showActionBubble(String(text || 'Recording finished'), true);
   };
 
   ensureOverlay();

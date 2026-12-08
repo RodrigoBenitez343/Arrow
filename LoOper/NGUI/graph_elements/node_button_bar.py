@@ -535,13 +535,25 @@ class NodeButtonBarManager(QObject):
             if preview is not None and not preview.isNull():
                 pm = preview.scaled(render_px, render_px, Qt.KeepAspectRatio,
                                     Qt.SmoothTransformation)
+                if pm.isNull():
+                    return
+                # A preview is a plain 1:1 bitmap: the extra pixels ARE the
+                # resolution, so the tag makes its LOGICAL size px again.
+                pm.setDevicePixelRatio(_ICON_DPR)
             else:
-                pm = get_node_icon(ntype, render_px).pixmap(render_px, render_px)
-            if pm.isNull():
-                return
-            # Logical size stays px (so it scales with the node); the extra
-            # pixels are only there to keep it sharp when zoomed in.
-            pm.setDevicePixelRatio(_ICON_DPR)
+                # Ask for the glyph's LOGICAL size: the icon engine already
+                # rasterizes at the screen's DPR and tags the pixmap.  Asking
+                # for px * 2 and tagging that again made the glyph 1.5x the
+                # card on a 200% screen — big enough to cover its ports.
+                pm = get_node_icon(ntype, px).pixmap(px, px)
+                if pm.isNull():
+                    return
+                dpr = max(1.0, float(pm.devicePixelRatio() or 1.0))
+                if abs(pm.width() / dpr - px) > 1.0:
+                    # A raster icon may come back bigger than asked (no DPR
+                    # tag of its own): its LOGICAL size is what fits it in the
+                    # card, so that is what the tag must say.
+                    pm.setDevicePixelRatio(pm.width() / float(px))
             view.icon_item.setPixmap(pm)
             try:
                 view.align_icon()

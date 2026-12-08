@@ -9,8 +9,8 @@ selected; these tests pin the contract:
 * every tool raises on anything it cannot answer;
 * content lands in the field the node reads at run time, and anything
   unreadable/unsupported raises;
-* flow metadata validates, boxes fall back to phases, and the walkthrough is
-  deterministic (nothing is executed).
+* flow metadata validates, there is ONE box and it prints the summary, and
+  the walkthrough is deterministic (nothing is executed).
 """
 
 import json
@@ -252,6 +252,23 @@ def test_overview_describes_start_walk_branches_and_data():
     assert 'REPLACES the prompt template' in describe.data_digest(
         snapshot.build(chain()))
     assert 'TOPOLOGY DEFECTS' in digest
+
+
+def test_the_last_step_is_not_a_defect():
+    """A step with nothing wired after it is how the chain finishes, not a
+    gap to fix — listing it as a "dead end" made the descriptor write a
+    paragraph about the normal termination path."""
+    from player.builder import describe, snapshot
+
+    graph = chain()
+    problems = describe.violations(snapshot.build(graph))
+    assert not any('dead end' in p for p in problems), problems
+
+    last = FakeNode('0x8', 'sequence', 'click gemini',
+                    props={'sequence_file': ''})
+    problems = describe.violations(
+        snapshot.build(FakeGraph([last])), visited=set())
+    assert not any('nothing follows' in p for p in problems), problems
 
 
 def test_a_conditional_without_a_false_wire_is_a_defect():
@@ -518,27 +535,29 @@ def test_check_nodes_keeps_live_ids_and_accepts_a_name():
     assert stored['steps'][0]['node'] == '0x2'
 
 
-def test_a_stored_ref_resolves_by_id_or_by_name():
+def test_the_box_holds_every_node_whatever_the_stored_sections_say():
+    """There is ONE box and it is the chain: what an older build stored as
+    parts cannot shrink it."""
     from player.builder import flow, snapshot
 
     snap = snapshot.build(chain())
-    by_id = flow.sections(snap, flow.normalise(
+    boxes = flow.sections(snap, flow.normalise(
         {'sections': [{'title': 't', 'nodes': ['0x2']}]}))
-    by_name = flow.sections(snap, flow.normalise(
-        {'sections': [{'title': 't', 'nodes': ['answer']}]}))
-    assert by_id[0]['nodes'] == by_name[0]['nodes'] == ['0x2']
+
+    assert len(boxes) == 1, boxes
+    assert set(boxes[0]['nodes']) == set(snap.nodes)
 
 
-def test_a_stored_name_that_no_longer_exists_raises_with_the_section():
+def test_a_stale_stored_ref_never_blocks_the_box():
+    """The box is read off the live canvas, so an id an older build wrote
+    cannot stop the chain from drawing (``prune`` reports it separately)."""
     from player.builder import flow, snapshot
-    from player.builder.errors import FlowMetadataError
 
     snap = snapshot.build(chain())
-    stored = flow.normalise({'sections': [{'title': 'report',
-                                           'nodes': ['ghost']}]})
-    with pytest.raises(FlowMetadataError) as excinfo:
-        flow.sections(snap, stored)
-    assert 'report' in str(excinfo.value) and 'ghost' in str(excinfo.value)
+    boxes = flow.sections(snap, flow.normalise(
+        {'sections': [{'title': 'report', 'nodes': ['ghost']}]}))
+
+    assert set(boxes[0]['nodes']) == set(snap.nodes)
 
 
 # -------------------------------------------------------------- content
@@ -689,94 +708,27 @@ def test_check_nodes_rejects_a_stale_id():
             {'sections': [{'title': 'ask', 'nodes': ['0xdead']}]}))
 
 
-def test_no_box_is_invented_for_the_nodes_a_section_leaves_out():
-    """A box frames its members, so a guessed group rounds whatever sits in
-    between them.  Only the stored sections become boxes."""
+def test_the_box_says_what_the_chain_is_for():
+    """The box's words are the summary: the goal sentence, then the rest."""
     from player.builder import flow, snapshot
 
     snap = snapshot.build(chain())
     boxes = flow.sections(snap, flow.normalise(
-        {'sections': [{'title': 'middle', 'nodes': ['0x3']}]}))
+        {'summary': 'Asks the user, then reports. It runs twice a day.'}))
 
-    assert [box['nodes'] for box in boxes] == [['0x3']]
-
-
-def test_a_phase_covers_a_whole_stretch_not_one_node():
-    """Sections come from the TOPOLOGY: a phase is a stretch of execution.
-    Splitting them by canvas distance left one box per node and no sections."""
-    from player.builder import flow, snapshot
-
-    graph = chain()
-    # A wide layout is still one stretch: geometry does not cut a phase.
-    graph.get_node_by_id('0x2')._pos = (6000.0, 6000.0)
-    snap = snapshot.build(graph)
-
-    boxes = flow.sections(snap)
-    assert any({'0x1', '0x2', '0x3'} <= set(box['nodes']) for box in boxes), \
-        boxes
+    assert boxes[0]['title'] == 'Asks the user, then reports.'
+    assert boxes[0]['note'] == 'It runs twice a day.'
 
 
-def _connected_within(snap, ids):
-    """True when the box's OWN wires reach every one of its members."""
-    ids = set(ids)
-    reached = {min(ids)} if ids else set()
-    grown = True
-    while grown:
-        grown = False
-        for edge in snap.edges:
-            if edge.src_id in reached and edge.dst_id in ids \
-                    and edge.dst_id not in reached:
-                reached.add(edge.dst_id)
-                grown = True
-            elif edge.dst_id in reached and edge.src_id in ids \
-                    and edge.src_id not in reached:
-                reached.add(edge.src_id)
-                grown = True
-    return reached == ids
-
-
-def test_boxes_fall_back_to_the_phases_of_the_walk():
+def test_a_chain_without_a_summary_is_described_by_its_nodes():
+    """A box with no words is a frame with no point, so the nodes speak."""
     from player.builder import flow, snapshot
 
     snap = snapshot.build(chain())
-    boxes = flow.sections(snap)
-    assert [b['nodes'] for b in boxes] == [['0x1', '0x2', '0x3', '0x4', '0x5']]
-    assert boxes[0]['title'].startswith('P1')
-    stored = flow.normalise({'sections': [{'title': 'mine', 'nodes': ['0x2']}]})
-    assert flow.sections(snap, stored)[0]['title'] == 'mine'
+    box = flow.sections(snap, {})[0]
 
-
-def test_no_box_collects_nodes_that_share_no_wire():
-    """The walk hops between sibling branches; a box follows wires only."""
-    from player.builder import flow, snapshot
-
-    snap = snapshot.build(chain())
-    for box in flow.sections(snap):
-        assert _connected_within(snap, box['nodes']), box['nodes']
-
-
-def test_an_outcome_of_a_check_never_stands_in_a_box_alone():
-    """A leaf the check feeds directly hangs off that box, not beside it."""
-    from player.builder import flow, snapshot
-
-    snap = snapshot.build(chain())
-    boxes = flow.sections(snap)
-
-    assert [len(box['nodes']) for box in boxes] == [5], boxes
-
-
-def test_an_orphan_node_keeps_a_box_of_its_own():
-    from player.builder import flow, snapshot
-
-    graph = chain()
-    orphan = FakeNode('0x7', 'output', 'orphan', props={'label': 'orphan'})
-    graph._nodes[orphan.id] = orphan
-    snap = snapshot.build(graph)
-    boxes = flow.sections(snap)
-
-    assert ['0x7'] in [box['nodes'] for box in boxes], boxes
-    for box in boxes:
-        assert _connected_within(snap, box['nodes']), box['nodes']
+    assert box['title'] == 'The chain'
+    assert box['note'], box
 
 
 def test_walkthrough_steps_follow_the_walk_and_name_the_wiring():

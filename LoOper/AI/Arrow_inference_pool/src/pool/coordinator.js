@@ -84,4 +84,22 @@ class HeuristicCoordinator {
   }
 }
 
-module.exports = { HeuristicCoordinator, tokens, jaccard, dedupe };
+// The Swarmbly port replaces decompose/pick with the structural planner and
+// the mechanical triage gate. This file stays the decision entry point so old
+// imports keep working; HeuristicCoordinator is preserved for the legacy path.
+const planner = require('./planner');
+const triage = require('./triage');
+
+module.exports = {
+  HeuristicCoordinator,
+  tokens,
+  jaccard,
+  dedupe,
+  // Re-exports (new decision surface):
+  decompose: planner.segment,
+  splitEnumerated: planner.splitEnumerated,
+  referenceMap: planner.referenceMap,
+  globalContract: planner.globalContract,
+  check: triage.check,
+  itemCheck: triage.itemCheck,
+};

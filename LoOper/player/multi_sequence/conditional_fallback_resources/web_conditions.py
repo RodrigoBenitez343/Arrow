@@ -774,6 +774,7 @@ def _llm(driver, conditional_node, llm_evaluator, stop_flag) -> bool:
         "llm_prompt": f"{prompt}\n\n{context}",
         "llm_engine": conditional_node.get("web_llm_engine") or "ollama",
         "llm_model": conditional_node.get("web_llm_model") or "",
+        "llm_kv_type": conditional_node.get("web_llm_kv_type") or "",
         "llm_timeout": _as_float(conditional_node.get("web_llm_timeout"), 10.0),
         "id": conditional_node.get("id") or conditional_node.get("node_id"),
         "node_id": conditional_node.get("node_id") or conditional_node.get("id"),

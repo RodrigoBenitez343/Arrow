@@ -1,0 +1,7 @@
+# Keep the graph on the app's own source: vendored C engines (llama.cpp, miniaudio,
+# paddleocr) and packaged build/licence helpers add ~75% of the nodes without
+# answering any LoOper question. Same syntax as .gitignore.
+utils/
+build_pipeline/
+keygen/
+_paddleocr_models/

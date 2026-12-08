@@ -21,6 +21,10 @@ const b4a = require('b4a')
 const Protomux = require('protomux')
 const c = require('compact-encoding')
 const runtime = require('./runtime')
+const { Pool } = require('./pool')
+const { Blobs } = require('./blobs')
+const { staleReplicaReason } = require('./stale')
+const { sha256File } = require('./seed')
 const {
   MAX_MANIFEST,
   signRelease,
@@ -31,8 +35,10 @@ const {
 } = require('./manifest')
 
 const MANIFEST_FILE = '/release/channel.json'
-const ASSETS_DIR = '/release/assets'
 const VERSIONS_DIR = '/release/versions'
+// Robocopy copies and never deletes, so a staged tree also carries the names
+// this release DROPS: one relative path per line, deleted before the copy.
+const REMOVED_FILE = '_removed.txt'
 // Retention: the channel carries ONE release - the one the owner published last
 // - and a copy runs ONE build, so everything else in a store is history. Nothing
 // used to drop the old ones, so every publish wrote another installer into the
@@ -141,22 +147,36 @@ function withTimeout (promise, ms, message) {
 }
 
 /**
- * Publish reads the file whole.
+ * Every file under `dir`, as publish entries with `/`-separated names.
  *
- * hyperblobs' put() only takes a Buffer (`b4a.from(buf)`: a ReadStream throws,
- * an async iterator is stored as a zero-byte blob and publish then fails with
- * "<file> is empty"), and `drive.createWriteStream()` closed after the first
- * 64 KiB chunk in this build. The publisher is one machine, publishing once per
- * release, so reading the installer into memory is the reliable path; the
- * digest below is computed over exactly the bytes handed to the drive.
+ * An Arrow install is the build tree copied verbatim, so a directory walk IS
+ * the release: names are relative to its root, which is where an update writes
+ * them back to.
  */
-function measuredBuffer (file, onProgress) {
-  const buf = fs.readFileSync(file)
-  if (onProgress) onProgress(buf.byteLength)
-  return {
-    buf,
-    digest: () => ({ size: buf.byteLength, sha256: crypto.createHash('sha256').update(buf).digest('hex') })
+function walkTree (dir) {
+  const out = []
+  const visit = (base) => {
+    let names = []
+    try {
+      names = fs.readdirSync(base)
+    } catch (err) {
+      return
+    }
+    for (const name of names) {
+      const full = path.join(base, name)
+      let stat
+      try {
+        stat = fs.statSync(full)
+      } catch (err) {
+        continue
+      }
+      if (stat.isDirectory()) visit(full)
+      else if (stat.isFile()) out.push({ name: path.relative(dir, full).split(path.sep).join('/'), src: full })
+    }
   }
+  visit(dir)
+  out.sort((a, b) => (a.name < b.name ? -1 : 1))
+  return out
 }
 
 class ReleasePeer {
@@ -171,6 +191,22 @@ class ReleasePeer {
     // staying on an older build is a choice, and it is that choice the other
     // machines should see.
     this.version = options.version ? String(options.version) : null
+    // The app tree this machine RUNS. An update replaces files here, and this
+    // is where every byte the file channel hands out is read from - so an
+    // install that arrived as a zip seeds the release it holds, with no pull
+    // and no blocks of its own.
+    this.installDir = options.installDir || ''
+    // Discovery bootstrap: null = the public DHT node list (what the app uses),
+    // or one {host, port} entry pinned by the caller. The test suite runs its
+    // own DHT, so two peers on one machine do not need the internet to find
+    // each other.
+    this.bootstrap = options.bootstrap || null
+    this._manifestAssets = null
+    this._manifestTag = ''
+    this._servableMap = null
+    this._servableAt = ''
+    this._seededData = null
+    this._seededDirty = false
     this.onProgress = options.onProgress || null
     this.onLog = options.onLog || null
     this.store = null
@@ -189,6 +225,9 @@ class ReleasePeer {
     this.remotes = new Map()
     this._channels = new Set()
     this._catalogTimer = null
+    // The compute pool's control plane: one more protomux channel on every
+    // socket, created in open() once this peer's key exists (see lib/pool.js).
+    this.pool = null
   }
 
   /** One diagnostic line to the parent process.  Never throws. */
@@ -199,32 +238,170 @@ class ReleasePeer {
     } catch (err) {}
   }
 
-  /** Assets are stored per release, never under the bare file name. */
-  _assetPath (version, name) {
-    return `${ASSETS_DIR}/${version}/${name}`
-  }
-
   _seededPath () {
     return path.join(this.root, SEEDED_FILE)
   }
 
-  /** `{ '<version>': { files: [...], at: <ms> } }` for the versions pulled here. */
+  /**
+   * What this machine can hand over.
+   *
+   * The bytes never enter the drive: the signed manifest is a file LIST, and
+   * every install serves the files it holds by sha256 on the file channel. This
+   * index is what makes that possible - name -> {size, mtimeMs, sha256, file} -
+   * so a check compares records instead of re-hashing 5 GB, and `_servable()`
+   * turns it into the sha256 -> path map the channel answers from.
+   */
   readSeeded () {
     try {
       const data = JSON.parse(fs.readFileSync(this._seededPath(), 'utf8'))
-      return data && typeof data === 'object' && data.versions ? data : { versions: {} }
+      if (!data || typeof data !== 'object') return { files: {}, versions: {} }
+      return { files: data.files || {}, versions: data.versions || {} }
     } catch (err) {
-      return { versions: {} }
+      return { files: {}, versions: {} }
     }
   }
 
-  recordSeeded (version, files) {
-    const data = this.readSeeded()
-    data.versions[version] = {
-      files: (files || []).map((f) => ({ name: f.name, size: f.size })),
-      at: Date.now()
+  _seeded () {
+    if (!this._seededData) this._seededData = this.readSeeded()
+    return this._seededData
+  }
+
+  _writeSeeded (data) {
+    try {
+      fs.writeFileSync(this._seededPath(), JSON.stringify(data) + '\n')
+    } catch (err) {
+      this._log('warn', `could not write ${SEEDED_FILE}: ${err.message}`)
     }
-    this._writeSeeded(data)
+  }
+
+  _flushSeeded () {
+    if (!this._seededDirty) return
+    this._seededDirty = false
+    this._writeSeeded(this._seeded())
+  }
+
+  /** Where a release file name lives in the install tree. */
+  _installPath (name) {
+    return path.join(this.installDir || '', ...String(name || '').split('/'))
+  }
+
+  _present (file) {
+    try {
+      return fs.statSync(file).isFile()
+    } catch (err) {
+      return false
+    }
+  }
+
+  /**
+   * The sha256 of a file on this disk, remembered per size+mtime.
+   *
+   * Hashing the whole install once is the price of knowing what this machine
+   * can serve; remembering (size, mtime) turns every later check into a map
+   * lookup, and an update is the only thing that changes either.
+   */
+  _localSha (name, file) {
+    let stat
+    try {
+      stat = fs.statSync(file)
+      if (!stat.isFile()) return ''
+    } catch (err) {
+      return ''
+    }
+    const known = this._seeded().files[name]
+    if (known && known.size === stat.size && known.mtimeMs === stat.mtimeMs) return known.sha256
+    let sha256 = ''
+    try {
+      sha256 = sha256File(file)
+    } catch (err) {
+      return ''
+    }
+    this._seeded().files[name] = { size: stat.size, mtimeMs: stat.mtimeMs, sha256, file }
+    this._seededDirty = true
+    return sha256
+  }
+
+  /**
+   * sha256 -> the file holding those bytes, for the channel that serves them.
+   *
+   * Built from the manifest this machine last read plus what is on its disk, so
+   * the answer is "what this install already has", never a download. Rebuilt
+   * only when the manifest changes.
+   */
+  _servable () {
+    if (this._servableMap && this._servableAt === this._manifestTag) return this._servableMap
+    const map = new Map()
+    const known = this._seeded().files
+    for (const asset of this._manifestAssets || []) {
+      const entry = known[asset.name]
+      if (entry && entry.sha256 === asset.sha256 && entry.file && this._present(entry.file)) {
+        map.set(asset.sha256, entry.file)
+        continue
+      }
+      const file = this._installPath(asset.name)
+      if (!this.installDir) continue
+      try {
+        if (!fs.statSync(file).isFile() || fs.statSync(file).size !== asset.size) continue
+      } catch (err) {
+        continue
+      }
+      map.set(asset.sha256, file)
+    }
+    this._servableMap = map
+    this._servableAt = this._manifestTag
+    return map
+  }
+
+  _seedPathFor (sha256) {
+    return this._servable().get(String(sha256 || '').toLowerCase()) || null
+  }
+
+  /**
+   * Does this machine hold every file of a release, right now?
+   *
+   * Cheap on purpose: the catalog answers with it on every connection, so it
+   * compares the index and the file sizes on disk and never hashes. A receiver
+   * verifies each chunk's sha256 anyway, so a wrong answer costs a retry, not a
+   * corrupt install.
+   */
+  _hasAll (assets) {
+    const cacheable = assets === this._manifestAssets
+    if (cacheable && this._completeAt === this._manifestTag) return this._complete
+    const known = this._seeded().files
+    let ok = (assets || []).length > 0
+    for (const asset of assets || []) {
+      const entry = known[asset.name]
+      const file = (entry && entry.file) || this._installPath(asset.name)
+      let size = -1
+      try {
+        size = fs.statSync(file).size
+      } catch (err) {
+        ok = false
+        break
+      }
+      if (size !== asset.size) {
+        ok = false
+        break
+      }
+    }
+    if (cacheable) {
+      this._complete = ok
+      this._completeAt = this._manifestTag
+    }
+    return ok
+  }
+
+  /** Remember which release's file list this machine has synced. */
+  _noteVersion (version, complete) {
+    this._seeded().versions[String(version)] = { at: Date.now(), complete: !!complete }
+    this._seededDirty = true
+  }
+
+  /** Accept a manifest as the one this peer talks about from now on. */
+  _useManifest (payload) {
+    this._manifestAssets = assetsFor(payload, this.platform, this.arch)
+    this._manifestVersion = payload.version
+    this._manifestTag = `${payload.version}:${payload.publishedAt}`
   }
 
   _writeSeeded (data) {
@@ -244,7 +421,7 @@ class ReleasePeer {
     this.keyPair = await this.store.createKeyPair(PEER_KEY_NAME)
     this.selfKey = b4a.toString(this.keyPair.publicKey, 'hex')
 
-    this.swarm = new Hyperswarm({ keyPair: this.keyPair })
+    this.swarm = new Hyperswarm({ keyPair: this.keyPair, bootstrap: this.bootstrap || undefined })
     this.swarm.on('connection', (connection) => {
       // A socket that arrived while close() was tearing the store down has
       // nobody left to replicate with: drop it instead of throwing out of the
@@ -260,6 +437,8 @@ class ReleasePeer {
       if (pipe && typeof pipe.catch === 'function') pipe.catch(() => {})
       else if (pipe && typeof pipe.on === 'function') pipe.on('error', () => {})
       this._attachCatalog(connection)
+      this._attachPool(connection)
+      if (this.blobs) this.blobs.attach(connection)
       const peers = this.connected()
       this._log('info', `swarm: peer connected (${peers} in the room)`)
       const drop = () => this._log('info', `swarm: peer left (${this.connected()} left)`)
@@ -271,6 +450,9 @@ class ReleasePeer {
           // fact to trust.
           if (connection._catalogChannel) this._channels.delete(connection._catalogChannel)
           this._forgetRemote(connection._catalogRemote)
+          // Same fact for the pool: the socket closing un-counts the peer even
+          // when protomux never fires the channel's own close.
+          if (this.pool && connection._poolChannel) this.pool.forget(connection._poolChannel._poolRemote)
           drop()
         })
         connection.on('error', (err) => this._log('warn', `swarm: connection error: ${err && err.message ? err.message : err}`))
@@ -284,6 +466,24 @@ class ReleasePeer {
     const topic = appTopic()
     this.appDiscovery = this.swarm.join(topic, { server: true, client: true })
     this.appDiscovery.flushed?.()?.catch?.(() => {})
+    // Introductions, pings and capacity ride the same sockets.  Nothing is
+    // routed to the pool yet - this is the connection baseline.
+    this.pool = new Pool({
+      selfKey: this.selfKey,
+      app: this.app,
+      platform: this.platform,
+      arch: this.arch,
+      version: this.version,
+      log: (level, message) => this._log(level, message)
+    })
+    this.pool.start()
+    // Release bytes by hash: one more channel on the same socket, and the only
+    // way an install that never held drive blocks can serve its own copy.
+    this.blobs = new Blobs({
+      selfKey: this.selfKey,
+      resolve: (sha256) => this._seedPathFor(sha256),
+      log: (level, message) => this._log(level, message)
+    })
     this._log('info', `channel: joined the app topic ${b4a.toString(topic, 'hex').slice(0, 12)}... ` +
       `(every install is here, not only the channel's own peers)`)
     // The lookup watcher starts with the topic it was joined on and picks up the
@@ -296,26 +496,29 @@ class ReleasePeer {
 
   /** What this machine can hand to another peer right now. */
   catalog () {
-    const seeded = this.readSeeded().versions || {}
-    // EVERYTHING this peer holds, not only the build it runs.
+    // EVERY version this machine can still serve, not only the build it runs.
     //
-    // Advertising just the running version made a peer that already pulled a
-    // newer release announce "holds nothing": the dialog said nobody in the
-    // room had the release the channel offered, and two machines that could
-    // hand each other bytes looked empty to one another. Retention is what
-    // decides which releases stay in this store (prune), so seeded.json IS the
-    // truth of what can be served - `running` says which one this machine runs.
-    const versions = Object.keys(seeded)
-      .sort(compareVersions)
-      .map((version) => {
-        const files = seeded[version].files || []
-        return {
-          version,
-          files: files.map((f) => f.name),
-          size: files.reduce((total, f) => total + (f.size || 0), 0),
-          running: this.version === version
-        }
+    // The manifest is the file list and the install tree holds the bytes, so
+    // "holds 1.2.42" means every file it names is on this disk - a zip install
+    // qualifies the moment its manifest arrives, which is the whole point.
+    // Names are NOT advertised: a release is tens of thousands of files, and
+    // the catalog travels on every connection.
+    const versions = []
+    const known = this._seeded().versions || {}
+    if (this._manifestAssets && this._hasAll(this._manifestAssets) && this._manifestVersion) {
+      const assets = this._manifestAssets
+      versions.push({
+        version: this._manifestVersion,
+        files: assets.length,
+        size: assets.reduce((total, a) => total + (a.size || 0), 0),
+        running: this.version === this._manifestVersion
       })
+    }
+    for (const [version, entry] of Object.entries(known)) {
+      if (!entry || !entry.complete) continue
+      if (versions.some((v) => v.version === version)) continue
+      versions.push({ version, files: 0, size: 0, running: this.version === version })
+    }
     return {
       v: 1,
       key: this.selfKey,
@@ -599,6 +802,40 @@ class ReleasePeer {
     return this.swarm && this.swarm.peers ? this.swarm.peers.size : 0
   }
 
+  /**
+   * Pool announcement: what this machine offers, and whether it says so.
+   *
+   * Idempotent - the app may send it at launch and on every toggle change.
+   * Turning it off drops the channels (nothing announced, nothing seen); new
+   * connections get no pool channel while it stays off.
+   */
+  setPoolConfig ({ enabled = true, capacity = null } = {}) {
+    if (!this.pool) return null
+    if (capacity) this.pool.setCapacity(capacity)
+    this.pool.setEnabled(enabled)
+    // Turning it back on must reach the peers already in the room, not only
+    // the ones that connect after the toggle.
+    if (enabled && this.swarm && this.swarm.connections) {
+      for (const connection of this.swarm.connections) this.pool.attach(connection)
+    }
+    // A capacity change is sent NOW, not on the next 10 s beat: the dialog
+    // just changed what this machine offers.
+    this.pool.broadcastNow()
+    return this.poolSnapshot()
+  }
+
+  poolSnapshot () {
+    if (!this.pool) {
+      return { enabled: false, self: null, peers: [], totals: { machines: 0, cores: 0, ramMb: 0, gpu: 0, models: 0 } }
+    }
+    return this.pool.snapshot()
+  }
+
+  /** One pool channel per connection: same pairing rule as the catalog. */
+  _attachPool (connection) {
+    if (this.pool) this.pool.attach(connection)
+  }
+
   async peers () {
     return this.connected()
   }
@@ -680,8 +917,17 @@ class ReleasePeer {
       }
     }
 
-    const raw = await this._readManifest(drive, !reachable)
+    let raw
+    try {
+      raw = await this._readManifest(drive, !reachable)
+    } catch (err) {
+      // A manifest that cannot be read is either a quiet channel or a replica
+      // that can never answer again. Only the second one is worth acting on.
+      await this._failIfStale(drive)
+      throw err
+    }
     const { payload, signer } = verifyRelease(raw, this.signer)
+    this._useManifest(payload)
     this._log('info', `check: channel offers ${payload.version} (signed by ${signer.slice(0, 8)}...)`)
     if (this.app && payload.app && payload.app !== this.app) {
       throw new Error(`This channel carries ${payload.app} releases, not ${this.app}`)
@@ -719,6 +965,35 @@ class ReleasePeer {
       })
     }
     return Object.assign(base, { status: 'available', assets })
+  }
+
+  /** The blob the live manifest entry points at, or null while unknown. */
+  async _manifestBlob (drive) {
+    const entry = await drive.entry(MANIFEST_FILE, { wait: false }).catch(() => null)
+    return entry && entry.value && entry.value.blob ? entry.value.blob : null
+  }
+
+  /**
+   * Throw ARROW_REPLICA_STALE when this store can never answer again.
+   *
+   * Called only after the manifest read actually failed, so a store that is
+   * simply still syncing is retried by the caller instead of wiped. The
+   * replacement itself belongs to the driver (it owns the directory); the
+   * error code is how it learns to do it.
+   */
+  async _failIfStale (drive) {
+    const stale = staleReplicaReason({
+      writable: drive.writable,
+      blobBlock: await this._manifestBlob(drive),
+      blobHead: drive.blobs && drive.blobs.core ? drive.blobs.core.length : 0,
+      peers: this.connected()
+    })
+    if (!stale) return
+    const err = new Error(`This machine's release replica is unusable (${stale}) - ` +
+      'it is rebuilt and the channel re-synced on the next start')
+    err.code = 'ARROW_REPLICA_STALE'
+    this._log('error', err.message)
+    throw err
   }
 
   async _readManifest (drive, localOnly = false) {
@@ -852,7 +1127,6 @@ class ReleasePeer {
       this._log('warn', `versions: nothing listed after ${ENTRY_TIMEOUT_MS / 1000} s ` +
         `(${this.connected()} peer(s) connected)`)
     }
-    const seeded = this.readSeeded().versions
     const out = []
     for (const name of names) {
       if (!String(name).endsWith('.json')) continue
@@ -865,17 +1139,17 @@ class ReleasePeer {
         this._log('warn', `versions: ${name} rejected: ${err.message}`)
         continue
       }
+      const assets = assetsFor(payload, this.platform, this.arch)
       out.push({
         version: payload.version,
         notes: payload.notes,
         publishedAt: payload.publishedAt,
-        assets: assetsFor(payload, this.platform, this.arch)
-          .map((a) => ({ name: a.name, size: a.size, kind: a.kind })),
-        // "Held here" means the blocks are on this machine, so it can hand them
-        // to somebody else. `running` is a different fact: this is the build
-        // installed here. A 1.2.12 machine holding 1.2.13 is exactly the state
-        // the bridge test needs.
-        seeded: Object.prototype.hasOwnProperty.call(seeded, payload.version),
+        files: assets.length,
+        bytes: assets.reduce((total, a) => total + (a.size || 0), 0),
+        // "Held here" means every file the manifest names is on this disk, so
+        // this machine can hand those bytes over. `running` is a different
+        // fact: this is the build installed here.
+        seeded: this._hasAll(assets),
         running: this.version === payload.version
       })
     }
@@ -891,163 +1165,44 @@ class ReleasePeer {
   }
 
   /**
-   * Does this store actually hold the newest kept release?
+   * Keep the newest release and the build this machine runs; drop the rest.
    *
-   * The gate on reclaiming orphan blocks: a machine whose manifest arrived but
-   * whose bytes did not (still downloading, or a reader that never pulled this
-   * version) must never clear storage it might still need.
-   */
-  async _holdsNewest (drive, versions) {
-    for (const version of versions) {
-      for (const asset of await this._assetsOf(drive, version)) {
-        if (await drive.has(asset.path).catch(() => false)) return true
-      }
-    }
-    return false
-  }
-
-  /**
-   * Keep the newest release and the build this machine runs; free the rest.
+   * The channel now carries only manifests - the bytes stay in each install
+   * tree - so a dropped release costs one small entry, and compaction is what
+   * reclaims the payload blocks a store still holds from before that changed.
    *
-   * Publishing used to only ever ADD: each release wrote another ~1.28 GB into
-   * the drive's blob core, and each download or claim left its blocks in the
-   * local corestore. Nothing removed the previous one, so a machine that
-   * updated five times held five installers and the install folder under
-   * %LOCALAPPDATA% grew until the disk was full.
-   *
-   * Two releases survive, never more: the newest one on the channel (the
-   * publisher's whole reason for existing, and what a lagging peer pulls) and the
-   * build THIS machine runs, so a copy that is one update behind can still hand
-   * over what it is running. Everything older is history.
-   *
-   * Two things are freed here:
-   *   * an older release's files - `drive.clear()` frees the blocks a dropped
-   *     entry pointed at, `drive.del()` drops the entry (publisher only; a
-   *     reader's drive is not writable);
-   *   * the GAPS no kept release points at - blocks an aborted publish wrote and
-   *     no entry ever named. They are unreachable, so nobody can ever ask for
-   *     them again, and only clearing them gives the storage back.
+   * Two releases survive, never more: the newest on the channel (what a lagging
+   * peer pulls) and the build THIS machine runs.
    *
    * Never throws: retention is housekeeping and must not take a check, a
    * download or a publish down with it.
    */
   async prune () {
     try {
-      const drive = await this.attach(false)
-      if (!drive.blobs) return { dropped: [], kept: [], bytes: 0 }
-      const names = []
-      // A reader whose store has no local `versions` directory and cannot reach
-      // the publisher blocks in readdir (it waits for the entry to replicate),
-      // and prune runs BEFORE the daemon opens its control channel - so a quiet
-      // moment on the network would stop the updater from ever answering. The
-      // same read already has a timeout in versions(); give it one here too.
-      try {
-        await withTimeout((async () => {
-          for await (const entry of drive.readdir(VERSIONS_DIR)) {
-            const name = typeof entry === 'string' ? entry : (entry && entry.name) || ''
-            if (name.endsWith('.json')) names.push(name.slice(0, -'.json'.length))
-          }
-        })(), 15_000, 'the channel did not list its versions')
-      } catch (err) {
-        this._log('warn', `prune: ${err.message}`)
-        return { dropped: [], kept: [], bytes: 0 }
+      // The channel carries manifests and nothing else now, so retention is
+      // purely local bookkeeping: which releases this machine still claims to
+      // serve. Reading the drive to decide that was wrong twice over - a write
+      // that has not reached readdir() yet looked like "the newest is older" -
+      // and the manifests themselves are small enough to keep as history.
+      const data = this._seeded()
+      const known = Object.keys(data.versions)
+      if (known.length === 0) return { dropped: [], kept: [], bytes: 0 }
+      known.sort((a, b) => compareVersions(b, a))
+      const newest = this._manifestVersion || known[0]
+      const kept = [newest]
+      if (this.version && this.version !== newest) kept.push(this.version)
+      const dropped = known.filter((version) => !kept.includes(version))
+      for (const version of dropped) delete data.versions[version]
+      if (dropped.length) {
+        this._seededDirty = true
+        this._flushSeeded()
+        this._log('info', `prune: kept ${kept.join(', ')}, dropped ${dropped.join(', ')}`)
       }
-      names.sort((a, b) => compareVersions(b, a))
-      // Newest on the channel + the build this machine runs. A publisher has no
-      // running build, so it keeps exactly the release it published last.
-      // The running build is kept even after the owner drops it from the channel:
-      // a copy that is one update behind still has to honour what it runs, and
-      // wiping its own blocks would leave it seeding nothing at all.
-      const kept = names.filter((name, index) => index === 0 || name === this.version)
-      if (this.version && !kept.includes(this.version)) kept.push(this.version)
-      const dropped = names.filter((name) => !kept.includes(name))
-      const blobs = drive.blobs.core
-      let droppedBytes = 0
-
-      for (const version of dropped) {
-        for (const asset of await this._assetsOf(drive, version)) {
-          await drive.clear(asset.path).catch(() => {})
-          if (drive.writable) await drive.del(asset.path).catch(() => {})
-          droppedBytes += asset.size || 0
-          this._log('info', `prune: ${version} ${asset.name} released`)
-        }
-        if (drive.writable) await drive.del(`${VERSIONS_DIR}/${version}.json`).catch(() => {})
-      }
-      // Bookkeeping follows the store: a version that is neither the newest nor
-      // the running build must not stay advertised (catalog reads this file).
-      const seeded = this.readSeeded()
-      let changed = false
-      for (const version of Object.keys(seeded.versions)) {
-        if (!kept.includes(version)) {
-          delete seeded.versions[version]
-          changed = true
-        }
-      }
-      if (changed) this._writeSeeded(seeded)
-
-      // Gaps: block ranges no kept release names. BOUNDED by the lowest block a
-      // kept release owns, and skipped entirely unless the newest release is
-      // verified present locally. Those two rules are what make this safe on a
-      // machine that has not caught up yet: a manifest that cannot be read
-      // (yet) must never turn into "the whole channel is garbage".
-      const ranges = await this._keptRanges(drive, kept)
-      let cleared = 0
-      const floor = ranges.length ? Math.min(...ranges.map((r) => r[0])) : 0
-      if (floor > 0 && (await this._holdsNewest(drive, kept))) {
-        for (const [start, end] of gaps(ranges.filter((r) => r[0] < floor), floor)) {
-          await blobs.clear(start, end).catch(() => {})
-          cleared += end - start
-        }
-      }
-
-      // What was actually handed back here: the releases this machine dropped,
-      // plus - on a WRITER, where compaction can rewrite the tree - the orphan
-      // ranges below them. A reader's clear() only forgets blocks it never held
-      // (its copy is sparse), so counting those ranges reported "25473.3 MB
-      // freed" every ten minutes on a store that never changed size. The
-      // number is read by the dialog and the publish CLI, so it says what it
-      // means.
-      let bytes = droppedBytes
-      if (drive.writable) bytes += cleared * (drive.blobs.blockSize || 0)
-      if (dropped.length || cleared) {
-        // Clearing only TOMBSTONES the blocks; the store is rocksdb, so the
-        // bytes come back when the ranges are merged. Without this the disk
-        // stayed full while the channel reported the releases gone.
-        await blobs.compact().catch(() => {})
-        this._log('info', `prune: kept ${kept.join(', ') || 'nothing'}` +
-          (dropped.length ? `, dropped ${dropped.join(', ')}` : '') +
-          ` - ${(bytes / 1048576).toFixed(1)} MB freed`)
-      }
-      return { dropped, kept, bytes }
+      return { dropped, kept, bytes: 0 }
     } catch (err) {
       this._log('warn', `prune: ${err.message}`)
       return { dropped: [], kept: [], bytes: 0 }
     }
-  }
-
-  /** The assets one version's manifest lists, or [] when it cannot be read. */
-  async _assetsOf (drive, version) {
-    const raw = await drive.get(`${VERSIONS_DIR}/${version}.json`).catch(() => null)
-    if (!raw) return []
-    try {
-      return verifyRelease(raw, this.signer).payload.assets
-    } catch (err) {
-      this._log('warn', `prune: ${version} manifest: ${err.message}`)
-      return []
-    }
-  }
-
-  /** Blob block ranges the given versions still point at. */
-  async _keptRanges (drive, versions) {
-    const ranges = []
-    for (const version of versions) {
-      for (const asset of await this._assetsOf(drive, version)) {
-        const node = await drive.entry(asset.path).catch(() => null)
-        const blob = node && node.value && node.value.blob
-        if (blob) ranges.push([blob.blockOffset, blob.blockOffset + blob.blockLength])
-      }
-    }
-    return ranges
   }
 
   /** Install-ready info for ONE version, read from its own manifest. */
@@ -1080,134 +1235,129 @@ class ReleasePeer {
   }
 
   /**
-   * Pull the blocks of ONE version into this corestore, keeping no file.
+   * Make this machine able to serve one release it does not fully hold.
    *
-   * An install that arrived as a copied MSI carries the channel descriptor but
-   * no release blocks, so it could not hand its own version to anyone until it
-   * happened to download a release it does not need. This claims the version
-   * this machine already runs: the blocks land here and stay, the bytes are
-   * never materialised, and `seeded.json` records it so the heartbeat says
-   * "this machine can seed <version>".
-   *
-   * Integrity comes from hypercore (every block is verified against its hash
-   * on arrival) plus `drive.has()`, which only answers true when EVERY block of
-   * the file is local. No file is written, so the manifest's sha256 - which
-   * guards an INSTALL - has nothing to check here.
+   * Seeding is no longer a separate act: an install serves every file it has,
+   * by hash, as soon as it reads the manifest. "Claiming" is therefore just
+   * "fetch whatever is missing", which is what download() already does.
    */
   async claim (version) {
-    const drive = await this.attach(false)
     const want = String(version)
-    if (Object.prototype.hasOwnProperty.call(this.readSeeded().versions, want)) {
-      this._log('info', `claim: ${want} is already seeded here - nothing to pull`)
-      return { version: want, claimed: true, alreadySeeded: true, files: [], bytes: 0 }
-    }
-
     const info = await this.releaseInfo(want)
-    const megabytes = info.assets.reduce((sum, a) => sum + (a.size || 0), 0) / 1048576
-    this._log('info', `claim: pulling ${want} (${megabytes.toFixed(1)} MB) so this machine can seed it ` +
-      `- ${this.connected()} peer(s) connected`)
-    let bytes = 0
-    // A seeder nobody can read the index from is not a seeder: take the small
-    // files first, so a machine that only ever claimed this version can still
-    // answer "what does the channel offer".
-    for (const file of [`${VERSIONS_DIR}/${want}.json`, MANIFEST_FILE]) {
-      try {
-        const transfer = drive.download(file, { wait: true })
-        await withTimeout(transfer.done(), ENTRY_TIMEOUT_MS, `${file} did not arrive`)
-      } catch (err) {
-        this._log('warn', `claim: ${file} not pulled (${err.message})`)
-      }
+    const dest = path.join(this.root, 'claim', want)
+    const result = await this.download(info, dest)
+    if (!result.staged) {
+      this._log('info', `claim: ${want} is already fully held here - nothing to pull`)
     }
-    for (const asset of info.assets) {
-      const started = Date.now()
-      // The directory entry itself has to replicate before its blocks can be
-      // asked for, and `download([])` on a missing entry silently downloads
-      // NOTHING - so wait for the entry first and refuse an empty one.
-      const entry = await withTimeout(
-        drive.entry(asset.path, { wait: true }).catch(() => null),
-        ENTRY_TIMEOUT_MS,
-        `${asset.name}: the channel did not list this file`
-      )
-      if (!entry || !entry.value || !entry.value.blob) {
-        throw new Error(`${want}: the channel does not hold ${asset.name} (${asset.path})`)
-      }
-      const transfer = drive.download(asset.path, { wait: true })
-      await withTimeout(
-        transfer.done(),
-        DOWNLOAD_TIMEOUT_MS,
-        `${asset.name} stalled - no peer is serving ${want}`
-      )
-      if (!(await drive.has(asset.path))) {
-        throw new Error(`${asset.name}: blocks are still missing after the transfer`)
-      }
-      bytes += asset.size || 0
-      this._log('info', `claim: ${asset.name} (${((asset.size || 0) / 1048576).toFixed(1)} MB) held in ` +
-        `${((Date.now() - started) / 1000).toFixed(1)} s`)
-      if (this.onProgress) this.onProgress({ name: asset.name, received: asset.size, total: asset.size })
-    }
-
-    this.recordSeeded(want, info.assets)
-    this._log('info', `claim: ${want} is seeded here (${(bytes / 1048576).toFixed(1)} MB)`)
     return {
       version: want,
       claimed: true,
-      alreadySeeded: false,
-      bytes,
-      files: info.assets.map((a) => ({ name: a.name, size: a.size }))
+      alreadySeeded: result.staged === 0,
+      bytes: result.bytes,
+      files: result.files.map((f) => ({ name: f.name, size: f.size }))
     }
   }
 
   /**
-   * Download one release's files for this platform into `dir`.
+   * Files this install holds that the release being downloaded no longer ships.
    *
-   * Every file is hashed and refused when it does not match the signed manifest,
-   * so a peer serving different bytes cannot become an install. The blocks stay
-   * in this corestore: this machine is a seeder from now on.
+   * Only names from a PUBLISHED manifest can be on this list - the running
+   * release's own manifest plus what this peer pulled - so a model, a log or
+   * anything else the user put in the install dir can never be deleted by it.
+   */
+  async _removedBetween (assets) {
+    const keep = new Set((assets || []).map((asset) => asset.name))
+    const old = new Set(Object.keys(this._seeded().files))
+    for (const version of [this.version, this._manifestVersion]) {
+      if (!version) continue
+      try {
+        const info = await this.releaseInfo(version)
+        for (const asset of info.assets) old.add(asset.name)
+      } catch (err) {} // never published from here: nothing to go on
+    }
+    return [...old].filter((name) => !keep.has(name)).sort()
+  }
+
+  /**
+   * Bring this machine up to one release, moving only what it lacks.
    *
-   * Each asset is read WHOLE (`drive.get`) instead of streamed: streaming a
-   * multi-asset release under bare stalled on the second file (the last chunk
-   * never arrived, so the promise never resolved while the bytes on disk looked
-   * complete). A release is a handful of large files pulled once per update, so
-   * one read per file is both simpler and reliable, and it is still bounded by
-   * `withTimeout` so a dead swarm fails loudly instead of hanging.
+   * The manifest is the list, the install tree is the comparison: a file whose
+   * sha256 already sits here is NOT transferred (an update moves the build's
+   * delta, not 5.5 GB), and every file that does arrive is verified against
+   * the signed sha256 before it is written. What lands in `dir` is therefore
+   * exactly the set of files to replace.
    */
   async download (info, dir) {
-    const drive = await this.attach(false)
     fs.mkdirSync(dir, { recursive: true })
-    const files = []
-    this._log('info', `download: ${info.version} - ${info.assets.length} file(s) from ` +
-      `${this.connected()} peer(s)`)
-    for (const asset of info.assets) {
-      const dest = path.join(dir, asset.name)
-      const tmp = `${dest}.part`
-      const started = Date.now()
-      this._log('info', `download: ${asset.name} (${(asset.size / 1048576).toFixed(1)} MB) requested`)
-      const buf = await withTimeout(
-        drive.get(asset.path),
-        DOWNLOAD_TIMEOUT_MS,
-        `${asset.name} stalled - no peer is serving it`
-      )
-      if (!buf) throw new Error(`${asset.name}: the channel does not hold this file`)
-      if (buf.byteLength !== asset.size) {
-        throw new Error(`${asset.name}: got ${buf.byteLength} of ${asset.size} bytes - the channel holds a different file ` +
-          `(asset ${asset.path})`)
-      }
-      const sha256 = crypto.createHash('sha256').update(buf).digest('hex')
-      if (sha256 !== asset.sha256) {
-        throw new Error(`${asset.name}: checksum mismatch (${sha256.slice(0, 12)}... vs ${asset.sha256.slice(0, 12)}...)`)
-      }
-      fs.writeFileSync(tmp, buf)
-      fs.rmSync(dest, { force: true })
-      fs.renameSync(tmp, dest)
-      this._log('info', `download: ${asset.name} done in ${((Date.now() - started) / 1000).toFixed(1)} s, sha256 ok`)
-      if (this.onProgress) this.onProgress({ name: asset.name, received: buf.byteLength, total: asset.size })
-      files.push({ name: asset.name, kind: asset.kind, path: dest, size: buf.byteLength, sha256 })
+    const assets = info.assets || []
+    if (!this.blobs || this.blobs.channels.size === 0) {
+      throw new Error(`No peer is serving ${info.version} - nobody in the room holds its files`)
     }
-    // The blocks are in this corestore now: this machine is a seeder for this
-    // version from here on, and the UI can say so.
-    this.recordSeeded(info.version, files)
-    this._log('info', `download: ${info.version} complete - this machine can seed it`)
-    return files
+    const total = assets.reduce((sum, a) => sum + (a.size || 0), 0)
+    const files = []
+    const missing = []
+    for (const asset of assets) {
+      // No install tree (a bare publisher) means nothing is "already here":
+      // comparing against a relative path would read the peer's own cwd.
+      const local = this.installDir ? this._installPath(asset.name) : ''
+      if (local && this._localSha(asset.name, local) === asset.sha256) {
+        files.push({ name: asset.name, kind: asset.kind, file: local, size: asset.size, sha256: asset.sha256 })
+      } else {
+        missing.push(asset)
+      }
+    }
+    this._flushSeeded()
+    // The swap script cannot work these out: it copies a tree. What the new
+    // release drops travels with the tree, in backslashes because it is read
+    // by a batch file.
+    const removed = await this._removedBetween(assets)
+    const listFile = path.join(dir, REMOVED_FILE)
+    if (removed.length) {
+      fs.writeFileSync(listFile, removed.map((name) => name.split('/').join('\\')).join('\n') + '\n')
+      this._log('info', `download: ${removed.length} file(s) this build drops will be deleted`)
+    } else {
+      try { fs.unlinkSync(listFile) } catch (err) {}
+    }
+    const moving = missing.reduce((sum, a) => sum + (a.size || 0), 0)
+    this._log('info', `download: ${info.version} - ${files.length} file(s) already here, ` +
+      `${missing.length} to move (${(moving / 1048576).toFixed(1)} MB of ` +
+      `${(total / 1048576).toFixed(1)} MB) from ${this.connected()} peer(s)`)
+    let staged = 0
+    let bytes = 0
+    for (const asset of missing) {
+      const dest = path.join(dir, ...String(asset.name).split('/'))
+      fs.mkdirSync(path.dirname(dest), { recursive: true })
+      const started = Date.now()
+      const got = await withTimeout(
+        this.blobs.fetch(asset.sha256, asset.size, dest, {
+          onProgress: (progress) => { if (this.onProgress) this.onProgress(progress) }
+        }),
+        DOWNLOAD_TIMEOUT_MS,
+        `${asset.name} stalled - no peer served it`
+      )
+      const stat = fs.statSync(dest)
+      this._seeded().files[asset.name] = { size: stat.size, mtimeMs: stat.mtimeMs, sha256: got.sha256, file: dest }
+      this._seededDirty = true
+      staged++
+      bytes += asset.size || 0
+      if (staged % 25 === 0 || staged === missing.length) {
+        this._log('info', `download: ${staged}/${missing.length} file(s) moved ` +
+          `(${asset.name}, ${((Date.now() - started) / 1000).toFixed(1)} s)`)
+      }
+      files.push({ name: asset.name, kind: asset.kind, file: dest, size: asset.size, sha256: got.sha256, staged: true })
+    }
+    // The manifest now describes what this machine holds, both installed and
+    // staged, so the very next request can be served from here.
+    this._manifestAssets = assets
+    this._manifestVersion = info.version
+    this._manifestTag = `${info.version}:${info.publishedAt}`
+    this._completeAt = ''
+    this._servableAt = ''
+    this._noteVersion(info.version, this._hasAll(assets))
+    this._flushSeeded()
+    this._log('info', `download: ${info.version} ${staged ? 'ready' : 'already complete'} - ` +
+      `${(bytes / 1048576).toFixed(1)} MB moved`)
+    return { version: info.version, files, dir, staged, bytes, removed }
   }
 
   /**
@@ -1252,29 +1402,43 @@ class ReleasePeer {
       this._log('info', `publish: next version above this channel is ${input.version}`)
     }
 
+    const entries = input.dir ? walkTree(input.dir) : []
+    for (const file of input.files || []) entries.push(file)
+    if (!entries.length) throw new Error('nothing to publish')
+
     const assets = []
-    for (const entry of input.files) {
-      // Version in the path: a re-publish must NEVER overwrite the bytes an
-      // older release's manifest points at, or a peer pairing manifest@N with
-      // assets@N+1 reports "the channel holds a different file" forever.
-      const repoPath = this._assetPath(input.version, entry.name)
-      const measured = measuredBuffer(entry.src, (sent) => {
-        if (this.onProgress) this.onProgress({ name: entry.name, received: sent, total: entry.total || sent })
-      })
-      const { size, sha256 } = measured.digest()
-      if (size === 0) throw new Error(`${entry.name} is empty`)
-      await drive.put(repoPath, measured.buf)
-      this._log('info', `publish: ${repoPath} stored (${(size / 1048576).toFixed(1)} MB)`)
+    let bytes = 0
+    let skipped = 0
+    for (const entry of entries) {
+      let stat
+      try {
+        stat = fs.statSync(entry.src)
+      } catch (err) {
+        throw new Error(`${entry.name}: ${err.message}`)
+      }
+      if (!stat.isFile()) continue
+      // A model is not part of a build: it is fetched once by the app on the
+      // machine that needs it, and shipping it would put gigabytes into every
+      // manifest for a file that never changes.
+      if (stat.size >= 2147483648) { skipped++; continue }
+      const sha256 = sha256File(entry.src)
       assets.push({
-        platform: entry.platform,
-        arch: entry.arch,
-        kind: entry.kind || 'installer',
-        path: repoPath,
+        platform: entry.platform || this.platform,
+        arch: entry.arch || this.arch,
+        kind: entry.kind || 'file',
         name: entry.name,
-        size,
+        size: stat.size,
         sha256
       })
+      // The publisher holds these bytes where it just read them, so it is the
+      // first seeder - no copy into the drive, no copy anywhere.
+      this._seeded().files[entry.name] = { size: stat.size, mtimeMs: stat.mtimeMs, sha256, file: entry.src }
+      bytes += stat.size
+      if (assets.length % 5000 === 0) this._log('info', `publish: hashed ${assets.length} file(s)`)
     }
+    if (!assets.length) throw new Error('nothing to publish after hashing')
+    this._log('info', `publish: ${assets.length} file(s), ${(bytes / 1048576).toFixed(1)} MB` +
+      (skipped ? ` (${skipped} model(s) left out)` : ''))
 
     const payload = {
       app: this.app,
@@ -1285,26 +1449,34 @@ class ReleasePeer {
     }
     const keyPair = await this.publisherKeyPair()
     const signed = signRelease(keyPair, payload)
-    const bytes = Buffer.from(JSON.stringify(signed, null, '\t') + '\n', 'utf8')
-    await drive.put(MANIFEST_FILE, bytes)
+    const body = JSON.stringify(signed, null, '\t') + '\n'
+    if (body.length > MAX_MANIFEST) {
+      throw new Error(`the file list is ${(body.length / 1048576).toFixed(1)} MB - more than a ` +
+        'manifest can carry; publish fewer files (no models, no logs)')
+    }
+    const manifest = Buffer.from(body, 'utf8')
+    await drive.put(MANIFEST_FILE, manifest)
     // One snapshot per version beside the live manifest, so the channel keeps a
     // history of what it published instead of only the latest.
-    await drive
-      .put(`${VERSIONS_DIR}/${input.version}.json`, bytes)
-      .catch(() => {})
+    await drive.put(`${VERSIONS_DIR}/${input.version}.json`, manifest).catch(() => {})
 
-    // The publisher holds these blocks too, so it is the first seeder.
-    this.recordSeeded(input.version, assets)
+    this._useManifest(payload)
+    this._completeAt = ''
+    this._servableAt = ''
+    this._noteVersion(payload.version, this._hasAll(this._manifestAssets))
+    this._flushSeeded()
     this._log('info', `publish: ${input.version} signed and on the channel ` +
       `(${assets.length} file(s), ${this.connected()} peer(s) connected)`)
 
     this.signer = b4a.toString(keyPair.publicKey, 'hex')
-    const info = await this.check(input.version)
+    const info = await this.check(this.version || payload.version)
     return {
       driveKey: this.driveKey,
       signer: this.signer,
       version: payload.version,
-      assets: payload.assets,
+      assets: payload.assets.length,
+      bytes,
+      seeding: this._hasAll(this._manifestAssets),
       status: info.status
     }
   }
@@ -1318,8 +1490,16 @@ class ReleasePeer {
       clearInterval(this._catalogTimer)
       this._catalogTimer = null
     }
+    if (this.blobs) {
+      this.blobs.close()
+      this.blobs = null
+    }
     this._channels.clear()
     this.remotes.clear()
+    if (this.pool) {
+      this.pool.close()
+      this.pool = null
+    }
     for (const resource of [this.drive, this.swarm]) {
       if (!resource) continue
       try {
@@ -1339,4 +1519,4 @@ class ReleasePeer {
   }
 }
 
-module.exports = { ReleasePeer, MANIFEST_FILE, ASSETS_DIR, VERSIONS_DIR, gaps }
+module.exports = { ReleasePeer, MANIFEST_FILE, VERSIONS_DIR, gaps, walkTree }

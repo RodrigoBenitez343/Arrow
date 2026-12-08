@@ -137,6 +137,9 @@ def generate(prompt, system, settings, on_delta=None, cancel=None):
     provider = _provider(settings, model)
     if provider:
         payload['provider'] = provider
+    kv_type = str(settings.get('kv_type') or '').strip()
+    if kv_type:
+        payload['kv_type'] = kv_type
 
     try:
         response = requests.post(url, json=payload, stream=True, timeout=TIMEOUT)

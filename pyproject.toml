@@ -252,6 +252,19 @@ vision313_win = [
   "torchvision; python_version >= '3.13' and platform_system == 'Windows'",
 ]
 
+# BitNet model conversion (build-time only).  The Arrow Native provider runs a
+# prebuilt bitnet.cpp llama-server, so these are only needed to convert an HF
+# checkpoint into an I2_S/TL GGUF.  Kept out of the main dependencies because
+# their pins (numpy 1.26, protobuf <5, transformers 4.57.6) conflict with the
+# app's runtime pins.
+bitnet = [
+  "numpy~=1.26.4",
+  "sentencepiece>=0.1.98,<0.3.0",
+  "transformers==4.57.6",
+  "gguf>=0.1.0",
+  "protobuf>=4.21.0,<5.0.0",
+]
+
 [tool.setuptools.packages.find]
 include = ["LoOper*", "OverWatch*"]
 

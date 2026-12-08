@@ -21,11 +21,15 @@ from PyQt5.QtWidgets import (
 
 from .base_dialog import ModernDialog
 from .engine_options import (
+    ARROW_NATIVE,
     engine_from_config,
     engine_id,
     fill_engine_combo,
+    fill_kv_combo,
+    kv_value,
     models_for_engine,
     select_engine,
+    set_kv_value,
     store_model,
 )
 
@@ -160,10 +164,10 @@ class FormFillerDialog(ModernDialog):
         _constrain_combo(self.ollama_model_combo)
         try:
             # The gateway list merges GGUFs + Ollama tags + provider entries:
-            # this is the Ollama combo, so only the tags belong here.
-            self.ollama_model_combo.addItems(
-                models_for_engine(get_real_cached_models(timeout=5.0), "ollama")
-            )
+            # this combo carries the models of the SELECTED engine only (it is
+            # hidden while llama.cpp is picked).
+            self.ollama_model_combo.addItems(models_for_engine(
+                get_real_cached_models(timeout=5.0), engine_id(self.engine_combo)))
         except Exception:
             pass
         model_layout.addWidget(self.ollama_model_combo, 1, 1)
@@ -215,6 +219,13 @@ class FormFillerDialog(ModernDialog):
               "4096 to override.")
         )
         model_layout.addWidget(self.context_size_spin, 5, 1)
+
+        model_layout.addWidget(QLabel(_("KV Cache:")), 6, 0)
+        self.kv_type_combo = QComboBox()
+        fill_kv_combo(self.kv_type_combo)
+        self.kv_type_combo.setToolTip(
+            _("KV cache quantisation (cache only, never the model weights)."))
+        model_layout.addWidget(self.kv_type_combo, 6, 1)
         layout.addWidget(model_group)
 
         # ── Task & field selection ──
@@ -456,11 +467,28 @@ class FormFillerDialog(ModernDialog):
     # ------------------------------------------------------------------
 
     def on_engine_changed(self, text):
-        use_llamacpp = engine_id(self.engine_combo) == "llamacpp"
-        self.ollama_model_combo.setVisible(not use_llamacpp)
-        self.ollama_model_label.setVisible(not use_llamacpp)
+        kind = engine_id(self.engine_combo)
+        use_llamacpp = kind == "llamacpp"
+        native = kind == ARROW_NATIVE
+        self.ollama_model_combo.setVisible(not use_llamacpp and not native)
+        self.ollama_model_label.setVisible(not use_llamacpp and not native)
         self.gguf_model_combo.setVisible(use_llamacpp)
         self.gguf_model_label.setVisible(use_llamacpp)
+        if not use_llamacpp and not native:
+            # The model list follows the engine: a cloud pick left showing
+            # Ollama tags is a model the gateway would route elsewhere.
+            try:
+                models = models_for_engine(
+                    get_real_cached_models(timeout=5.0), kind)
+            except Exception:
+                models = []
+            current = self.ollama_model_combo.currentText()
+            self.ollama_model_combo.clear()
+            self.ollama_model_combo.addItems(models)
+            # Never blank a stored model: the combo is editable, and "not in
+            # this list" (a cache that has not caught up) is not "wrong".
+            if current:
+                self.ollama_model_combo.setCurrentText(current)
 
     # ── Page scope picker ──────────────────────────────────────────────
 
@@ -584,6 +612,7 @@ class FormFillerDialog(ModernDialog):
             'temperature': self.temperature_spin.value(),
             'max_tokens': self.max_tokens_spin.value(),
             'context_size': self.context_size_spin.value(),
+            'llamacpp_kv_type': kv_value(self.kv_type_combo),
             'web_scope': self._web_scope,
         }
 
@@ -627,6 +656,8 @@ class FormFillerDialog(ModernDialog):
         self.crag_top_n_external_spin.setValue(_int('crag_top_n_external', 5))
         self.crag_char_budget_spin.setValue(_int('crag_char_budget', 4000))
         self.context_size_spin.setValue(_int('context_size', 0))
+        set_kv_value(self.kv_type_combo,
+                     cfg.get('llamacpp_kv_type') or cfg.get('kv_type') or '')
 
         def _float(key, default):
             try:

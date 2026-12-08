@@ -53,6 +53,7 @@ class InputOperationsMixin:
                 'decision_criterion': node.get_property('decision_criterion') or '',
                 'decision_evaluator': str(node.get_property('decision_evaluator') or 'llm'),
                 'decision_model': node.get_property('decision_model') or '',
+                'decision_kv_type': node.get_property('decision_kv_type') or '',
                 'decision_default': bool(node.get_property('decision_default')),
                 'question_mode': str(node.get_property('question_mode') or 'text'),
                 'choices': node.get_property('choices') or '[]',
@@ -86,6 +87,7 @@ class InputOperationsMixin:
             node.set_property('decision_criterion', config.get('decision_criterion', ''))
             node.set_property('decision_evaluator', config.get('decision_evaluator', 'llm'))
             node.set_property('decision_model', config.get('decision_model', ''))
+            node.set_property('decision_kv_type', config.get('decision_kv_type', '') or '')
             node.set_property('decision_default', bool(config.get('decision_default', False)))
             node.set_property('question_mode', config.get('question_mode', 'text'))
             node.set_property('choices', config.get('choices', '[]'))

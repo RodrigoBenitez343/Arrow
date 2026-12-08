@@ -9,18 +9,25 @@
 // build:
 //   * `app` names the product, so one peer can carry arrow, peerhub and the
 //     phone build without their manifests being confused for each other.
-//   * every asset carries `kind`: `installer` is the file a machine runs,
-//     `payload` is a file that must sit beside it (the MSI's external cabinets).
+//   * every asset carries `kind`: `file` is one file of the install tree (an
+//     update writes it over the same relative path), `installer` is a file a
+//     machine runs first (the .apk), `payload` a file that must sit beside it.
+//
+// The assets ARE the release: the manifest lists every file of the build by
+// name, size and sha256, and the bytes travel between installs by that sha256 -
+// nothing is stored in the drive, so an install that never pulled anything can
+// still hand over the build it holds.
 
 const b4a = require('b4a')
 const sodium = require('sodium-native')
 
 const RELEASE_FORMAT = 'arrow-release/1'
-// A manifest is a small JSON blob. Anything bigger is not one.
-const MAX_MANIFEST = 256 * 1024
+// A published install is ~70k files, so the list is megabytes of JSON. Anything
+// past this is not a release manifest but a mistake (a model, a log dump).
+const MAX_MANIFEST = 32 * 1024 * 1024
 const HEX64 = /^[0-9a-f]{64}$/i
 const SIGNATURE_BYTES = 64
-const KINDS = ['installer', 'payload']
+const KINDS = ['file', 'installer', 'payload']
 
 function withinPath (value) {
   if (typeof value !== 'string' || !value.startsWith('/')) return null
@@ -28,23 +35,32 @@ function withinPath (value) {
   return value
 }
 
+/**
+ * A file's path inside the install tree: `_internal/torch/lib.dll`.
+ *
+ * Flat names are a subset. No leading slash, no drive, no `..` - an update
+ * writes each name back under the install directory, so a name that could
+ * escape it is not one.
+ */
 function plainName (value) {
-  if (typeof value !== 'string') return null
-  // Spaces are kept: installers are named "arrow.msi" / "Arrow Setup 1.2.0.exe".
-  if (!/^[A-Za-z0-9._ -]{1,128}$/.test(value) || value === '.' || value === '..') return null
+  if (typeof value !== 'string' || !value || value.length > 512) return null
+  if (value.startsWith('/') || value.includes('\\') || value.endsWith('/')) return null
+  const parts = value.split('/')
+  for (const part of parts) {
+    if (!/^[A-Za-z0-9._ -]{1,128}$/.test(part) || part === '.' || part === '..') return null
+  }
   return value
 }
 
 function assetOf (raw) {
-  const path = withinPath(raw && raw.path)
   const name = plainName(raw && raw.name)
   const sha = typeof (raw && raw.sha256) === 'string' ? raw.sha256.toLowerCase() : ''
-  if (!path || !name || !HEX64.test(sha)) return null
+  if (!name || !HEX64.test(sha)) return null
   if (typeof raw.platform !== 'string' || typeof raw.arch !== 'string') return null
-  const kind = KINDS.includes(raw.kind) ? raw.kind : 'installer'
+  const kind = KINDS.includes(raw.kind) ? raw.kind : 'file'
   const size = Math.round(Number(raw.size))
-  if (!Number.isFinite(size) || size <= 0) return null
-  return { platform: raw.platform, arch: raw.arch, kind, path, name, size, sha256: sha }
+  if (!Number.isFinite(size) || size < 0) return null
+  return { platform: raw.platform, arch: raw.arch, kind, name, size, sha256: sha }
 }
 
 /**
@@ -64,8 +80,7 @@ function payloadBytes (payload) {
       assets: (payload.assets || []).map((asset) => ({
         platform: asset.platform,
         arch: asset.arch,
-        kind: asset.kind || 'installer',
-        path: asset.path,
+        kind: asset.kind || 'file',
         name: asset.name,
         size: Math.round(Number(asset.size) || 0),
         sha256: String(asset.sha256 || '').toLowerCase()

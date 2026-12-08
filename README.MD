@@ -110,7 +110,7 @@ The WiX MSI (`build_pipeline/build_msi.ps1`) installs the app per-user with a cu
 - **Schedule it** — any chain can run once, daily, weekly, or on an interval.
 - **Teach it to learn** — let the Orchestrator verify a successful run; it freezes into a *learned routine* under `LoOper/chains/learned/`.
 - **Export it** — compile a full agent into a standalone `.exe` from the export dialog.
-- **Docs** — [User Guide](docs/USER_GUIDE.md) · [Node Runbook](docs/NODE_RUNBOOK.md) · [Phone client](LoOper/phone_client/README.md) · [Technical deep dive](LoOper/README.MD).
+- **Docs** — [User Guide](LoOper/docs/USER_GUIDE.md) · [Node Runbook](LoOper/docs/NODE_RUNBOOK.md) · [Phone client](LoOper/phone_client/README.md) · [Technical deep dive](LoOper/README.MD).
 
 ---
 

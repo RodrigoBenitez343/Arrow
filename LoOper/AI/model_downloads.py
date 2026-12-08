@@ -57,22 +57,15 @@ class ModelState:
 
 
 def _resolve_models_dir() -> str:
-    """Resolve the AI/models/ directory, handling frozen builds.
+    """The AI/models directory, from the ONE resolver (AI.config_loader).
 
-    Returns the primary directory path (may not exist yet).
+    Kept as a thin alias: this module used to duplicate the frozen-path logic
+    and drifted from every other reader, which is how models ended up in
+    _internal while the app looked beside arrow.exe.
     """
-    if getattr(sys, "frozen", False):
-        exe_dir = os.path.dirname(sys.executable)
-        primary = os.path.join(exe_dir, "AI", "models")
-        if os.path.isdir(primary):
-            return primary
-        internal = os.path.join(exe_dir, "_internal", "AI", "models")
-        if os.path.isdir(internal):
-            return internal
-        return primary
-    # Source mode: this file is at LoOper/AI/model_downloads.py,
-    # so models are in the sibling 'models' directory.
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
+    from AI.config_loader import get_models_dir
+
+    return get_models_dir()
 
 
 def _resolve_model_path(relative_path: str) -> str:
@@ -142,19 +135,26 @@ def _dest_root(root: str) -> str:
 #   extract_subpath : (archives) only this subpath's CONTENTS are flattened
 #                     into extract_to
 # `url == ""` means verify-only (no known direct URL).
+#
+# Nothing here is fetched in a normal install: every asset in this manifest is
+# bundled by build_pipeline/LoOperApp.spec (models) or build_msi.ps1 (engine,
+# browser, voices, OCR).  The URLs stay as provenance / manual-provisioning
+# documentation, and the download path only opens with the env switch below -
+# Air-gapped sites must never see the app reach for a third-party server.
+ALLOW_DOWNLOADS = os.environ.get("ARROW_ALLOW_ASSET_DOWNLOADS", "") == "1"
 
 
 MODELS: List[dict] = [
     {
-        "model_id": "smollm3",
-        "display_name": "SmolLM3-3B (chain router)",
+        "model_id": "arrow_native",
+        "display_name": "Arrow Native BitNet-b1.58-2B-4T (i2_s)",
         "root": "models",
-        "save_path": "SmolLM3-Q4_K_M.gguf",
+        "save_path": os.path.join("BitNet-b1.58-2B-4T", "ggml-model-i2_s.gguf"),
         "url": (
-            "https://huggingface.co/ggml-org/SmolLM3-3B-GGUF"
-            "/resolve/4965cb60b150737b68a0408c36aeefb65078f894/SmolLM3-Q4_K_M.gguf"
+            "https://huggingface.co/microsoft/BitNet-b1.58-2B-4T-gguf"
+            "/resolve/a1f2f1c765812aa8af3f6eda4a313707064bba15/ggml-model-i2_s.gguf"
         ),
-        "size_hint_mb": 1900,
+        "size_hint_mb": 1190,
     },
     {
         "model_id": "lfm_vision",
@@ -684,6 +684,12 @@ def _download_asset(state: ModelState, progress_cb) -> None:
 
     progress_cb(downloaded_bytes, total_bytes) is called during transfer.
     """
+    if not ALLOW_DOWNLOADS:
+        raise RuntimeError(
+            "runtime asset downloads are disabled: every asset ships inside "
+            "the installer. Set ARROW_ALLOW_ASSET_DOWNLOADS=1 to re-enable."
+        )
+
     import requests
 
     url = state.url
@@ -711,7 +717,10 @@ def _download_asset(state: ModelState, progress_cb) -> None:
                 progress_cb(done, total or 1)
 
         if state.kind == "file":
-            os.replace(archive, state.save_path)
+            # os.replace (MoveFileEx) fails when the temp dir and the models dir
+            # live on different volumes (WinError 17); shutil.move copies + deletes
+            # across drives.
+            shutil.move(archive, state.save_path)
             return
 
         extract_root = os.path.join(tmp_dir, "unpacked")
@@ -797,6 +806,17 @@ def run_provisioning(block: bool = True) -> bool:
         logger.info("Provisioning: all %d assets already present",
                     len(tracker._models))
         return True
+    if not ALLOW_DOWNLOADS:
+        # Offline build: report, never fetch.  A missing asset means the
+        # installer payload is incomplete - reinstall it.
+        logger.warning(
+            "Provisioning: %d asset(s) missing and downloads are disabled "
+            "(offline build) - reinstall, or set ARROW_ALLOW_ASSET_DOWNLOADS=1",
+            len(missing),
+        )
+        for _mid, _name, _path in missing:
+            logger.warning("Provisioning: missing %s (%s)", _name, _path)
+        return False
 
     with _PROVISION_LOCK:
         if _provision_running:

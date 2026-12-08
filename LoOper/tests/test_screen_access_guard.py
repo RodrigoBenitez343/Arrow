@@ -107,10 +107,12 @@ class _FakeDot:
 
 
 def test_the_arrow_turns_its_tip_into_the_direction_of_travel(app):
-    """The head follows the motion instead of sitting in one orientation."""
+    """While the APP drives the pointer, the head follows the motion instead of
+    sitting in one orientation."""
     import NGUI.widgets.agent_dot as ad
 
     dot = ad.AgentDot()
+    dot.set_execute_mode(True)            # the app is walking the pointer
     dot._heading = ad.HEADING_BASE        # as drawn: up-left
     for _ in range(40):                   # ~0.6 s of 60 fps polls
         dot._turn(0, -20)                 # travelling UP the screen
@@ -131,6 +133,7 @@ def test_the_turn_takes_the_short_way_round(app):
     import NGUI.widgets.agent_dot as ad
 
     dot = ad.AgentDot()
+    dot.set_execute_mode(True)
     dot._heading = math.pi * 0.75         # down-left
     dot._turn(-10, -10)                   # travel up-left: 90 degrees away
     moved = abs(dot._heading - math.pi * 0.75)
@@ -144,6 +147,7 @@ def test_a_kink_in_the_path_is_turned_into_an_arc(app):
     import NGUI.widgets.agent_dot as ad
 
     dot = ad.AgentDot()
+    dot.set_execute_mode(True)
     for _ in range(30):
         dot._turn(20, 0)                    # travelling right, settled
     before = dot._heading
@@ -198,6 +202,7 @@ def test_following_the_pointer_turns_the_arrow(app, monkeypatch):
             return QPoint(*point)
 
     dot = ad.AgentDot()
+    dot.set_execute_mode(True)             # the run is walking the pointer
     dot._heading = ad.HEADING_BASE
     dot._last_pos = None
     monkeypatch.setattr(ad, "QCursor", _Cursor)
@@ -207,6 +212,33 @@ def test_following_the_pointer_turns_the_arrow(app, monkeypatch):
     assert dot._heading > ad.HEADING_BASE          # swinging toward UP
     assert (dot.x(), dot.y()) == (200 - int(ad.ARROW_TIP[0]),
                                   270 - int(ad.ARROW_TIP[1]))
+    dot.deleteLater()
+
+
+def test_a_user_driven_pointer_never_turns_the_arrow(app):
+    """The arrow only turns into the travel while the APP drives the pointer.
+
+    Under the user's own hand the head rests in its drawn orientation - a
+    pointer that keeps swinging while someone just uses the app reads as
+    broken.  A heading left over from the last run eases home instead.
+    """
+    import NGUI.widgets.agent_dot as ad
+
+    dot = ad.AgentDot()
+    assert dot._execute_mode is False
+
+    # Still pointed up from a finished run; the user now moves RIGHT.
+    dot._heading = -math.pi / 2
+    for _ in range(60):
+        dot._turn(20, 0)
+
+    assert abs(dot._heading - ad.HEADING_BASE) < 1e-3   # home, not right
+    assert dot._vel == (0.0, 0.0)                       # no travel memory
+
+    # And it stays home however much the user moves.
+    for _ in range(60):
+        dot._turn(0, -20)
+    assert abs(dot._heading - ad.HEADING_BASE) < 1e-3
     dot.deleteLater()
 
 

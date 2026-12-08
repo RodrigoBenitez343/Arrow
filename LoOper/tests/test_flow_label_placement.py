@@ -154,6 +154,28 @@ def test_dragging_a_node_moves_its_note_with_it(qapp):
     assert abs(after.left() - before.left()) < 1.0
 
 
+def test_the_annotations_never_catch_the_mouse(qapp):
+    """Drag-selecting nodes over a box did nothing.
+
+    The canvas starts its selection marquee only when nothing is under the
+    cursor, and it looks with ``scene.items(rect)`` — which asks every item's
+    ``shape()``.  The frame, its label and the node notes must answer empty, or
+    they swallow the drag wherever they are drawn.
+    """
+    from PyQt5.QtCore import QRectF
+
+    canvas, overlay = _draw(
+        {'a': [0, 0, 180, 90], 'b': [260, 0, 180, 90]},
+        [('The chain', ['a', 'b'])])
+
+    _section, frame, label, notes = overlay._boxes[0]
+    assert frame.shape().isEmpty()
+    assert label.shape().isEmpty()
+    assert all(note.shape().isEmpty() for note in notes.values())
+    # ...so a marquee starting anywhere over the box hits nothing at all.
+    assert canvas.scene().items(QRectF(120, 30, 20, 20)) == []
+
+
 def test_a_note_past_the_cap_is_elided_not_spilled(qapp):
     """Text the label cannot hold ends in '…' instead of bleeding over nodes.
 

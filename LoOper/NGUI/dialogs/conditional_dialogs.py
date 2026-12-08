@@ -11,11 +11,16 @@ from .base_dialog import ModernDialog
 from .toggle_switch import ModernToggle
 from .code_node_dialog import CodeAgentThread, _extract_code
 from .engine_options import (
+    ARROW_NATIVE,
+    NATIVE_MODEL,
     engine_from_config,
     engine_id,
     fill_engine_combo,
+    fill_kv_combo,
+    kv_value,
     models_for_engine,
     select_engine,
+    set_kv_value,
     store_model,
 )
 from .llm_dialogs import get_llamacpp_models
@@ -167,7 +172,17 @@ class ConditionItemWidget(QFrame):
 
         elif self.condition_type == "llm":
             preview_label.setText("LLM")
-            engine = self.config.get('engine', 'ollama')
+            # The same resolution the executor uses: a stored engine hint wins,
+            # else the bundled llama.cpp engine (Ollama is one provider now).
+            try:
+                from NGUI.dialogs.engine_options import engine_from_config
+                engine = engine_from_config(
+                    self.config.get('engine', ''),
+                    str(self.config.get('use_llamacpp', '')).lower()
+                    in ('true', '1', 'yes', 'on'),
+                    self.config.get('model', ''))
+            except Exception:
+                engine = self.config.get('engine', '') or 'llamacpp'
             model = self.config.get('model', '')
             prompt = self.config.get('prompt', '')
             prompt_preview = prompt[:80] + '...' if len(prompt) > 80 else prompt
@@ -195,11 +210,8 @@ class AdvancedConditionalDialog(ModernDialog):
         
         self.setModal(True)
         self._auto_fit = False
-        self.resize(800, 700)  # Increased size for better visibility
-        self.setMinimumSize(750, 650)  # Set minimum size to prevent content clipping
-        # Size to restore when Web Mode is switched back off (it shrinks the
-        # dialog while the tall desktop condition groups are hidden).
-        self._pre_web_size = None
+        self.resize(800, 700)  # Starting size; the dialog refits to the condition
+        self.setMinimumSize(750, 650)
         
         # Style logic moved to ModernDialog
         
@@ -234,7 +246,7 @@ class AdvancedConditionalDialog(ModernDialog):
 
     def setup_unified_conditions(self, parent_layout: QVBoxLayout):
         """Setup a unified layout with the supported options (no tabs)."""
-        # Desktop condition groups are hidden while Web Mode is on.
+        # The desktop condition pages (one per type) living in desktop_stack.
         self._desktop_condition_groups = []
 
         # What this check DOES — the orchestrator reads it when the node is
@@ -272,6 +284,34 @@ class AdvancedConditionalDialog(ModernDialog):
                 self.web_mode_toggle.stateChanged.connect(self._on_web_mode_toggled)
             except Exception:
                 pass
+
+        # Desktop type selector: a conditional node carries ONE condition, so
+        # the dialog shows only the selected type - exactly like Web Mode's
+        # web_type_combo + web_stack above.
+        self.desktop_type_row = QWidget()
+        _type_row = QHBoxLayout(self.desktop_type_row)
+        _type_row.setContentsMargins(0, 0, 0, 0)
+        _type_row.setSpacing(8)
+        _type_label = QLabel(_("Condition:"))
+        _type_label.setStyleSheet(f"color: {TEXT_COLOR};")
+        self.desktop_type_combo = QComboBox()
+        self.desktop_type_combo.addItems([
+            _("Code"),
+            _("LLM"),
+            _("Wait for image (presence)"),
+            _("Layout match"),
+            _("OCR text"),
+            _("Sequence loop"),
+        ])
+        _type_row.addWidget(_type_label)
+        _type_row.addWidget(self.desktop_type_combo, 1)
+        parent_layout.addWidget(self.desktop_type_row)
+
+        # Pages are added in _DESKTOP_TYPES order; _ShrinkStack keeps the
+        # dialog at the current page's height instead of the tallest one.
+        self.desktop_stack = _ShrinkStack()
+        parent_layout.addWidget(self.desktop_stack)
+        self.desktop_type_combo.currentIndexChanged.connect(self._on_desktop_type_changed)
 
         # Code condition
         code_group = QGroupBox(_("Code Condition (must set 'result' to True/False for routing)"))
@@ -385,6 +425,15 @@ class AdvancedConditionalDialog(ModernDialog):
         self.code_gen_gguf.setVisible(False)
         gen_row.addWidget(self.code_gen_gguf)
 
+        # KV cache quant for the local engine (same knob as the LLM card)
+        self.code_gen_kv = QComboBox()
+        fill_kv_combo(self.code_gen_kv)
+        self.code_gen_kv.setFixedHeight(26)
+        self.code_gen_kv.setMinimumWidth(110)
+        self.code_gen_kv.setToolTip(
+            _("KV cache quantisation (local llama.cpp engine only)."))
+        gen_row.addWidget(self.code_gen_kv)
+
         # Prompt input
         self.code_gen_prompt = QLineEdit()
         self.code_gen_prompt.setPlaceholderText(_("Describe the conditional code to generate…"))
@@ -402,7 +451,7 @@ class AdvancedConditionalDialog(ModernDialog):
 
         code_layout.addLayout(gen_row)
 
-        parent_layout.addWidget(code_group)
+        self.desktop_stack.addWidget(code_group)
         self._desktop_condition_groups.append(code_group)
 
         # LLM Conditional
@@ -469,6 +518,13 @@ class AdvancedConditionalDialog(ModernDialog):
         self.llm_gguf_model.setVisible(False)
         llm_engine_row.addWidget(self.llm_gguf_model)
 
+        self.llm_kv_combo = QComboBox()
+        fill_kv_combo(self.llm_kv_combo)
+        self.llm_kv_combo.setFixedHeight(26)
+        self.llm_kv_combo.setToolTip(
+            _("KV cache quantisation (cache only, never the model weights)."))
+        llm_engine_row.addWidget(self.llm_kv_combo)
+
         llm_engine_row.addStretch()
         llm_layout.addLayout(llm_engine_row)
 
@@ -524,7 +580,7 @@ class AdvancedConditionalDialog(ModernDialog):
         llm_vision_row.addStretch()
         llm_layout.addLayout(llm_vision_row)
 
-        parent_layout.addWidget(llm_group)
+        self.desktop_stack.addWidget(llm_group)
         self._desktop_condition_groups.append(llm_group)
 
         # Presence triggers
@@ -552,7 +608,7 @@ class AdvancedConditionalDialog(ModernDialog):
         presence_buttons.addStretch()
 
         presence_layout.addLayout(presence_buttons)
-        parent_layout.addWidget(presence_group)
+        self.desktop_stack.addWidget(presence_group)
         self._desktop_condition_groups.append(presence_group)
 
         layout_match_group = QGroupBox(_("Layout Match Conditionals"))
@@ -579,7 +635,7 @@ class AdvancedConditionalDialog(ModernDialog):
         layout_match_buttons.addStretch()
 
         layout_match_layout.addLayout(layout_match_buttons)
-        parent_layout.addWidget(layout_match_group)
+        self.desktop_stack.addWidget(layout_match_group)
         self._desktop_condition_groups.append(layout_match_group)
 
         # OCR triggers
@@ -607,7 +663,7 @@ class AdvancedConditionalDialog(ModernDialog):
         ocr_buttons.addStretch()
 
         ocr_layout.addLayout(ocr_buttons)
-        parent_layout.addWidget(ocr_group)
+        self.desktop_stack.addWidget(ocr_group)
         self._desktop_condition_groups.append(ocr_group)
 
         # Pre-sequence conditional loops
@@ -635,7 +691,7 @@ class AdvancedConditionalDialog(ModernDialog):
         pre_loops_buttons.addStretch()
 
         pre_loops_layout.addLayout(pre_loops_buttons)
-        parent_layout.addWidget(pre_loops_group)
+        self.desktop_stack.addWidget(pre_loops_group)
         self._desktop_condition_groups.append(pre_loops_group)
 
         # Load existing data for the supported options
@@ -644,9 +700,82 @@ class AdvancedConditionalDialog(ModernDialog):
         self.load_pre_conditions()
         self.load_conditional_loops()
         self.load_web_condition()
+        # Open on the type this node already carries (the selector drives the
+        # stack; setCurrentIndex only fires the handler on a change, so sync
+        # the stack explicitly as well).
+        _type_idx = self._desktop_type_index_from_config()
+        self.desktop_type_combo.setCurrentIndex(_type_idx)
+        self._on_desktop_type_changed(_type_idx)
         self._on_web_mode_toggled(
             bool(self.web_mode_toggle.isChecked()) if hasattr(self, 'web_mode_toggle') else False
         )
+
+    # ------------------------------------------------------------------ #
+    #  Desktop condition type
+    # ------------------------------------------------------------------ #
+    _DESKTOP_TYPES = ('code', 'llm', 'presence', 'layout_match', 'ocr', 'loop')
+
+    def _desktop_type_index_from_config(self):
+        """Index of the type block the node currently carries.
+
+        'presence' is the node's own default (ConditionalNode), so an
+        unconfigured node opens on Wait for Image.
+        """
+        cfg = self.current_config or {}
+        if cfg.get('code_condition'):
+            return 0
+        if cfg.get('llm_condition'):
+            return 1
+        if cfg.get('layout_match_conditionals'):
+            return 3
+        if cfg.get('ocr_triggers'):
+            return 4
+        if cfg.get('pre_conditional_loops') or cfg.get('post_conditional_loops'):
+            return 5
+        return 2
+
+    def _selected_desktop_type(self):
+        try:
+            idx = int(self.desktop_type_combo.currentIndex())
+        except Exception:
+            idx = 2
+        if not 0 <= idx < len(self._DESKTOP_TYPES):
+            idx = 2
+        return self._DESKTOP_TYPES[idx]
+
+    def _on_desktop_type_changed(self, index):
+        try:
+            idx = int(index)
+        except Exception:
+            idx = 2
+        try:
+            self.desktop_stack.setCurrentIndex(idx)
+        except Exception:
+            pass
+        # The page's size hint changed: the parent layout caches its own hint
+        # until this invalidates it, or every type keeps the tallest page's
+        # height (see _fit_web_stack for the same dance).
+        try:
+            self.desktop_stack.updateGeometry()
+        except Exception:
+            pass
+        # Picking Code / LLM arms its Enable toggle: get_config reads that
+        # toggle, so a fresh pick would otherwise save nothing.
+        if idx == 0:
+            self._arm_toggle('code_enabled_toggle')
+        elif idx == 1:
+            self._arm_toggle('llm_enabled_toggle')
+        self._refit_dialog()
+
+    def _arm_toggle(self, attr_name):
+        toggle = getattr(self, attr_name, None)
+        if toggle is None:
+            return
+        try:
+            if not toggle.isChecked():
+                toggle.setChecked(True)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ #
     #  Web Mode conditional
@@ -822,6 +951,12 @@ class AdvancedConditionalDialog(ModernDialog):
         engine_row.addWidget(engine_label)
         engine_row.addWidget(self.web_llm_engine_combo)
         engine_row.addWidget(self.web_llm_model_combo, 1)
+        self.web_llm_kv_combo = QComboBox()
+        fill_kv_combo(self.web_llm_kv_combo)
+        self.web_llm_kv_combo.setMinimumWidth(120)
+        self.web_llm_kv_combo.setToolTip(
+            _("KV cache quantisation (cache only, never the model weights)."))
+        engine_row.addWidget(self.web_llm_kv_combo)
         layout.addLayout(engine_row)
 
         self.web_llm_prompt_edit = QTextEdit()
@@ -885,36 +1020,34 @@ class AdvancedConditionalDialog(ModernDialog):
             self.web_group.setVisible(enabled)
         except Exception:
             pass
-        for grp in getattr(self, '_desktop_condition_groups', []):
+        # The stack (not its pages) is hidden: showing a page directly would
+        # overlay the current one, so only the container is toggled.
+        for attr_name in ('desktop_type_row', 'desktop_stack'):
+            widget = getattr(self, attr_name, None)
+            if widget is None:
+                continue
             try:
-                grp.setVisible(not enabled)
+                widget.setVisible(not enabled)
             except Exception:
                 pass
-        # Web mode hides the tall desktop groups, so allow the dialog to shrink
-        # to the compact web form; desktop mode keeps its fixed scrollable
-        # frame and restores the pre-web size when switching back.
+        # Both modes size to the visible content, so switching never leaves a
+        # block of dead space or forces a horizontal scrollbar.
         try:
-            if enabled:
-                if getattr(self, '_pre_web_size', None) is None:
-                    self._pre_web_size = self.size()
-                self._refit_dialog()
-            else:
-                self.setMinimumSize(750, 650)
-                if getattr(self, '_pre_web_size', None) is not None:
-                    self.resize(self._pre_web_size)
-                    self._pre_web_size = None
+            self._refit_dialog()
         except Exception:
             pass
 
     def _refit_dialog(self):
-        """Web mode: size the dialog to the current condition's content.
+        """Size the dialog to the visible condition form.
 
-        The desktop frame stays a fixed 800x700 scroll area; only the compact
-        web form auto-fits, so switching condition types never leaves a block
-        of dead space and never forces a horizontal scrollbar.
+        Both the desktop type stack and the web form show one page at a time,
+        so switching condition types never leaves a block of dead space and
+        never forces a horizontal scrollbar.  During construction nothing is
+        visible yet - showEvent() refits once the dialog is on screen.
         """
         try:
-            if not self.web_group.isVisible():
+            desktop = getattr(self, 'desktop_stack', None)
+            if not (self.web_group.isVisible() or (desktop is not None and desktop.isVisible())):
                 return
             hint = self.content_layout.sizeHint()
             # Chrome = everything around the viewport (title bar, grip, borders).
@@ -942,10 +1075,11 @@ class AdvancedConditionalDialog(ModernDialog):
     def showEvent(self, event):
         super().showEvent(event)
         # _on_web_mode_toggled fires during construction (before show), when
-        # isVisible() is still False, so an already-configured web conditional
-        # would otherwise open full-size.  Re-fit once actually visible.
+        # isVisible() is still False, so a configured conditional would
+        # otherwise open full-size.  Re-fit once actually visible.
         try:
-            if self.web_group.isVisible():
+            desktop = getattr(self, 'desktop_stack', None)
+            if self.web_group.isVisible() or (desktop is not None and desktop.isVisible()):
                 self._refit_dialog()
         except Exception:
             pass
@@ -968,7 +1102,12 @@ class AdvancedConditionalDialog(ModernDialog):
             pass
 
     def _init_web_llm_models(self):
-        use_llamacpp = (self.web_llm_engine_combo.currentText() == "llama.cpp")
+        kind = engine_id(self.web_llm_engine_combo)
+        if kind == ARROW_NATIVE:
+            # Native: the model is implicit — nothing to pick.
+            self.web_llm_model_combo.clear()
+            return
+        use_llamacpp = (kind == "llamacpp")
         cached = getattr(self, '_web_llm_model_cache', None)
         if cached is None:
             try:
@@ -1149,6 +1288,10 @@ class AdvancedConditionalDialog(ModernDialog):
                 self.web_llm_model_combo.setCurrentText(str(cfg.get('llm_model')))
             except Exception:
                 pass
+        try:
+            set_kv_value(self.web_llm_kv_combo, cfg.get('llm_kv_type', ''))
+        except Exception:
+            pass
         if cfg.get('llm_prompt'):
             try:
                 self.web_llm_prompt_edit.setPlainText(str(cfg.get('llm_prompt')))
@@ -1200,6 +1343,7 @@ class AdvancedConditionalDialog(ModernDialog):
             'llm_model': store_model(engine_id(self.web_llm_engine_combo),
                                      self.web_llm_model_combo.currentText()),
             'llm_prompt': self.web_llm_prompt_edit.toPlainText(),
+            'llm_kv_type': kv_value(self.web_llm_kv_combo),
             'llm_timeout': timeout,
             'layout_locator': self.web_layout_locator or '',
             'layout_x': int(self.web_layout_spins['x'].value()),
@@ -1298,6 +1442,10 @@ class AdvancedConditionalDialog(ModernDialog):
                 self.llm_gguf_model.setCurrentText(str(model))
             else:
                 self.llm_ollama_model.setCurrentText(str(model))
+        try:
+            set_kv_value(self.llm_kv_combo, llm_cfg.get('kv_type', ''))
+        except Exception:
+            pass
         # select_engine blocks signals: sync the model-selector visibility.
         self._on_llm_engine_changed(self.llm_engine_combo.currentText())
         # Prompt
@@ -1390,8 +1538,10 @@ class AdvancedConditionalDialog(ModernDialog):
 
     def _on_llm_engine_changed(self, engine):
         """Toggle visibility of model selectors based on engine."""
-        use_llamacpp = (engine == "llama.cpp")
-        self.llm_ollama_model.setVisible(not use_llamacpp)
+        kind = engine_id(self.llm_engine_combo)
+        use_llamacpp = (kind == "llamacpp")
+        native = (kind == ARROW_NATIVE)
+        self.llm_ollama_model.setVisible(not use_llamacpp and not native)
         self.llm_gguf_model.setVisible(use_llamacpp)
 
     # ------------------------------------------------------------------ #
@@ -1433,8 +1583,10 @@ class AdvancedConditionalDialog(ModernDialog):
 
     def _on_code_gen_engine_changed(self, engine):
         """Toggle visibility of model selectors based on engine."""
-        use_llamacpp = (engine == "llama.cpp")
-        self.code_gen_model.setVisible(not use_llamacpp)
+        kind = engine_id(self.code_gen_engine)
+        use_llamacpp = (kind == "llamacpp")
+        native = (kind == ARROW_NATIVE)
+        self.code_gen_model.setVisible(not use_llamacpp and not native)
         self.code_gen_gguf.setVisible(use_llamacpp)
 
     def _on_code_generate(self):
@@ -1444,15 +1596,19 @@ class AdvancedConditionalDialog(ModernDialog):
             return
 
         _gen_engine = engine_id(self.code_gen_engine)
-        use_llamacpp = _gen_engine == "llamacpp"
-        model = (self.code_gen_gguf.currentText() if use_llamacpp
-                 else store_model(_gen_engine, self.code_gen_model.currentText()))
+        use_llamacpp = _gen_engine in ("llamacpp", ARROW_NATIVE)
+        if _gen_engine == ARROW_NATIVE:
+            model = NATIVE_MODEL
+        else:
+            model = (self.code_gen_gguf.currentText() if use_llamacpp
+                     else store_model(_gen_engine, self.code_gen_model.currentText()))
 
         self.code_gen_btn.setEnabled(False)
         self.code_gen_btn.setText(_("..."))
 
         self._gen_thread = CodeAgentThread(
             prompt, model, use_llamacpp=use_llamacpp,
+            kv_type=kv_value(self.code_gen_kv),
             system=self.CODING_SYSTEM_CONDITIONAL
         )
         self._gen_thread.finished.connect(self._on_code_gen_response)
@@ -1854,8 +2010,22 @@ class AdvancedConditionalDialog(ModernDialog):
         for loop_config in pre_loops:
             self.create_list_item(self.pre_loops_list, loop_config, "loop")
     
+    @staticmethod
+    def _list_configs(list_widget):
+        """The config dicts stored on a trigger list's items."""
+        items = []
+        for i in range(list_widget.count()):
+            items.append(list_widget.item(i).data(32))
+        return items
+
     def get_config(self):
-        """Get the complete configuration from the dialog"""
+        """Get the configuration from the dialog.
+
+        A conditional node carries ONE condition, so only the selected type's
+        block is emitted - the same contract as Web Mode.  Emitting the hidden
+        blocks too would let a type the author switched away from win the
+        node's apply order (see node_operations_modules/conditional.py).
+        """
         config = {}
 
         # Human-readable: what this check does (orchestrator routing context).
@@ -1864,73 +2034,73 @@ class AdvancedConditionalDialog(ModernDialog):
         except Exception:
             pass
 
-        try:
-            code_enabled = bool(self.code_enabled_toggle.isChecked()) if hasattr(self, 'code_enabled_toggle') else False
-        except Exception:
-            code_enabled = False
-        if code_enabled:
-            code_text = self.code_edit.toPlainText() if hasattr(self, 'code_edit') else ''
-            config['code_condition'] = {
-                'code': str(code_text),
-                'timeout': float(self.code_timeout_spin.value()) if hasattr(self, 'code_timeout_spin') else 5.0
-            }
-        
-        # LLM conditional
-        try:
-            llm_enabled = bool(self.llm_enabled_toggle.isChecked()) if hasattr(self, 'llm_enabled_toggle') else False
-        except Exception:
-            llm_enabled = False
-        if llm_enabled:
-            llm_prompt_text = self.llm_prompt_edit.toPlainText() if hasattr(self, 'llm_prompt_edit') else ''
-            _llm_engine = engine_id(self.llm_engine_combo) if hasattr(self, 'llm_engine_combo') else 'llamacpp'
-            use_llamacpp = _llm_engine == "llamacpp"
-            llm_model = (self.llm_gguf_model.currentText() if use_llamacpp else self.llm_ollama_model.currentText()) if hasattr(self, 'llm_gguf_model') else ''
-            config['llm_condition'] = {
-                'engine': _llm_engine,
-                'model': str(store_model(_llm_engine, llm_model)),
-                'prompt': str(llm_prompt_text),
-                'timeout': float(self.llm_timeout_spin.value()) if hasattr(self, 'llm_timeout_spin') else 10.0,
-                'use_vision': bool(self.llm_use_vision_toggle.isChecked()) if hasattr(self, 'llm_use_vision_toggle') else False
-            }
-        
-        # Presence triggers
-        presence_triggers = []
-        for i in range(self.presence_triggers_list.count()):
-            item = self.presence_triggers_list.item(i)
-            presence_triggers.append(item.data(32))
-        if presence_triggers:
-            config['presence_triggers'] = presence_triggers
-        
-        # OCR triggers
-        ocr_triggers = []
-        for i in range(self.ocr_triggers_list.count()):
-            item = self.ocr_triggers_list.item(i)
-            ocr_triggers.append(item.data(32))
-        if ocr_triggers:
-            config['ocr_triggers'] = ocr_triggers
-
-        layout_match_conditionals = []
-        for i in range(self.layout_match_list.count()):
-            item = self.layout_match_list.item(i)
-            layout_match_conditionals.append(item.data(32))
-        if layout_match_conditionals:
-            config['layout_match_conditionals'] = layout_match_conditionals
-        
-        # Pre-conditional loops
-        pre_loops = []
-        for i in range(self.pre_loops_list.count()):
-            item = self.pre_loops_list.item(i)
-            pre_loops.append(item.data(32))
-        if pre_loops:
-            config['pre_conditional_loops'] = pre_loops
-
         # Web-mode condition: when the toggle is on, this drives routing and the
-        # desktop groups above are ignored by the runtime (_is_web_conditional).
+        # desktop blocks are ignored by the runtime (_is_web_conditional).
         try:
             web_enabled = bool(self.web_mode_toggle.isChecked()) if hasattr(self, 'web_mode_toggle') else False
         except Exception:
             web_enabled = False
         if web_enabled:
             config['web_condition'] = self._web_condition_config()
+            return config
+
+        condition_type = self._selected_desktop_type()
+
+        if condition_type == 'code':
+            try:
+                code_enabled = bool(self.code_enabled_toggle.isChecked()) if hasattr(self, 'code_enabled_toggle') else False
+            except Exception:
+                code_enabled = False
+            if code_enabled:
+                code_text = self.code_edit.toPlainText() if hasattr(self, 'code_edit') else ''
+                config['code_condition'] = {
+                    'code': str(code_text),
+                    'timeout': float(self.code_timeout_spin.value()) if hasattr(self, 'code_timeout_spin') else 5.0
+                }
+            return config
+
+        if condition_type == 'llm':
+            try:
+                llm_enabled = bool(self.llm_enabled_toggle.isChecked()) if hasattr(self, 'llm_enabled_toggle') else False
+            except Exception:
+                llm_enabled = False
+            if llm_enabled:
+                llm_prompt_text = self.llm_prompt_edit.toPlainText() if hasattr(self, 'llm_prompt_edit') else ''
+                _llm_engine = engine_id(self.llm_engine_combo) if hasattr(self, 'llm_engine_combo') else 'llamacpp'
+                use_llamacpp = _llm_engine == "llamacpp"
+                llm_model = (self.llm_gguf_model.currentText() if use_llamacpp else self.llm_ollama_model.currentText()) if hasattr(self, 'llm_gguf_model') else ''
+                config['llm_condition'] = {
+                    'engine': _llm_engine,
+                    'model': str(store_model(_llm_engine, llm_model)),
+                    'prompt': str(llm_prompt_text),
+                    'timeout': float(self.llm_timeout_spin.value()) if hasattr(self, 'llm_timeout_spin') else 10.0,
+                    'use_vision': bool(self.llm_use_vision_toggle.isChecked()) if hasattr(self, 'llm_use_vision_toggle') else False,
+                    'kv_type': kv_value(self.llm_kv_combo) if hasattr(self, 'llm_kv_combo') else ''
+                }
+            return config
+
+        if condition_type == 'presence':
+            presence_triggers = self._list_configs(self.presence_triggers_list)
+            if presence_triggers:
+                config['presence_triggers'] = presence_triggers
+            return config
+
+        if condition_type == 'layout_match':
+            layout_match_conditionals = self._list_configs(self.layout_match_list)
+            if layout_match_conditionals:
+                config['layout_match_conditionals'] = layout_match_conditionals
+            return config
+
+        if condition_type == 'ocr':
+            ocr_triggers = self._list_configs(self.ocr_triggers_list)
+            if ocr_triggers:
+                config['ocr_triggers'] = ocr_triggers
+            return config
+
+        if condition_type == 'loop':
+            pre_loops = self._list_configs(self.pre_loops_list)
+            if pre_loops:
+                config['pre_conditional_loops'] = pre_loops
+            return config
 
         return config

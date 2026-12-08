@@ -513,6 +513,7 @@ def fit_context_to_ram(
     safety_ratio: float = 0.8,
     reserved_bytes: int = 768 * 1024 * 1024,
     moe_resident_ratio: float = 0.2,
+    bytes_per_elem: float = 2.0,
 ) -> Tuple[int, bool]:
     """Cap a model's native context to what fits in available RAM.
 
@@ -532,6 +533,11 @@ def fit_context_to_ram(
     the free RAM alone.  A constrained machine therefore gets the largest
     window it can host instead of a fixed 1024-token floor.
 
+    ``bytes_per_elem`` rescales the per-token cost for a quantised KV cache
+    (f16 = 2.0 is the default; q8_0 = 1.0, q4_0 = 0.56, ...) so callers can
+    ask "how many tokens fit at this cache type" without duplicating the
+    budget logic.
+
     Returns ``(effective_ctx, capped)``.  ``capped`` is False when the
     native context fits (or when the estimate cannot be computed — the
     caller then keeps the native value).
@@ -547,7 +553,7 @@ def fit_context_to_ram(
     model_bytes = (
         os.path.getsize(model_path) if model_path and os.path.isfile(model_path) else 0
     )
-    per_token = estimate_kv_cache_bytes(1, kv)
+    per_token = estimate_kv_cache_bytes(1, kv) * (bytes_per_elem / 2.0)
     if per_token <= 0:
         return native_ctx, False
 

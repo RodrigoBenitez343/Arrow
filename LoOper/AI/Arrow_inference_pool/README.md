@@ -1,5 +1,17 @@
 # Arrow Compute Node
 
+> **Status (Phase 1).** This tree is unhidden and stays the reference design for
+> the pool's data plane, but the transport/control plane now lives in
+> `LoOper/release_peer/lib/pool.js`: peers say hello, acknowledge, register,
+> ping for RTT and announce capacity (cores, RAM, GPU, models) over the
+> hyperswarm socket the release peer already holds. `src/pool/node.js` and
+> `src/pool/transport.js` (raw WebSocket + sodium-signed records) are
+> superseded on the wire. `src/pool/protocol.js`, `engine.js`, `scheduler.js`,
+> `backend.js`, `task.js` and `coordinator.js` are untouched and are what the
+> next phase ports onto that channel, in the same `{t: ...}` envelope. The
+> express server below still runs for local experiments; the app does not
+> launch it.
+
 A standalone **peer-to-peer compute-sharing node for inference**. Peers contribute
 idle compute; an inference request is **decomposed** into atomic directives,
 **assigned** to nearby peers, **self-divided** and delegated when a peer cannot

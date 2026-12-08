@@ -124,9 +124,9 @@ def _recording_name(data, fallback):
         if flat.lower() in {s.lower() for s in stems if s}:
             return ''
     else:
-        text = os.path.splitext(os.path.basename(fallback))[0].replace('_', ' ')
-        if not text.strip():
-            return ''
+        # No recorded name at all: the FILE NAME is identity, not behaviour —
+        # it said `the recording calls itself "2"` for every unnamed recording.
+        return ''
     return text
 
 
@@ -271,21 +271,6 @@ def _phrases_text(actions):
     return text
 
 
-def _windows(actions):
-    """The desktop windows the recording worked in (a recording is per app)."""
-    titles = []
-    for action in actions or ():
-        if not isinstance(action, dict):
-            continue
-        title = str(_maybe_dict(action.get('app_context')).get('title')
-                    or '').strip()
-        if title and title not in titles:
-            titles.append(_squash(title, 40))
-            if len(titles) >= 3:
-                break
-    return titles
-
-
 def _summary_for_recording(path, data, what):
     """One line for a recording, ACTIONS FIRST.
 
@@ -313,9 +298,10 @@ def _summary_for_recording(path, data, what):
                                    or _maybe_dict(action.get('locator')).get('href')))
     if host and host not in action_hosts:
         parts.append('on ' + host)
-    windows = _windows(actions)
-    if windows and 'desktop' in what:
-        parts.append('in %s' % ', '.join('"%s"' % title for title in windows))
+    # The focused app (``app_context``) is NOT described: a desktop recording
+    # inherits it per action, so a multi-step one listed the windows it passed
+    # through and the descriptor talked about apps instead of actions.  The
+    # recording still carries it — replay verifies and focuses that app.
     if name and name != head:
         parts.append('the recording calls itself "%s"' % name[:200])
     return ' — '.join(parts)
@@ -452,7 +438,9 @@ def describe(node_type, properties, roots=None):
     ``text`` is what the node actually replays or runs; ``problem`` is a fact
     the wiring cannot show — the file is missing, unreadable, or empty — so a
     lone node is never described as "nothing happens" when the truth is "the
-    recording could not be read".
+    recording could not be read".  ``actions`` is how many the recording holds
+    (0 for a node with no artifact): a step's intent may be as long as it has
+    actions, no longer.
     """
     props = properties or {}
     ntype = str(node_type or '').strip().lower()
@@ -480,7 +468,8 @@ def describe(node_type, properties, roots=None):
         if not problem and not (data.get('actions') or []):
             problem = ('replays %r, which holds no actions'
                        % os.path.basename(path))
-        return {'text': text, 'problem': problem}
+        return {'text': text, 'problem': problem,
+                'actions': len(data.get('actions') or [])}
 
     if ntype == 'sequence':
         name = str(props.get('sequence_file') or '').strip()
@@ -500,7 +489,8 @@ def describe(node_type, properties, roots=None):
         problem = ('' if (data.get('actions') or []) else
                    'replays %r, which holds no actions'
                    % os.path.basename(path))
-        return {'text': text, 'problem': problem}
+        return {'text': text, 'problem': problem,
+                'actions': len(data.get('actions') or [])}
 
     if ntype == 'chain_import':
         what, derived, problem = chain_behavior(props, roots)

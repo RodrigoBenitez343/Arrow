@@ -326,8 +326,13 @@ class NodeMixin(object):
 
     def _on_engine_changed(self, engine):
         """Show the right model list for the selected engine."""
-        use_llamacpp = (engine == 'llama.cpp')
+        from NGUI.dialogs.engine_options import ARROW_NATIVE, engine_id
+        kind = engine_id(self._engine_combo)
+        use_llamacpp = (kind == 'llamacpp')
+        native = (kind == ARROW_NATIVE)
         self._apply_engine_visibility()
+        if native:
+            return
         if use_llamacpp:
             current = self._gguf_combo.currentText()
             self._init_models()
@@ -355,9 +360,13 @@ class NodeMixin(object):
     def _apply_engine_visibility(self):
         # Labels are gone (tooltips replace them); the two model pickers swap
         # in the same slot and the refresh button only applies to Ollama.
-        use_llamacpp = (self._engine_combo.currentText() == 'llama.cpp')
-        self._model_combo.setVisible(not use_llamacpp)
-        self._refresh_btn.setVisible(not use_llamacpp)
+        # Arrow Native has no model picker (the engine carries its model).
+        from NGUI.dialogs.engine_options import ARROW_NATIVE, engine_id
+        engine = engine_id(self._engine_combo)
+        use_llamacpp = (engine == 'llamacpp')
+        native = (engine == ARROW_NATIVE)
+        self._model_combo.setVisible(not use_llamacpp and not native)
+        self._refresh_btn.setVisible(not use_llamacpp and not native)
         self._gguf_combo.setVisible(use_llamacpp)
 
     def _refresh_models(self):
@@ -393,14 +402,15 @@ class NodeMixin(object):
         """(model, use_llamacpp) — a provider engine prefixes the model so
         the gateway routes it to the provider."""
         try:
-            from NGUI.dialogs.engine_options import engine_id, store_model
+            from NGUI.dialogs.engine_options import (
+                ARROW_NATIVE, NATIVE_MODEL, engine_id, store_model)
             engine = engine_id(self._engine_combo)
         except Exception:
-            engine = ('llamacpp'
-                      if self._engine_combo.currentText() == 'llama.cpp'
-                      else 'ollama')
+            engine = 'llamacpp'
         if engine == 'llamacpp':
             return self._gguf_combo.currentText(), True
+        if engine == ARROW_NATIVE:
+            return NATIVE_MODEL, True
         try:
             return store_model(engine, self._model_combo.currentText()), False
         except Exception:
@@ -509,13 +519,12 @@ class NodeMixin(object):
         try:
             code = self._main_code
             try:
-                from NGUI.dialogs.engine_options import engine_id, store_model
+                from NGUI.dialogs.engine_options import (
+                    ARROW_NATIVE, engine_id, store_model)
                 _engine = engine_id(self._engine_combo)
             except Exception:
-                _engine = ('llamacpp'
-                           if self._engine_combo.currentText() == 'llama.cpp'
-                           else 'ollama')
-            use_llamacpp = _engine == 'llamacpp'
+                _engine = 'llamacpp'
+            use_llamacpp = _engine in ('llamacpp', ARROW_NATIVE)
             self._node.set_property('code', code)
             self._node.set_property('code_language',
                                     code_language(self._config))

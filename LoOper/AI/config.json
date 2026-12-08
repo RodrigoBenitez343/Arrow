@@ -1,13 +1,14 @@
 {
   "LLAMA_CPP": {
     "enabled": true,
-    "model_path": "D:\\LoOperV2\\LoOper\\AI\\models\\SmolLM3-Q4_K_M.gguf",
+    "model_path": "BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf",
     "embedding_model_path": "embeddinggemma-300M-Q8_0.gguf",
     "gpu_layers": 0,
     "threads": -1,
     "context_size": 0,
     "batch_size": 2048
   },
+  "LOOPER_LLAMACPP_KV_TYPE": "q4_1",
   "API_PORT": "8000",
   "OLLAMA_HOST": "localhost",
   "OLLAMA_PORT": "11434",

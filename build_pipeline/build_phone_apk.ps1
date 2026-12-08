@@ -63,6 +63,19 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
   Fail "Node.js not found. Install from https://nodejs.org/ and retry."
 }
 # JDK 17 - env, else a vendor dir, else java on PATH.
+# The major version is checked below: AGP 8.6 cannot load on a JVM older than
+# 17, and a PATH java of 1.8 only surfaces as "No matching variant of
+# com.android.tools.build:gradle:8.6.0" from deep inside Gradle.
+function Get-JavaMajor([string]$exe) {
+  # java -version writes to stderr; keep that record from tripping the global
+  # ErrorActionPreference=Stop by relaxing it for this one call.
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  $line = (& $exe -version 2>&1 | Select-Object -First 1) -join ""
+  $ErrorActionPreference = $prev
+  if ($line -match 'version "(?:1\.)?(\d+)') { return [int]$Matches[1] }
+  return 0
+}
 $java = $null
 if ($env:JAVA_HOME) { $java = Join-Path $env:JAVA_HOME "bin\java.exe" }
 if (-not $java -or -not (Test-Path $java)) {
@@ -79,6 +92,15 @@ if (-not $java -or -not (Test-Path $java)) {
   if ($javaCmd) { $java = $javaCmd.Source }
 }
 if (-not $java) { Fail "JDK 17 not found. Run Arrow_setup.bat (step 0c) or set JAVA_HOME." }
+$javaMajor = Get-JavaMajor $java
+if ($javaMajor -lt 17) {
+  Fail ("Java found at $java is version $javaMajor - the Android build needs JDK 17+." +
+        " Install Eclipse Temurin 17 (Arrow_setup.bat step 0c) or set JAVA_HOME.")
+}
+# Gradle reads JAVA_HOME (never PATH): pin it to the JDK just validated, so the
+# wrapper cannot silently fall back to the old 1.8 the PATH resolves to.
+$env:JAVA_HOME = Split-Path -Parent (Split-Path -Parent $java)
+Info "Java ${javaMajor}: $java"
 
 # Android SDK - env, else the default per-user location Android Studio creates.
 $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME }

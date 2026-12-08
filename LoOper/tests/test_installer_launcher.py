@@ -15,7 +15,6 @@ edit away from silently shipping an installer that no longer elevates.
 import importlib.util
 import os
 import sys
-import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PIPELINE = os.path.join(ROOT, "build_pipeline")
@@ -69,27 +68,67 @@ def test_release_staging_ships_the_launcher_first(tmp_path, monkeypatch):
     cli = _build_cli()
     monkeypatch.setattr(cli, "PIPELINE", str(tmp_path))
     for name, blob in (("arrow.msi", b"msi"), ("cab1.cab", b"cab"),
-                       ("Arrow_setup.exe", b"exe")):
+                       ("Arrow_setup.exe", b"exe"),
+                       # A model >= 2 GB cannot ride inside a cab; it ships
+                       # loose and install_big_model.ps1 copies it in.
+                       ("llama-3.2-3b-instruct-q8_0.gguf", b"gguf")):
         (tmp_path / name).write_bytes(blob)
     names = [os.path.basename(p) for p in cli._release_files()]
     assert names[0] == "Arrow_setup.exe"
-    assert set(names) == {"Arrow_setup.exe", "arrow.msi", "cab1.cab"}
+    assert set(names) == {"Arrow_setup.exe", "arrow.msi", "cab1.cab",
+                          "llama-3.2-3b-instruct-q8_0.gguf"}
 
 
-def test_updater_prefers_the_launcher_and_keeps_the_msi_fallback(tmp_path):
+def test_a_staged_tree_replaces_install_files_with_robocopy(tmp_path):
+    """An update is the release's files written over the install - nothing runs."""
+    import subprocess
+
     import updater_ui
 
-    def archive(name, entries):
-        path = tmp_path / name
-        with zipfile.ZipFile(path, "w") as zf:
-            for entry in entries:
-                zf.writestr(entry, b"x")
-        return str(path)
+    staged = tmp_path / "stage"
+    (staged / "_internal").mkdir(parents=True)
+    (staged / "arrow.exe").write_bytes(b"new build")
+    (staged / "_internal" / "thing.pyd").write_bytes(b"lib")
+    # What the release drops, in the form the peer writes it: one backslashed
+    # relative path per line, beside the files to write.
+    (staged / "_removed.txt").write_bytes(b"_internal\\dropped.pyd\r\n")
+    dest = tmp_path / "install"
+    (dest / "_internal").mkdir(parents=True)
+    (dest / "arrow.exe").write_bytes(b"old build")
+    (dest / "_internal" / "dropped.pyd").write_bytes(b"gone in this release")
 
-    new_zip = archive("new.zip", ["arrow.msi", "cab1.cab", "Arrow_setup.exe"])
-    picked = updater_ui._extract_setup_zip(new_zip, str(tmp_path / "new"))
-    assert os.path.basename(picked) == "Arrow_setup.exe"
+    # The real swap script, run for real. The two processes it waits for are
+    # named so that neither is running, which is what their exit looks like;
+    # only the relaunch at the end is dropped (a test cannot own a process).
+    text = updater_ui.SWAP_SCRIPT.format(
+        exe="arrow-not-running.exe", updater="ArrowUpdater-not-running.exe",
+        src=str(staged), dest=str(dest))
+    script = tmp_path / "swap.cmd"
+    script.write_text("\r\n".join(line for line in text.splitlines()
+                                    if not line.startswith("start ")), encoding="ascii")
+    done = subprocess.run(["cmd", "/c", str(script)], capture_output=True, timeout=180,
+                          creationflags=0x08000000)
+    assert (dest / "arrow.exe").read_bytes() == b"new build", done.stdout
+    assert (dest / "_internal" / "thing.pyd").read_bytes() == b"lib"
+    # Deleted from the install, and refused by the copy that follows it: a file
+    # the new build does not ship must not survive an update just because
+    # robocopy only ever adds.
+    assert not (dest / "_internal" / "dropped.pyd").exists()
+    # The list itself is an instruction, not a file of the release.
+    assert not (dest / "_removed.txt").exists()
+    assert not (dest / "update-failed.txt").exists()
+    # The swap waits for both processes that lock the files, then restarts.
+    script_static = text.lower()
+    assert "robocopy" in script_static
+    assert "arrowupdater-not-running.exe" in script_static
+    assert 'start ""' in script_static
 
-    old_zip = archive("old.zip", ["arrow.msi", "cab1.cab"])
-    picked = updater_ui._extract_setup_zip(old_zip, str(tmp_path / "old"))
-    assert os.path.basename(picked) == "arrow.msi"
+
+def test_no_installer_runs_on_update():
+    """msiexec and the elevated launcher belong to FIRST install only."""
+    import updater_ui
+
+    source = open(updater_ui.__file__, encoding="utf-8").read()
+    assert "msiexec" not in source
+    assert "ShellExecuteW" not in source
+    assert "_extract_setup_zip" not in source

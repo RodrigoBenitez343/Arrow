@@ -1,7 +1,14 @@
 <#
 setup_llama_engine.ps1 — host-side llama.cpp engine provisioner.
 
-Runs ON THE TARGET MACHINE (install wizard / first run) — never at build time.
+NOT part of the shipped installer any more: the MSI bundles the fork engine
+(LoOper/AI/bin -> _internal/bin), so an install never builds or downloads an
+engine.  This script is kept for manual/dev rebuilds; its upstream-prebuilt
+fallback produced a llama.cpp 0.9.0-dev build whose llama-mtmd-cli exits 1 with
+an empty error on LocateAnything-3B (grounding path dead), and Test-EngineAt
+only checked llama-server --version, so that break was silent.
+
+Runs ON THE TARGET MACHINE — never at build time.
 It DETECTS the host, ensures the C++ toolchain (CMake + VS Build Tools) when a
 local build is required, compiles the vendored llama.cpp fork FOR THIS HOST,
 and stages the engine beside the app.  Nothing ISA-specific is baked at build

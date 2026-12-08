@@ -1,10 +1,12 @@
 """builder_panel.py — the chain analyst docked beside the canvas.
 
-The panel is a READ-ONLY assistant for the chain's BEHAVIOUR.  It cannot
-create, edit, wire, delete or record anything; it explains what the chain on
-the canvas does, from the chain's own topology (``player/builder/describe.py``).
+The panel answers questions about the chain's BEHAVIOUR and changes only what
+is SELECTED.  It cannot create, wire two arbitrary nodes, delete or record
+anything; ``edit_node`` writes settings on a selected node and ``wire_nodes``
+connects/disconnects the wire between exactly two selected nodes
+(``player/builder/tools.py``).
 
-Two things it writes, and neither changes what the chain does:
+Two more things it writes, and neither changes what the chain does:
 
 * **content the user hands it** — with a single node selected, the paperclip
   opens a system file dialog and writes the chosen file into the field that
@@ -287,7 +289,7 @@ class BuilderPanel(QWidget):
         title.setStyleSheet(
             f"color: {TEXT_COLOR}; font-weight: 600; font-size: 13px;")
         hlay.addWidget(title)
-        subtitle = QLabel(_("reads the chain"), header)
+        subtitle = QLabel(_("reads and edits the selection"), header)
         subtitle.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
         hlay.addWidget(subtitle)
         hlay.addStretch(1)
@@ -394,11 +396,12 @@ class BuilderPanel(QWidget):
 
         self._append('system', _(
             "Ask what this chain does, how a node behaves, or what a port "
-            "carries. I read the canvas — I never change it. Ask me to box "
-            "the sections or to smoke-test the chain and I draw on the "
-            "canvas: boxes around each part, one ring per step, nothing "
-            "executed. With one node selected, the paperclip loads a file "
-            "into the field that node reads."))
+            "carries. Select a node and ask me to change its settings — I edit "
+            "only what you selected, and the chain file is saved. The header "
+            "buttons box the sections and smoke-test the chain: boxes around "
+            "each part, one ring per step, nothing executed. With one node "
+            "selected, the paperclip loads a file into the field that node "
+            "reads."))
 
     def _settings_label(self, text):
         label = QLabel(text)
@@ -453,6 +456,15 @@ class BuilderPanel(QWidget):
         refresh.clicked.connect(self._refresh_models)
         grid.addWidget(refresh, 1, 2)
 
+        from NGUI.dialogs.engine_options import fill_kv_combo, set_kv_value
+        grid.addWidget(self._settings_label(_("KV cache")), 2, 0)
+        self._kv_combo = QComboBox(row)
+        self._kv_combo.setStyleSheet(combo_style)
+        fill_kv_combo(self._kv_combo)
+        set_kv_value(self._kv_combo, str(cfg.get('kv_type') or ''))
+        self._kv_combo.currentIndexChanged.connect(self._on_kv_changed)
+        grid.addWidget(self._kv_combo, 2, 1, 1, 2)
+
         self._engine_combo.currentIndexChanged.connect(self._on_engine_changed)
         self._model_combo.activated.connect(
             lambda _index: self._on_model_changed(self._model_combo.currentText()))
@@ -485,6 +497,10 @@ class BuilderPanel(QWidget):
         self._model_combo.blockSignals(True)
         self._model_combo.setCurrentText(str(cfg.get('model') or ''))
         self._model_combo.blockSignals(False)
+        from NGUI.dialogs.engine_options import set_kv_value
+        self._kv_combo.blockSignals(True)
+        set_kv_value(self._kv_combo, str(cfg.get('kv_type') or ''))
+        self._kv_combo.blockSignals(False)
 
     def _save_settings(self, values):
         from player.builder import settings as bsettings
@@ -512,6 +528,13 @@ class BuilderPanel(QWidget):
         # The engine decides which provider's models are offered: listing the
         # gateway's whole merged list let an Ollama tag sit under glama.
         self._refill_model_combo()
+
+    def _on_kv_changed(self, _index):
+        """Persist the KV cache quant level for the builder's model call."""
+        from NGUI.dialogs.engine_options import kv_value
+
+        self._guard_settings(lambda: self._save_settings(
+            {'kv_type': kv_value(self._kv_combo)}))
 
     def _on_model_changed(self, text):
         """Persist a model pick, ALWAYS in the form the gateway routes.
@@ -937,8 +960,8 @@ class BuilderPanel(QWidget):
         path = str(getattr(cm, '_current_chain_file', '') or '')
         label = os.path.basename(path) if path else _('unsaved chain')
         self._append('system', _(
-            "New session — %s. I read this chain's canvas and I never change "
-            "it.") % label)
+            "New session — %s. I read this chain's canvas and I change only "
+            "what you select.") % label)
 
     # ------------------------------------------------------ annotations
 
@@ -1188,12 +1211,15 @@ class BuilderPanel(QWidget):
         # A section the model left without a note gets one derived from its own
         # nodes (and it is STORED, so the next reader sees it too): the box
         # prints the note, so a title-only section is a headline with no body.
-        metadata['sections'] = bflow.sections(snapshot, metadata,
-                                              force_notes=force)
+        metadata['sections'] = bflow.sections(snapshot, metadata)
         # The node's OWN description field is where the full sentence lives:
         # every node dialog shows it (ModernDialog.add_description) and the
         # save carries it, so the text sits on the node the user is looking at.
         self._write_descriptions(metadata)
+        # …and the canvas prints that property in preference to the metadata
+        # (``flow.node_texts``), so re-read it: the snapshot above was taken
+        # BEFORE the write and every box kept the old sentence on screen.
+        snapshot = self._snapshot()
         setter = getattr(graph, 'set_flow', None)
         if not callable(setter):
             raise RuntimeError(

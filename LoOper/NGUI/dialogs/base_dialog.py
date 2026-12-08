@@ -90,13 +90,14 @@ class UserGuideDialog(QDialog):
             self.browser.setPlainText(section_text)
 
     def _load_user_guide_markdown(self):
-        project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        # NGUI/dialogs -> LoOper/: the docs/ tree lives inside the package root.
+        project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         guide_path = os.path.join(project_root, "docs", "USER_GUIDE.md")
         try:
             with open(guide_path, "r", encoding="utf-8") as f:
                 return f.read()
         except Exception:
-            return "docs/USER_GUIDE.md not found."
+            return "LoOper/docs/USER_GUIDE.md not found."
 
     def showEvent(self, event):
         super().showEvent(event)

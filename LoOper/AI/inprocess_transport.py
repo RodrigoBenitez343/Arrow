@@ -344,6 +344,12 @@ def _apply_engine_params(engine: Any, kwargs: Dict[str, Any]) -> None:
             continue
         if val != int(getattr(engine, attr, 0)):
             changes[attr] = val
+    # kv_type is a string knob ("" = engine default), not an int.
+    _kv = kwargs.get("kv_type")
+    if _kv is not None:
+        _kv = str(_kv).strip()
+        if _kv != str(getattr(engine, "kv_type", "") or ""):
+            changes["kv_type"] = _kv
     if not changes:
         return
     for attr, val in changes.items():

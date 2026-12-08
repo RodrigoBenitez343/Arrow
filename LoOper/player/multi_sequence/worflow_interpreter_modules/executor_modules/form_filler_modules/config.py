@@ -111,6 +111,9 @@ class FormFillerConfigMixin:
             # Explicit context window (0 = engine auto/RAM-aware).  Naming a
             # value overrides a RAM cap that can otherwise reject every prompt.
             "context_size": _as_int(data.get("context_size"), 0),
+            "kv_type": str(
+                data.get("llamacpp_kv_type") or data.get("kv_type") or ""
+            ).strip(),
             "typing_batch_size": _as_int(data.get("typing_batch_size"), 20),
             "typing_batch_delay": _as_float(data.get("typing_batch_delay"), 0.05),
             # Picked page-scope container (web only): ``""`` = whole document.

@@ -46,11 +46,17 @@ from PyQt5.QtWidgets import (
 from ..constants import TEXT_COLOR
 from ..i18n import _
 from .engine_options import (
+    ARROW_NATIVE,
+    NATIVE_MODEL,
     engine_from_config,
     engine_id,
     fill_engine_combo,
+    fill_kv_combo,
+    kv_fit_text,
+    kv_value,
     models_for_engine,
     select_engine,
+    set_kv_value,
     store_model,
 )
 from .base_dialog import ModernDialog
@@ -70,28 +76,8 @@ from AI.model_cache import get_cached_models, get_model_cache, get_real_cached_m
 def get_llamacpp_models():
     """Scan for GGUF models in the LoOper/AI/models directory"""
     try:
-        from AI.config_loader import get_models_dir
-        models_dir = get_models_dir()
-
-        if not os.path.exists(models_dir):
-            print(f"Warning: Models directory not found: {models_dir}")
-            return []
-
-        gguf_models = []
-        # Walk through the models directory to find .gguf files.  An mmproj
-        # file is a vision PROJECTOR, not a loadable model, so it is not a
-        # choice (the engine rejects it as --model).
-        for root, dirs, files in os.walk(models_dir):
-            for file in files:
-                if file.endswith(".gguf") and "mmproj" not in file.lower():
-                    # Get relative path from models directory
-                    full_path = os.path.join(root, file)
-                    rel_path = os.path.relpath(full_path, models_dir)
-                    # Convert to forward slashes for consistency
-                    rel_path = rel_path.replace("\\", "/")
-                    gguf_models.append(rel_path)
-
-        return sorted(gguf_models)
+        from AI.config_loader import llamacpp_models
+        return llamacpp_models()
     except Exception as e:
         print(f"Warning: Failed to scan llama.cpp models: {e}")
         return []
@@ -236,10 +222,11 @@ class LLMPropertiesDialog(ModernDialog):
         """Handle engine selection change"""
         engine = engine_id(self.engine_combo)
         use_llamacpp = engine == "llamacpp"
+        native = engine == ARROW_NATIVE
 
-        # Show/hide appropriate model dropdowns
-        self.model_combo.setVisible(not use_llamacpp)
-        self.model_label.setVisible(not use_llamacpp)
+        # Show/hide appropriate model dropdowns (native has no model pick).
+        self.model_combo.setVisible(not use_llamacpp and not native)
+        self.model_label.setVisible(not use_llamacpp and not native)
 
         self.llamacpp_model_combo.setVisible(use_llamacpp)
         self.llamacpp_model_label.setVisible(use_llamacpp)
@@ -482,6 +469,13 @@ class LLMPropertiesDialog(ModernDialog):
         model_layout.addWidget(QLabel(_("Engine:")), 0, 0)
         self.engine_combo = QComboBox()
         fill_engine_combo(self.engine_combo)
+        # Migration note, here and not in the code that resolves the engine: a
+        # chain saved without one now runs the bundled llama.cpp engine; pick
+        # Ollama explicitly to use an Ollama server.
+        self.engine_combo.setToolTip(_(
+            "llama.cpp is the default engine. Chains saved before this default "
+            "existed run it too - choose Ollama here to keep using an Ollama "
+            "server."))
         self.engine_combo.currentTextChanged.connect(self.on_engine_changed)
         model_layout.addWidget(self.engine_combo, 0, 1)
 
@@ -608,6 +602,25 @@ class LLMPropertiesDialog(ModernDialog):
         )
         llamacpp_layout.addWidget(self.gpu_layers_spin, 1, 1)
 
+        llamacpp_layout.addWidget(QLabel(_("KV Cache:")), 2, 0)
+        self.kv_type_combo = QComboBox()
+        fill_kv_combo(self.kv_type_combo)
+        self.kv_type_combo.setToolTip(
+            _(
+                "Quantises the KV cache, never the model weights. A smaller "
+                "level fits more context in the same RAM at a small quality "
+                "cost. 'Auto' uses the global default."
+            )
+        )
+        self.kv_type_combo.currentIndexChanged.connect(
+            lambda _i: self._refresh_kv_fit())
+        llamacpp_layout.addWidget(self.kv_type_combo, 2, 1)
+
+        self.kv_fit_label = QLabel("")
+        self.kv_fit_label.setWordWrap(True)
+        self.kv_fit_label.setStyleSheet("color: #888; font-size: 10px;")
+        llamacpp_layout.addWidget(self.kv_fit_label, 3, 0, 1, 2)
+
         llamacpp_help_label = QLabel(
             _(
                 "There is no output token cap: llama.cpp generates up to the "
@@ -620,7 +633,7 @@ class LLMPropertiesDialog(ModernDialog):
         llamacpp_help_label.setStyleSheet(
             "color: #888; font-size: 10px; margin-top: 3px;"
         )
-        llamacpp_layout.addWidget(llamacpp_help_label, 2, 0, 1, 2)
+        llamacpp_layout.addWidget(llamacpp_help_label, 4, 0, 1, 2)
         layout.addWidget(llamacpp_group)
 
         # Async Processing Group
@@ -1137,6 +1150,10 @@ class LLMPropertiesDialog(ModernDialog):
             self.gpu_layers_spin.setValue(
                 int(self.current_config.get("llamacpp_gpu_layers", 0))
             )
+            # Restore the KV cache type ("" = auto / global default).
+            _kv = self.current_config.get("llamacpp_kv_type", "")
+            set_kv_value(self.kv_type_combo, _kv)
+            self._refresh_kv_fit()
             self.output_variable_entry.setText(
                 self.current_config.get("output_variable", "llm_output")
             )
@@ -1346,23 +1363,33 @@ class LLMPropertiesDialog(ModernDialog):
         except Exception:
             pass
 
+    def _refresh_kv_fit(self):
+        """Estimate tokens that fit in RAM at the chosen KV level + model."""
+        model = self.llamacpp_model_combo.currentText().strip()
+        self.kv_fit_label.setText(
+            kv_fit_text(model, kv_value(self.kv_type_combo)))
+
     def get_config(self):
         """Get the LLM configuration from the dialog"""
         # Determine which engine is selected (a provider engine persists as
         # the model's "provider:" prefix — the gateway dispatches on it).
         engine = engine_id(self.engine_combo)
-        use_llamacpp = engine == "llamacpp"
+        use_llamacpp = engine in ("llamacpp", ARROW_NATIVE)
 
         config = {
+            "engine": engine,
             "use_llamacpp": use_llamacpp,
             "model": (store_model(engine, self.model_combo.currentText())
                       if not use_llamacpp else "llamacpp"),
-            "llamacpp_model_path": self.llamacpp_model_combo.currentText()
-            if use_llamacpp
-            else "",
+            "llamacpp_model_path": (
+                NATIVE_MODEL if engine == ARROW_NATIVE
+                else self.llamacpp_model_combo.currentText() if use_llamacpp
+                else ""
+            ),
             "llamacpp_gpu_layers": self.gpu_layers_spin.value(),  # 0 = CPU-first
             "llamacpp_threads": -1,  # -1 = auto-detect
             "llamacpp_context_size": self.context_size_spin.value(),
+            "llamacpp_kv_type": kv_value(self.kv_type_combo),
             "api_url": self.api_url_entry.text() or get_default_api_url(),
             "system_message": self.system_message_edit.toPlainText(),
             "prompt": self.prompt_edit.toPlainText(),

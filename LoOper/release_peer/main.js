@@ -11,6 +11,7 @@
 //   {"id":3,"cmd":"claim","version":"1.2.9"}            (seed what this machine runs)
 //   {"id":4,"cmd":"publish","version":"1.2.0","notes":"...","files":[...]}
 //   {"id":5,"cmd":"status"}
+//   {"id":6,"cmd":"pool","enabled":true,"capacity":{...}}
 //   {"cmd":"quit"}
 //
 // Events (stdout): {"event":"ready",...} once, {"event":"progress",...} during a
@@ -31,6 +32,9 @@ const { compareVersions } = require('./lib/manifest')
 const { Control } = require('./control')
 
 const CHANNEL_FORMAT = 'arrow-channel/1'
+// A replica the peer cannot use is reported by leaving this file in the root:
+// the driver (updater.py) rebuilds the store before the next spawn.
+const STALE_FILE = 'stale-replica.json'
 // How long the updater may sit with no control client before it exits. The app
 // holds its socket for the whole session, so this is a shutdown delay, not an
 // idle timeout; it is short enough that the MSI is not blocked by a leftover
@@ -63,7 +67,14 @@ function parseArgs (argv) {
     // checks is only half an updater.
     autoCheck: null,
     publish: false,
-    writeChannel: false
+    writeChannel: false,
+    // The app tree this machine runs. An update replaces files here and the file
+    // channel serves every byte it holds from here, so it must be the real
+    // install directory whatever the caller does with it.
+    install: null,
+    // `--bootstrap <host:port>` pins discovery to one DHT node instead of the
+    // public list. The test suite runs a local one; the app never sets it.
+    bootstrap: null
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -80,6 +91,8 @@ function parseArgs (argv) {
     else if (arg === '--platform') flags.platform = next()
     else if (arg === '--arch') flags.arch = next()
     else if (arg === '--version') flags.version = next()
+    else if (arg === '--install') flags.install = next()
+    else if (arg === '--bootstrap') flags.bootstrap = next()
     else if (arg === '--listen') flags.listen = Number(next())
     else if (arg === '--control') flags.control = next()
     else if (arg === '--log') flags.log = next()
@@ -103,6 +116,12 @@ function readChannel (file) {
     // No descriptor yet: a first publish creates the channel.
     return {}
   }
+}
+
+// `--bootstrap 127.0.0.1:49737` -> the {host, port} list Hyperswarm expects.
+function bootstrapOf (text) {
+  const [host, port] = String(text).split(':')
+  return [{ host: host || '127.0.0.1', port: Number(port) }]
 }
 
 function writeChannel (file, channel) {
@@ -217,6 +236,8 @@ async function main () {
     // The build this install runs: the catalog it broadcasts and the retention
     // anchor both come from it (see ReleasePeer.catalog / prune).
     version: flags.version || null,
+    installDir: flags.install || '',
+    bootstrap: flags.bootstrap ? bootstrapOf(flags.bootstrap) : null,
     onProgress: (progress) => send(Object.assign({ event: 'progress' }, progress)),
     // Every peer-side decision reaches the parent as one line, so the update
     // dialog can show the funnel live instead of an opaque button.
@@ -273,6 +294,8 @@ async function main () {
       // which version" - read off the connection, not off the drive.
       remotes: peer.remoteSummary(),
       seeding: seedingOf(peer),
+      // Who is in the compute pool and what they announced (Phase 1).
+      pool: peer.poolSnapshot(),
       writable: !!flags.publish,
       joined
     })
@@ -323,10 +346,11 @@ async function main () {
       // channel can be pulled - not only the one the last check offered.
       const info = command.version ? await peer.releaseInfo(String(command.version)) : pending
       if (!info) throw new Error('Nothing to download - run a check that found a newer version first')
-      const files = await peer.download(info, command.dir)
-      // The blocks are local now: trim what is no longer worth seeding.
+      const result = await peer.download(info, command.dir)
+      // Retention is bookkeeping only now - the bytes stay in the install tree.
       const retention = await pruneNow('download')
-      return { id, ok: true, version: info.version, files, dir: command.dir,
+      return { id, ok: true, version: info.version, files: result.files, dir: result.dir,
+        staged: result.staged, moved: result.bytes, removed: result.removed,
         kept: retention.kept, freed: retention.bytes }
     }
 
@@ -358,13 +382,16 @@ async function main () {
 
     if (command.cmd === 'publish') {
       if (!flags.publish) throw new Error('This peer is a reader; start it with --publish to write releases')
-      if (!command.version || !Array.isArray(command.files) || command.files.length === 0) {
-        throw new Error('publish needs a version and at least one file')
+      // `dir` publishes a whole install tree (its files ARE the release);
+      // `files` is for something that is not one, like the phone build.
+      if (!command.version || (!command.dir && (!Array.isArray(command.files) || command.files.length === 0))) {
+        throw new Error('publish needs a version and a directory (or a list of files)')
       }
       const result = await peer.publish({
         version: String(command.version),
         notes: command.notes || '',
-        files: command.files
+        dir: command.dir || '',
+        files: command.files || []
       })
       // The channel is only real once its key is on disk where the next build
       // can ship it, so a first publish records what it created. Later publishes
@@ -373,11 +400,27 @@ async function main () {
       if (!descriptor.driveKey) {
         writeChannel(flags.channel, { app: peer.app, driveKey: result.driveKey, signer: result.signer })
       }
-      // Every publish used to leave the previous release's installer behind;
-      // drop it now that the new one is signed and on the channel.
+      // Manifests are small now, so the only release worth keeping is the newest
+      // plus the build this machine runs.
       const retention = await pruneNow('publish')
-      return { id, ok: true, version: result.version, driveKey: result.driveKey, signer: result.signer, assets: result.assets,
+      return { id, ok: true, version: result.version, driveKey: result.driveKey, signer: result.signer,
+        assets: result.assets, bytes: result.bytes, seeding: result.seeding,
         kept: retention.kept, freed: retention.bytes }
+    }
+
+    if (command.cmd === 'pool') {
+      // Phase 1 of the compute pool: announce what this machine holds (and
+      // whether it announces at all).  Idempotent - the app sends it at
+      // launch and on every toggle change.
+      const snapshot = peer.setPoolConfig({
+        enabled: command.enabled !== false,
+        capacity: command.capacity || null
+      })
+      send({ event: 'heartbeat', peers: peer.connected(), known: peer.knownPeers(),
+        peerIds: peer.peerIds(), remotes: peer.remoteSummary(),
+        seeding: seedingOf(peer), pool: peer.poolSnapshot(),
+        writable: !!flags.publish, joined })
+      return { id, ok: true, pool: snapshot }
     }
 
     if (command.cmd === 'stats') {
@@ -413,6 +456,7 @@ async function main () {
         peerIds: peer.peerIds(),
         remotes: peer.remoteSummary(),
         seeding: seedingOf(peer),
+        pool: peer.poolSnapshot(),
         // A client has to know whether this process is ON the channel: a
         // daemon that answers but joined nothing can never update anybody.
         joined,
@@ -453,6 +497,19 @@ async function main () {
     setTimeout(() => runtime.exit(code || 0), 4000).unref()
   }
 
+  // The store cannot answer again and has to be replaced; replacing it means
+  // deleting a directory this process holds open. So say why, answer the
+  // command, then exit: the driver sees the marker, wipes the store and starts
+  // a fresh peer, instead of every check failing for the rest of the session.
+  function staleExit (err) {
+    try {
+      fs.writeFileSync(path.join(flags.root, STALE_FILE),
+        JSON.stringify({ at: new Date().toISOString(), reason: err.message,
+          version: peer.version }, null, '\t') + '\n')
+    } catch (e) {}
+    setTimeout(() => shutdown(42), 50).unref?.()
+  }
+
   function attachStdin () {
     const stdin = runtime.stdin()
     if (!stdin || typeof stdin.on !== 'function') return false
@@ -483,7 +540,9 @@ async function main () {
             if (answer.quitting) shutdown(0)
           })
           .catch((err) => {
-            send({ id: command.id, ok: false, error: err && err.message ? err.message : String(err) })
+            const message = err && err.message ? err.message : String(err)
+            send({ id: command.id, ok: false, error: message })
+            if (err && err.code === 'ARROW_REPLICA_STALE') staleExit(err)
           })
       }
     })

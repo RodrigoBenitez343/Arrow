@@ -879,8 +879,9 @@ class ConditionalMixin:
             logger.warning("LLM conditional: no prompt configured")
             return False
         
-        llm_engine = str(conditional_node.get('llm_engine') or 'ollama').strip().lower()
+        llm_engine = str(conditional_node.get('llm_engine') or 'llamacpp').strip().lower()
         llm_model = str(conditional_node.get('llm_model') or conditional_node.get('model') or '').strip()
+        llm_kv_type = str(conditional_node.get('llm_kv_type') or '').strip()
         # A provider-prefixed model self-routes: the engine follows the
         # prefix, so the gateway leg (not the local GGUF path) serves it.
         try:
@@ -913,6 +914,20 @@ class ConditionalMixin:
                             "chain LLM node model %s", llm_model,
                         )
                         break
+            except Exception:
+                pass
+        if not llm_model and llm_engine in ('llamacpp', 'llama.cpp', 'llama_cpp'):
+            # The bundled engine ships GGUFs on disk: one of them beats the
+            # node answering False with "no model configured" every time.
+            try:
+                from AI.config_loader import llamacpp_models
+                _bundled = llamacpp_models()
+                if _bundled:
+                    llm_model = _bundled[0]
+                    logger.info(
+                        "LLM conditional: no model configured — using the "
+                        "bundled llama.cpp model %s", llm_model,
+                    )
             except Exception:
                 pass
         if not llm_model:
@@ -1024,7 +1039,7 @@ class ConditionalMixin:
         
         def _runner():
             try:
-                if llm_engine in ('llamacpp', 'llama.cpp', 'llama_cpp'):
+                if llm_engine in ('llamacpp', 'llama.cpp', 'llama_cpp', 'arrow-native'):
                     # Use llama.cpp endpoint via API — no timeout, wait for model
                     # Same path as regular LLM nodes: chat template applied,
                     # truncated generations continued until the model finishes,
@@ -1046,6 +1061,7 @@ class ConditionalMixin:
                         "gpu_layers": 0,
                         "threads": -1,
                         "context_size": 0,
+                        "kv_type": llm_kv_type,
                     }
                     if use_vision and images:
                         payload["images"] = images

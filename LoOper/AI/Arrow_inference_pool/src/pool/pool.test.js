@@ -56,21 +56,11 @@ test('membership: LWW by seq; rejects self and forged', () => {
   assert.strictEqual(new PeerTable().merge(forged), false);
 });
 
-test('scheduler: spreads atoms and prefers nearer peer first', () => {
-  const sched = new Scheduler();
-  const cands = [
-    { peerId: 'near', capacityScore: 1, rtt: 0.01 },
-    { peerId: 'far', capacityScore: 1, rtt: 0.5 },
-  ];
-  const plan = sched.plan(['a', 'b'], cands);
-  assert.strictEqual(plan.length, 2);
-  assert.strictEqual(plan[0][1], 'near');
-});
-
-test('scheduler: empty inputs', () => {
-  const sched = new Scheduler();
-  assert.deepStrictEqual(sched.plan([], [{ peerId: 'p', capacityScore: 1 }]), []);
-  assert.deepStrictEqual(sched.plan(['a'], []), []);
+test('scheduler: SpeedStats learns tokens/s', () => {
+  const { SpeedStats } = require('./scheduler');
+  const s = new SpeedStats();
+  s.observe('a', 'm', 100, 1000); // 100 tok/s -> 100 tokens in 1s
+  assert.strictEqual(s.estimateS('a', 'm', 100), 1);
 });
 
 test('crypto: encrypt/decrypt then shred is irreversible', () => {

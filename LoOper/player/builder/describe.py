@@ -29,7 +29,7 @@ from . import artifacts as _artifacts
 from . import ports as _ports
 from . import runbook as _runbook
 from .errors import BuilderCanvasError
-from .node_templates import LONG_FIELDS
+from .node_templates import LONG_FIELDS, fields_of
 
 #: The digest is clipped (explicitly) at this size; drill-down scopes exist
 #: for anything the clip cuts.
@@ -253,6 +253,31 @@ def _image_label(props):
     if _TRIGGER_NAME.match(name):
         return ''
     return _clip_text(name, 50)
+
+
+#: What the describe pass appends to an intent to name the MECHANISM.  The
+#: panel writes that rendered line back into the node's ``description``
+#: (``builder_panel._write_descriptions``), so it is also how a sentence the
+#: pass produced is told apart from an author's own wording.
+DERIVED_MARKERS = (' — actions: ', ' — runs Python', ' — runs JavaScript')
+
+
+def split_description(description):
+    """``(intent, derived)`` out of a node's ``description`` property.
+
+    ``derived`` is True when the text carries the mechanism this module appends
+    itself, i.e. the sentence came from a describe pass and is NOT an author's
+    wording: it may be written again.  Without this the two readings collided —
+    the pass wrote its line back into the property, the next pass read it as an
+    authored intent and appended the mechanism a second and third time
+    (measured on a real chain: the same sentence three times in one label).
+    """
+    text = ' '.join(str(description or '').split())
+    for marker in DERIVED_MARKERS:
+        cut = text.find(marker)
+        if cut > 0:
+            return text[:cut].rstrip(), True
+    return text, False
 
 
 def _branch_targets(node, snapshot):
@@ -582,8 +607,16 @@ def acting(node, snapshot=None):
             return 'runs its imported chain: %s' % ' → '.join(carried)
         return _problem
     if ntype in ('sequence', 'web_sequence'):
+        # What the recording is FOR comes first when someone wrote it (the
+        # node's ``description`` — the dialog edits it, routing reads it); its
+        # actions follow as the mechanism.  Actions alone say what it performs,
+        # never what it achieves.
+        intent = split_description(_value(node, 'description')[1])[0]
         artifact = _artifacts.describe(ntype, props)
-        return artifact['text'] or artifact['problem']
+        detail = artifact['text']
+        if intent and detail:
+            return '%s — actions: %s' % (_clip_text(intent, 600), detail)
+        return intent or detail or artifact['problem']
     if ntype == 'form_filler':
         _n, instruction = _value(node, 'instruction')
         _n, mode = _value(node, 'mode')
@@ -607,13 +640,22 @@ def acting(node, snapshot=None):
     if ntype == 'code':
         code = props.get('code')
         _n, outs = _value(node, 'output_vars')
+        # An empty JSON list stringifies to "[]", which is not a value it hands
+        # on — it printed `hands on []` on every code node that outputs nothing.
+        if outs.strip(' []') == '':
+            outs = ''
         tail = ('; hands on %s' % _clip_text(outs, 80)) if outs else ''
         runs = ('runs JavaScript in the shared browser'
                 if code_language(props) == 'js' else 'runs Python')
+        # ``description`` is the words about this code (the dialog edits it, the
+        # describe pass's own answer is stored there) — it LEADS, because the
+        # first line of a program names its imports, not what it does.
+        described = split_description(_value(node, 'description')[1])[0]
         if code:
+            if described:
+                return '%s — %s%s' % (_clip_text(described, 600), runs, tail)
             return '%s: %s%s' % (runs, _code_head(code), tail)
         # No code attached: the sentence about the node is all it says.
-        _n, described = _value(node, 'description')
         return ('%s that %s%s' % (runs, _clip_text(described, 130), tail)) \
             if described else ('%s code%s' % (runs, tail))
     if ntype == 'handle':
@@ -995,15 +1037,9 @@ def violations(snapshot, visited=None):
                     problems.append('%s has no wire on its %r branch'
                                     % (_label(node), name))
 
-    # Dead ends (an execution node whose outputs go nowhere).
-    for node in snapshot.exec_nodes():
-        if node.role == 'REPORT':
-            continue
-        outs = [p for p in node.outputs if p.role in _ports.EXEC_ROLES]
-        if outs and not snapshot.exec_out_edges(node.id):
-            problems.append('%s is a dead end: nothing follows its %s'
-                            % (_label(node),
-                               '/'.join(p.name for p in outs)))
+    # A step with nothing wired after it is NOT listed here: that is how every
+    # chain finishes (and how a branch exits early).  Calling it a "dead end"
+    # loaded the descriptor with a fix for the normal termination path.
 
     # Unreachable execution nodes / multiple starts / no report.
     roots = snapshot.roots()
@@ -1246,6 +1282,18 @@ def node_detail(snapshot, ref, limit=DIGEST_LIMIT):
         lines.append('ARTIFACT: ' + _clip_text(artifact['text'], 600))
     if artifact['problem']:
         lines.append('ARTIFACT DEFECT: ' + _clip_text(artifact['problem'], 400))
+    # FIRST, before CONFIG: this is the list ``edit_node`` accepts as its
+    # "values" keys, and the prompt tells the model to read it here.  Only
+    # values already set were printed before, so the model had to GUESS a
+    # field name for any setting still empty — and every guess was refused.
+    # The description is NOT in it: it is the Describe button's sentence, and
+    # offering it here is how "modify the prompt" became "rewrite the
+    # description".
+    settable = [field for field in fields_of(node.type)
+                if field != 'description']
+    if settable:
+        lines.append('SETTABLE (edit_node "values" keys): %s'
+                     % ', '.join(settable))
     if node.properties:
         lines.append('CONFIG:')
         for name in sorted(node.properties):

@@ -45,6 +45,10 @@ class PoolNode {
     return this.table.others();
   }
 
+  models() {
+    return (this.capacity && this.capacity.models) || [];
+  }
+
   setLoad(load) {
     this._load = Math.max(0, Number(load) || 0);
   }
@@ -202,6 +206,10 @@ class PoolNode {
       case MessageType.TASK_ASSIGN:
       case MessageType.TASK_RESULT:
       case MessageType.TASK_CLOSE:
+      case MessageType.TASK_CANCEL:
+      case MessageType.CONTEXT_PUSH:
+      case MessageType.CONTEXT_CLEAR:
+      case MessageType.ERROR:
         if (this._engine) Promise.resolve(this._engine.onMessage(msg)).catch(() => {});
         break;
       default:

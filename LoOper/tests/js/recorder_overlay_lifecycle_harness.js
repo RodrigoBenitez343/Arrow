@@ -39,6 +39,7 @@ function makeNode(tag) {
     attrs: {},
     setAttribute(n, v) { this.attrs[n] = v; },
     getAttribute(n) { return this.attrs[n] != null ? this.attrs[n] : null; },
+    removeChild(child) { child.parentNode = null; child.isConnected = false; return child; },
   };
   return node;
 }
@@ -116,8 +117,9 @@ fire('DOMContentLoaded');
 const afterReady = appended.slice();
 const box = afterReady.find((n) => n.attrs['data-wvp-overlay'] === '1');
 const cheat = afterReady.find((n) => /RECORDING/.test(n.textContent || ''));
-const readyCount = appended.length;  // box + label + cheat sheet
-const readyOk = afterInit === 0 && !!box && !!cheat && readyCount === 3;
+const action = afterReady.find((n) => n.attrs['data-wvp-action'] === '1');
+const readyCount = appended.length;  // box + label + cheat sheet + action bubble
+const readyOk = afterInit === 0 && !!box && !!cheat && !!action && readyCount === 4;
 
 // 3) The page drops the overlay (framework re-render) -> a DOM change rebuilds
 //    it.  Simulate by detaching everything the harness appended.
@@ -129,7 +131,29 @@ htmlEl.appendChild = function (child) {
 };
 observerCallback([], {});
 const rebuilt = appended.filter((n) => n.isConnected);
-const rebuildOk = rebuilt.length === 3;
+const rebuildOk = rebuilt.length === 4;
+
+// Live actions replace the one pointer-side bubble, never append a log.
+windowStub.__wvpRecordActions(['click button "Save"', 'type "*****" into input']);
+const liveAction = appended.find((n) => n.isConnected && n.attrs['data-wvp-action'] === '1');
+const actionOk = !!liveAction && liveAction.style.display === 'block' &&
+  liveAction.textContent === 'RECORDED  type "*****" into input';
+
+// Writing updates immediately, before the 600ms key-buffer flush.
+const field = makeNode('input');
+fire('input', { target: field, inputType: 'insertText', data: 'a', isComposing: false });
+const typingAction = appended.find((n) => n.isConnected && n.attrs['data-wvp-action'] === '1');
+const typingOk = !!typingAction && typingAction.textContent ===
+  'RECORDED  typing 1 char into input';
+
+// Key presses show immediately too; key releases stay out of the bubble.
+const page = makeNode('div');
+fire('keydown', { target: page, key: 'Enter', code: 'Enter', repeat: false });
+const keyAction = appended.find((n) => n.isConnected && n.attrs['data-wvp-action'] === '1');
+fire('keyup', { target: page, key: 'Enter', code: 'Enter', repeat: false });
+const keyActionAfterUp = appended.find((n) => n.isConnected && n.attrs['data-wvp-action'] === '1');
+const keyOk = !!keyAction && keyAction.textContent === 'RECORDED  key Enter' &&
+  keyActionAfterUp.textContent === 'RECORDED  key Enter';
 
 // 4) After stop (flag off) nothing is rebuilt.
 appended.forEach((n) => { n.isConnected = false; });
@@ -138,14 +162,27 @@ flag.value = 'off';
 fire('pointermove', { clientX: 5, clientY: 5 });
 const offOk = appended.length === beforeOff;
 
-const ok = readyOk && rebuildOk && offOk && observerCount >= 1;
+// 5) Saving recreates a bright completion bubble even after overlay teardown.
+windowStub.__wvpRecordingDone('Recording finished - 2 actions saved');
+const done = appended.find((n) => n.isConnected && n.attrs['data-wvp-action'] === '1');
+const doneOk = !!done && done.style.display === 'block' &&
+  done.textContent === 'Recording finished - 2 actions saved' &&
+  done.style.background === '#00e0b8' && done.style.fontWeight === 'bold';
+
+const ok = readyOk && rebuildOk && actionOk && typingOk && keyOk && offOk &&
+  doneOk && observerCount >= 1;
 console.log(JSON.stringify({
   afterInit,
   afterReady: readyCount,
   hasBox: !!box,
   hasCheat: !!cheat,
+  hasAction: !!action,
+  actionOk,
+  typingOk,
+  keyOk,
   rebuildOk,
   offOk,
+  doneOk,
   observers: observerCount,
   ok,
 }));

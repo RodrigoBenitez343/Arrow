@@ -16,7 +16,7 @@ def is_admin():
         return False
 
 def install_rdpwrap():
-    rdpwrap_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "utils", "rdpwrap"))
+    rdpwrap_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "utils", "rdpwrap"))
     install_bat = os.path.join(rdpwrap_dir, "bin", "install.bat")
     update_bat = os.path.join(rdpwrap_dir, "bin", "update.bat")
     rdpwinst_exe = os.path.join(rdpwrap_dir, "bin", "RDPWInst.exe")
@@ -48,7 +48,7 @@ def install_rdpwrap():
             logger.info("Successfully downloaded and extracted RDPWrap binaries.")
         except Exception as e:
             logger.error(f"Failed to download RDPWrap binaries: {e}")
-            logger.error("Please manually download https://github.com/stascorp/rdpwrap/releases/download/v1.6.2/RDPWrap-v1.6.2.zip and extract RDPWInst.exe into d:\\LoOperV2\\utils\\rdpwrap\\bin\\")
+            logger.error("Please manually download https://github.com/stascorp/rdpwrap/releases/download/v1.6.2/RDPWrap-v1.6.2.zip and extract RDPWInst.exe into LoOper\\utils\\rdpwrap\\bin\\")
             return False
             
     logger.info("Installing RDPWrap...")

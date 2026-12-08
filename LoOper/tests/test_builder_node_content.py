@@ -87,7 +87,11 @@ def test_a_recording_named_after_its_file_leads_with_its_action(tmp_path):
     assert text == 'clicks "Next"', text
 
 
-def test_a_desktop_recording_names_the_window_and_the_key_pressed(tmp_path):
+def test_a_desktop_recording_names_its_actions_never_the_focused_app(tmp_path):
+    """The focused app (``app_context``) is per ACTION, so a multi-step
+    recording inherited a window list that pushed the descriptor to talk about
+    apps instead of actions.  Recordings keep it (replay needs it); the
+    sentence does not."""
     from player.builder import artifacts
 
     folder = tmp_path / 'sequences'
@@ -109,10 +113,73 @@ def test_a_desktop_recording_names_the_window_and_the_key_pressed(tmp_path):
     assert 'clicks "File Explorer"' in text, text
     assert 'types "notepad"' in text, text
     assert 'presses enter' in text, text
-    assert 'in "Documents", "Search"' in text, text
+    assert 'Documents' not in text and 'Search' not in text, text
 
 
 # ---------------------------------------------------------------- 2. decisions
+
+def test_a_written_intent_leads_a_desktop_recording_sentence(tmp_path):
+    """A recording's actions say what it PERFORMS.  What it ACHIEVES is the
+    node's own ``description``; when someone wrote it, it leads."""
+    from player.builder import describe, artifacts
+
+    folder = tmp_path / 'sequences'
+    folder.mkdir(exist_ok=True)
+    path = folder / 'tabs.json'
+    path.write_text(json.dumps({'actions': [
+        {'type': 'click', 'element': {'name': 'New tab'}},
+        {'type': 'click', 'element': {'name': 'New tab'}},
+    ]}), encoding='utf-8')
+    node = SimpleNamespace(type='sequence', name='tabs.json', properties={
+        'sequence_file': str(path),
+        'description': 'opens one tab per pending application'})
+
+    text = describe.acting(node)
+
+    assert text.startswith('opens one tab per pending application'), text
+    assert 'actions:' in text and 'clicks "New tab" ×2' in text, text
+    # No authored intent: the actions stand alone, as before.
+    assert artifacts.describe('sequence', {'sequence_file': str(path)})['text'] \
+        .startswith('clicks "New tab" ×2')
+
+
+def test_a_line_the_pass_rendered_is_not_rendered_again(tmp_path):
+    """The describe pass writes its rendered line into the node's
+    ``description``; reading that back as an intent appended the mechanism
+    again, so one label held the same sentence three times."""
+    from player.builder import artifacts, describe
+
+    folder = tmp_path / 'sequences'
+    folder.mkdir(exist_ok=True)
+    path = folder / 'one.json'
+    path.write_text(json.dumps({'actions': [
+        {'type': 'click', 'element': {'name': 'New tab'}}]}), encoding='utf-8')
+    props = {'sequence_file': str(path)}
+    detail = artifacts.describe('sequence', props)['text']
+    node = SimpleNamespace(type='sequence', name='one', properties=dict(
+        props, description='opens a new tab — actions: ' + detail))
+
+    text = describe.acting(node)
+
+    assert text == 'opens a new tab — actions: ' + detail, text
+    assert text.count(' — actions: ') == 1, text
+
+
+def test_a_nameless_recording_does_not_quote_its_file_name(tmp_path):
+    """``metadata.name`` absent used to fall back to the FILE NAME, so every
+    unnamed recording ended with `the recording calls itself "2"`."""
+    from player.builder import artifacts
+
+    folder = tmp_path / 'sequences'
+    folder.mkdir(exist_ok=True)
+    path = folder / '2.json'
+    path.write_text(json.dumps({'actions': [
+        {'type': 'keystroke', 'key': 'enter'}]}), encoding='utf-8')
+
+    text = artifacts.describe('sequence', {'sequence_file': str(path)})['text']
+
+    assert text == 'presses enter', text
+
 
 def test_a_code_check_shows_the_expression_it_evaluates():
     text = say('conditional', condition_type='code',

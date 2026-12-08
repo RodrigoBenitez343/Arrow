@@ -1,6 +1,6 @@
 """The metrics HTML report must render from a log, and survive an empty one.
 
-``benchmarks/report.py`` is what turns ``engine_metrics.jsonl`` into something
+``LoOper/benchmarks/report.py`` is what turns ``engine_metrics.jsonl`` into something
 a human can look at, so it is tested like any other output surface: every
 recorded kind gets a section, the SVG is balanced, and a missing log produces a
 valid page that says why it is empty instead of raising.
@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH = os.path.join(ROOT, "benchmarks")
 if BENCH not in sys.path:
     sys.path.insert(0, BENCH)

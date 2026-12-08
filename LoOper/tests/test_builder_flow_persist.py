@@ -201,20 +201,17 @@ def test_the_stored_description_draws_when_the_chain_opens(qapp):
     GraphViewWidget._show_stored_flow(view)
 
     boxes = view.overlay._boxes
-    # The stored boxes are drawn as stored — no box is invented for the nodes
-    # they leave out (a guessed frame rounds whatever sits in between).
-    assert [section['title'] for section, _frame, _label, _notes in boxes] == [
-        'ask', 'think + check']
-    for section, frame, label, _notes in boxes:
-        assert frame.isVisible(), section['title']
-        assert set(section['nodes']) <= file_ids, section['nodes']
+    # ONE box, and it is the chain: what the file stored as parts is drawn as
+    # the whole — the box says what the chain is FOR, not what each part does.
+    assert len(boxes) == 1, [section['title'] for section, *_ in boxes]
+    section, frame, label, _notes = boxes[0]
+    assert set(section['nodes']) == file_ids
+    assert frame.isVisible()
 
-    # The label PRINTS the note: a title-only section is a headline with no
-    # body.  The height that shows the whole note has to be at least that.
-    for section, _frame, label, _notes in boxes:
-        assert label._note, section['title']
-        assert label.head_height(400.0) > 0.0
-        assert label.preferred_height(400.0) > label.head_height(400.0)
+    # The label PRINTS the note: a title-only box is a headline with no body.
+    # The height that shows the whole note has to be at least that.
+    assert label._note, section['title']
+    assert label.preferred_height(400.0) > label.head_height(400.0)
 
 
 def test_get_flow_translates_the_files_ids_onto_this_sessions_nodes(
@@ -312,9 +309,10 @@ def test_an_undescribed_chain_draws_nothing_and_a_stale_one_still_opens(qapp):
     assert view.overlay._boxes == []
 
 
-def test_one_stale_section_no_longer_hides_the_others(qapp):
-    """The boxes of a partly stale description are still true for the nodes
-    that exist — they are drawn, and only the unknown ref is reported."""
+def test_a_partly_stale_description_still_draws_the_chain(qapp):
+    """A description that names a node this canvas does not have is still true
+    for the chain it describes: the one box is drawn and the stale ref is
+    reported, never silently drawn around."""
     from NGUI.graph_view import GraphViewWidget
 
     graph = _chain_canvas()
@@ -326,8 +324,7 @@ def test_one_stale_section_no_longer_hides_the_others(qapp):
     GraphViewWidget._show_stored_flow(view)
 
     assert [section['title'] for section, _frame, _label, _notes
-            in view.overlay._boxes] == ['ask', 'think + check']
-    assert 'gone' not in [section['title']
-                          for section, _frame, _label, _notes
-                          in view.overlay._boxes]
+            in view.overlay._boxes] == ['The chain']
+    assert set(view.overlay._boxes[0][0]['nodes']) == {
+        node.id for node in graph.all_nodes()}
 

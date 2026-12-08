@@ -65,8 +65,8 @@ class HandleMixin:
 
     def _call_llamacpp_api(self, api_url, model, prompt, system="",
                            images=None, temperature=0.2, max_tokens=256,
-                           context_size=0, log_calls=True, max_rounds=None,
-                           timeout=None):
+                           context_size=0, kv_type="", log_calls=True,
+                           max_rounds=None, timeout=None):
         """Call llama.cpp via the API gateway, matching the LLM node's format exactly.
 
         Uses ``/llamacpp/generate`` with ``prompt`` + ``system`` format (not ``messages``),
@@ -104,6 +104,7 @@ class HandleMixin:
             "gpu_layers": 0,
             "threads": -1,
             "context_size": context_size or 0,
+            "kv_type": kv_type or "",
             # Continuation rounds for a truncated generation: a caller that
             # asks for a short structured reply sends 1; None keeps the
             # engine default.
@@ -1057,28 +1058,28 @@ def _mtmd_cli_path():
     """Find the llama-mtmd-cli executable (used by the API for grounding models)."""
     candidates = []
 
-    # Check from AI/models dir up to utils/llama.cpp/build/...
+    # Check from AI/models dir up to LoOper/utils/llama.cpp/build/...
     try:
         from AI.config_loader import get_models_dir
         md = get_models_dir()
         candidates.append(
             os.path.normpath(
-                os.path.join(md, "..", "..", "..", "utils", "llama.cpp", "build-vulkan", "bin", "Release", "llama-mtmd-cli.exe")
+                os.path.join(md, "..", "..", "utils", "llama.cpp", "build-vulkan", "bin", "Release", "llama-mtmd-cli.exe")
             )
         )
         candidates.append(
             os.path.normpath(
-                os.path.join(md, "..", "..", "..", "utils", "llama.cpp", "build-vulkan", "bin", "llama-mtmd-cli.exe")
+                os.path.join(md, "..", "..", "utils", "llama.cpp", "build-vulkan", "bin", "llama-mtmd-cli.exe")
             )
         )
         candidates.append(
             os.path.normpath(
-                os.path.join(md, "..", "..", "..", "utils", "llama.cpp", "build", "bin", "Release", "llama-mtmd-cli.exe")
+                os.path.join(md, "..", "..", "utils", "llama.cpp", "build", "bin", "Release", "llama-mtmd-cli.exe")
             )
         )
         candidates.append(
             os.path.normpath(
-                os.path.join(md, "..", "..", "..", "utils", "llama.cpp", "build", "bin", "llama-mtmd-cli.exe")
+                os.path.join(md, "..", "..", "utils", "llama.cpp", "build", "bin", "llama-mtmd-cli.exe")
             )
         )
         # Setup stages the engine binaries into LoOper\AI\bin (models_dir/../bin)

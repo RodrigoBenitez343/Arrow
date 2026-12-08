@@ -16,8 +16,8 @@ try:
     pipeline_dir = os.path.abspath(SPECPATH)
 except Exception:
     pipeline_dir = os.getcwd()
-# The spec lives in build_pipeline/; project sources (LoOper/, utils/, .venv)
-# stay at the repo root, one level up.
+# The spec lives in build_pipeline/; app sources (LoOper/ with its own utils/) and
+# the venv stay at the repo root, one level up.
 base_dir = os.path.abspath(os.path.join(pipeline_dir, os.pardir))
 looper_dir = os.path.join(base_dir, 'LoOper')
 ai_dir = os.path.join(looper_dir, 'AI')
@@ -25,16 +25,23 @@ ngui_dir = os.path.join(looper_dir, 'NGUI')
 player_dir = os.path.join(looper_dir, 'player')
 recorder_dir = os.path.join(looper_dir, 'recorder')
 
-for p in (base_dir, looper_dir, ai_dir, ngui_dir, player_dir, recorder_dir):
+for p in (base_dir, looper_dir, ai_dir, ngui_dir, player_dir, recorder_dir, pipeline_dir):
     if p and p not in sys.path:
         sys.path.insert(0, p)
 
-pathex = [looper_dir, ai_dir, ngui_dir, player_dir, recorder_dir,
-         os.path.join(base_dir, 'utils', 'nano-graphrag')]
+# base_dir is in pathex so top-level packages beside LoOper/ resolve during
+# Analysis exactly as they do in a source run (base_dir is on sys.path).
+pathex = [base_dir, looper_dir, ai_dir, ngui_dir, player_dir, recorder_dir,
+         os.path.join(looper_dir, 'utils', 'nano-graphrag')]
 
 hiddenimports = [
     'platform_gate',          # OS gate: Win32 / X11 backend selection
     'platform_gate_atspi',    # Linux element-tree twin of UI Automation
+    # Compute-pool glue (LoOper/pool.py).  Imported lazily from updater.py and
+    # the AI Settings dialog, so it needs an explicit hidden import - otherwise
+    # the frozen app shows a Compute Pool tab that can never measure or
+    # announce anything.
+    'pool',
     'PyQt5',
     'PyQt5.QtCore',
     'PyQt5.QtGui',
@@ -109,6 +116,19 @@ hiddenimports = [
     'vosk',
     'pyaudio',
 ]
+
+# NGUI/dialogs/__init__.py resolves its classes lazily (PEP 562 __getattr__ ->
+# importlib.import_module with a string table), so modulegraph never walks into
+# the dialog modules.  Every `from NGUI.dialogs import X` then lands in
+# warn-LoOperApp.txt as "missing module named NGUI.dialogs.X" and the frozen app
+# dies on the first lookup - importing node_operations_modules.conditional
+# raises "No module named 'NGUI.dialogs.conditional_dialogs'" right after the
+# splash, so no window ever opens.  Pin the modules from the source tree: the
+# package is importable as top-level NGUI at runtime (LoOper/ is on sys.path).
+_dialogs_dir = os.path.join(ngui_dir, 'dialogs')
+for _entry in sorted(os.listdir(_dialogs_dir)) if os.path.isdir(_dialogs_dir) else []:
+    if _entry.endswith('.py') and _entry != '__init__.py':
+        hiddenimports.append('NGUI.dialogs.' + _entry[:-3])
 
 datas = []
 binaries = []
@@ -412,11 +432,60 @@ _add_data(os.path.join(player_dir, 'ocr_worker.py'), os.path.join('LoOper', 'pla
 # The directory ships with a README placeholder; users place .gguf files here.
 _add_data(os.path.join(ai_dir, 'models', 'README.txt'), 'AI/models')
 
-# NOTE: GGUF models are NOT bundled anymore.  They are provisioned on first
-# run by the lazy worker in AI/model_downloads.py (started at app launch and
-# by the MSI via `arrow.exe --install-deps`), which downloads every missing
-# model one at a time into the app's AI/models dir.  This keeps the MSI small
-# and avoids the WiX 2 GB single-file limit entirely.
+# GGUF MODELS ARE BUNDLED.  Air-gapped sites are the design target: the
+# installer is the ONLY delivery channel, so every model the app can load is
+# carried in the payload and AI/model_downloads.py refuses to fetch anything at
+# runtime (its ALLOW_DOWNLOADS gate).
+#
+# Destination note: PyInstaller 6 always nests COLLECT data under _internal, so
+# these land in <dist>/arrow/_internal/AI/models, while EVERY reader resolves
+# <dist>/arrow/AI/models (AI/config_loader.get_models_dir - "beside arrow.exe").
+# build_msi.ps1 folds the _internal tree into AI/models before WiX runs, and
+# AI/config_loader.sync_models_dir() does the same (plus sweeping .gguf files
+# this build does not ship) once at startup, so the app never sees two model
+# folders and never keeps a model an update replaced.  That runtime list lives
+# in AI/config_loader.BUNDLED_MODEL_FILES - keep the two in sync;
+# LoOper/tests/test_models_dir_unify.py fails when they drift.
+#
+# Only ONE quant per model ships; the alternates sitting in the same source
+# folders (laya f16 807 MB, LFM F16/F32/Q4_0 plus their mmprojs ~2.5 GB) are
+# NOT bundled - dead weight.  Every vision model needs its matching mmproj
+# projector too: without it the model cannot be used at all (the grounding
+# path fails with "mmproj projector file is likely missing", handle_ops.py).
+# The chosen quants mirror the code: laya_client._MODEL_DEFAULT/
+# _MODEL_FALLBACKS, gui_check.VISION_MODEL, handle_ops._LOCATE_MODEL, and
+# api.py's mmproj auto-detect (it prefers an mmproj whose quant matches the
+# model name, and falls back to the only candidate in the folder).
+#
+# Cabinet budget: generate_wxs.py starts a new cab every 1800 MB (external
+# cab{N}.cab, EmbedCab="no"), so the cabbed payload (~6.8 GB) lands in ~4
+# cabinets and no single cab approaches the 2 GB ceiling.
+#
+# TWO files are >= 2 GB - Windows Installer refuses them (WIX0263):
+# llama-3.2-3b-instruct-q8_0.gguf (3.2 GB) and LocateAnything-3B-Q8_0.gguf
+# (3.4 GB).  Both are still staged into dist/AI/models here; generate_wxs.py
+# skips them, build_msi.ps1 copies them beside arrow.msi, and
+# install_big_model.ps1 copies them into the install after InstallFinalize.
+# Still fully offline - two loose files next to the .msi, ~13.5 GB installed.
+_bundled_model_files = [
+    'BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf',          # Arrow Native (i2_s)
+    'laya-GGUF/laya_english_ud_q4_k_m.gguf',            # Laya default
+    'laya-GGUF/laya_english_q8_0.gguf',                 # Laya fallback
+    'LFM2.5-VL-450M-GGUF/LFM2.5-VL-450M-Q8_0.gguf',     # vision model
+    'LFM2.5-VL-450M-GGUF/mmproj-LFM2.5-VL-450m-Q8_0.gguf',  # ... + projector
+    'LocateAnything-3B-Q8_0.gguf',                      # grounding model (loose)
+    'mmproj-LocateAnything-3B-BF16.gguf',               # ... + projector
+    'embeddinggemma-300M-Q8_0.gguf',                    # RAG embeddings
+    'llama-3.2-3b-instruct-q8_0.gguf',                  # default chat model (loose)
+]
+for _rel in _bundled_model_files:
+    _src = os.path.join(ai_dir, 'models', *_rel.split('/'))
+    _dest = 'AI/models/' + _rel.rsplit('/', 1)[0] if '/' in _rel else 'AI/models'
+    if os.path.exists(_src):
+        _add_data(_src, _dest)
+        print(f'Bundling model: {_rel} ({os.path.getsize(_src) / 1048576:.0f} MB)')
+    else:
+        print(f'NOTE: model missing, the installer would have no {_rel}: {_src}')
 
 # Bundle the Needle 2 tool-calling engine (windows-x86_64 needle.exe, ~15 MB,
 # Apache-2.0, self-contained — model baked in).  The Code Node Studio uses it
@@ -442,6 +511,37 @@ if os.path.exists(_laya_exe):
 else:
     print('NOTE: LoOper/AI/bin/laya.exe not found — the embedded Laya '
           'engine is unavailable; every Laya consumer uses its LLM fallback')
+
+# Peer auto-update runtime: bare.exe + the release_peer JS tree + the channel
+# descriptor.  Lands at _internal/release_peer/... (bare.exe at
+# release_peer/node_modules/bare-runtime-win32-x64/bin/bare.exe).  1596 files,
+# ~307 MB - well under the MSI 65536-component cap, so it ships as real files
+# (no zip), which bare.exe needs in order to require() its node_modules.
+_release_peer_dir = os.path.join(looper_dir, 'release_peer')
+if os.path.isdir(_release_peer_dir):
+    _add_tree(_release_peer_dir, 'release_peer')
+    print('Bundling release peer runtime from ' + _release_peer_dir)
+else:
+    print('NOTE: LoOper/release_peer not found - peer auto-update disabled in this build')
+
+# Channel identity (driveKey + signer), written by the FIRST publish.  Without
+# it a reader cannot join or trust the channel, so it must ship inside the build.
+_channel_file = os.path.join(base_dir, 'arrow-channel.json')
+if os.path.exists(_channel_file):
+    _add_data(_channel_file, 'release_peer')
+else:
+    print('NOTE: arrow-channel.json not found - build cannot auto-update until '
+          'the first `publish_release.py` run records the channel key')
+
+# The BACKGROUND UPDATER (ArrowUpdater.exe) is NOT bundled here.
+#
+# build_msi.ps1 stages it at dist/ArrowUpdater.exe - beside arrow.exe, where
+# updater.py and the login shortcut look - from the bundled bare.exe, flipped to
+# the GUI subsystem by build_updater.make_silent().  Doing it here as well put a
+# SECOND copy under _internal: 44 MB of dead weight in the cabs, and two files
+# named ArrowUpdater.exe in one install.  A PyInstaller-only build (no MSI) has
+# no such exe and falls back to the bundled bare.exe, which is what updater.py
+# already does.
 
 # Bundle the models found in the local user's .paddleocr directory
 user_home = os.path.expanduser('~')
@@ -515,16 +615,27 @@ if _torch_libiomp and os.path.exists(_torch_libiomp):
 _bin_dir = os.path.join(ai_dir, 'bin')
 if os.path.isdir(_bin_dir):
     for _f in sorted(os.listdir(_bin_dir)):
-        # The llama.cpp ENGINE (llama*, ggml*, mtmd*) is NOT bundled: it is built
-        # ON THE HOST by setup_llama_engine.ps1 at install time, so no CPU
-        # instruction set is baked at build time.  Only ship the non-engine
-        # binaries (e.g. laya.exe) here.
-        if _f.lower().startswith(('llama', 'ggml', 'mtmd')):
-            continue
+        # The llama.cpp ENGINE (llama*, ggml*, mtmd*) IS bundled: the installer
+        # ships the fork build from LoOper/AI/bin/ - the exact engine the source
+        # app runs - so an install never builds or downloads an engine after the
+        # fact.  The EXEs are thin stubs that load *-impl.dll / llama-common.dll
+        # / ggml*.dll from the same directory, so the whole set must land in
+        # _internal/bin together; mixing sets dies with STATUS_ENTRYPOINT_NOT_FOUND.
         _src = os.path.join(_bin_dir, _f)
         if os.path.isfile(_src):
             binaries.append((_src, 'bin'))
-    print(f"Bundled {len([b for b in binaries if b[1] == 'bin'])} files from {_bin_dir} (engine excluded)")
+    print(f"Bundled {len([b for b in binaries if b[1] == 'bin'])} files from {_bin_dir} (engine included)")
+    # The bitnet.cpp fork (Arrow Native) ships in its own subdir so its
+    # llama-server.exe + DLLs never collide with the mtmd-grounders engine
+    # above.  Windows DLL search loads from the exe's own directory, so the
+    # whole set must land in _internal/bin/bitnet together.
+    _bitnet_dir = os.path.join(_bin_dir, 'bitnet')
+    if os.path.isdir(_bitnet_dir):
+        for _f in sorted(os.listdir(_bitnet_dir)):
+            _src = os.path.join(_bitnet_dir, _f)
+            if os.path.isfile(_src):
+                binaries.append((_src, os.path.join('bin', 'bitnet')))
+        print(f"Bundled Arrow Native (bitnet) engine from {_bitnet_dir}")
 else:
     print("NOTE: LoOper/AI/bin/ not found — local inference will require manual install")
 
@@ -647,7 +758,7 @@ for b in binaries:
 binaries = _normalized_binaries
 
 a = Analysis(
-    [os.path.join(base_dir, 'LoOper.py')],
+    [os.path.join(looper_dir, 'app_entry.py')],
     pathex=pathex,
     binaries=binaries,
     datas=datas,

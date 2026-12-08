@@ -69,10 +69,12 @@ build_pipeline/*
 !build_pipeline/*.txt
 .wix/
 *.spec.bak
+# Installer/APK output staging (arrow.msi, cab*.cab, Arrow_setup.exe, bundles)
+/release/
 
 # Native build trees of the vendored C/C++ engines
-utils/llama.cpp/build/
-utils/llama.cpp/build-vulkan/
+LoOper/utils/llama.cpp/build/
+LoOper/utils/llama.cpp/build-vulkan/
 utils/ggmlc/build-win/
 
 # -----------------------------------------------------------------------------
@@ -169,20 +171,20 @@ automation.log*
 *.log.[0-9]*
 
 # -----------------------------------------------------------------------------
-# utils/ — vendored engines & third-party sandboxes
+# utils/ — reference clones (NOT part of the app)
 # -----------------------------------------------------------------------------
-# KEEP only the SOURCE the app / build actually uses:
-#   llama.cpp      local inference engine source (config_loader default
-#                  "utils/llama.cpp"); run_looper.bat builds it locally and its
-#                  outputs (utils/llama.cpp/build*, *.exe/*.dll) are ignored.
-#   nano-graphrag  Graph RAG (added to the PyInstaller pathex)
-#   rdpwrap        RDP sandbox bootstrap (LoOper/setup_rdp_agent.py)
+# Anything the app or the build actually consumes lives in LoOper/utils/ and
+# is committed: llama.cpp (engine source), nano-graphrag (Graph RAG), rdpwrap
+# (RDP sandbox bootstrap).  Their build outputs stay untracked:
+#   LoOper/utils/llama.cpp/build*, *.exe/*.dll
 #
-# Engine/models are NOT committed - run_looper.bat fetches them at setup:
+# Everything under this root-level utils/ is a reference checkout — cloned to
+# borrow code from, never imported by LoOper source or the build pipeline — so
+# none of it is tracked; it only exists on a development machine.
+#
+# Engine/models are NOT committed - Arrow_setup.bat fetches them at setup:
 #   Laya models  -> LoOper/AI/models/laya-GGUF/   (HF: mys/laya-GGUF)
 #   Laya engine  -> LoOper/AI/bin/laya.exe        (ggmlc release zip)
-# Everything below is an unrelated sandbox / upstream mirror / fetched asset
-# and is NOT referenced anywhere in LoOper source or the build pipeline.
 /utils/.cache/
 /utils/harness2/
 /utils/ComoRAG/
@@ -197,6 +199,7 @@ automation.log*
 /utils/playwright-mcp/
 /utils/stop/
 /utils/laya_english_f16.gguf
+/utils/layoutlmv3_layer.py
 /utils/license.bin
 /utils/blockkey/
 /utils/OpenMausBot/
@@ -204,6 +207,12 @@ automation.log*
 /utils/MiroFish/
 /utils/autoresearch/
 /utils/CRAG/
+/utils/BitNet/
+/utils/SwarmblyAI/
+/utils/function-viewer/
+/utils/mini-Jev/
+/utils/ncm/
+/utils/rlm/
 
 
 # -----------------------------------------------------------------------------
@@ -219,8 +228,17 @@ graphify-out/
 # -----------------------------------------------------------------------------
 # Secrets & private artifacts
 # -----------------------------------------------------------------------------
-keygen/private_key.pem
-keygen/validate_license_build.py
+# The whole offline license tree stays private: the validator logic in source is
+# a crack checklist, and keygen only has to exist on the build machine.
+keygen/
+# Publishing steps that build/upload the signed binary.  The rest of
+# build_pipeline/ (spec, MSI generator, hooks, requirements) stays committed so a
+# source checkout can still install and run.
+build_pipeline/upload_to_sourceforge.ps1
+build_pipeline/publish_release.py
+# Distribution channel identity (driveKey + signer) written by the first
+# publish: it belongs to the release machine, not to every source checkout.
+arrow-channel.json
 *license_validator.spec
 .env
 .env.*

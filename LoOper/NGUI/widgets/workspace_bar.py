@@ -120,6 +120,10 @@ class WorkspaceBar(QFrame):
         self._combo = QComboBox(self)
         self._combo.setMinimumHeight(24)
         self._combo.setMinimumWidth(180)
+        # Capped: the combo's own hint grows with the longest workspace name
+        # ("name · agent"), and an oversized picker left no room in the top row
+        # for the dock, the collection sub-dock and the action buttons.
+        self._combo.setMaximumWidth(240)
         self._combo.setStyleSheet(
             'QComboBox { background: rgba(255,255,255,0.04); color: %s;'
             ' border: 1px solid %s; border-radius: 6px; padding: 2px 8px; }'

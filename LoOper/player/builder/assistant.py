@@ -23,7 +23,8 @@ from . import describe as _describe
 from . import flow as _flow
 from . import reasoning as _reasoning
 from . import tools as _tools
-from .errors import BuilderModelError, BuilderProtocolError
+from .errors import (BuilderError, BuilderModelError,
+                     BuilderProtocolError)
 from .trace import emit as _emit
 
 #: A reading turn needs a handful of drill-downs at most.
@@ -96,8 +97,9 @@ _ROLE_HEAD = (
     "with it (replace / append / store / serve / bind).\n"
     "7. Each REPORT: the value the chain actually produces.\n"
     "8. The defects the topology contains: illegal wires, unwired branches, "
-    "dead ends, unreachable steps, missing recordings, typing on the real "
-    "desktop, more than one start.\n"
+    "unreachable steps, missing recordings, typing on the real "
+    "desktop, more than one start. A step with nothing wired after it is NOT a "
+    "defect: that is how a chain (or a branch) finishes.\n"
     "Every node's DOES line under NODE CONTENT is built from its OWN settings — "
     "the value it supplies, the criterion it decides, the instruction it writes "
     "from, the recording it replays, plus its wiring. Answer about a node from "
@@ -142,7 +144,9 @@ _CHANGES = (
     "execution outputs (a check) or the wire carries DATA; otherwise the only "
     "execution pair is picked for you.\n"
     "- Say what you changed in one line. If a tool raised, report its message "
-    "and ask for what it needs (usually a selection) — do not retry blindly."
+    "and ask for what it needs (usually a selection) — do not retry blindly.\n"
+    "- To MODIFY/REWRITE a prompt or system message, store the replacement "
+    "TEXT itself, never a sentence about it; never write `description`."
 )
 
 _ROLE_TAIL = (
@@ -199,10 +203,14 @@ def _self_answer(stored, snapshot, described):
     """
     if described:
         lines = []
-        if stored.get('summary'):
-            lines.append(str(stored['summary']).strip())
-        for section in stored.get('sections') or ():
+        summary = ' '.join(str(stored.get('summary') or '').split())
+        if summary:
+            lines.append(summary)
+        sections = list(stored.get('sections') or ())
+        for section in sections:
             note = ' '.join(str(section.get('note') or '').split())
+            if summary and note and note in summary:
+                continue           # ONE box: its words ARE the summary
             lines.append('- %s%s' % (section.get('title'),
                                      (': ' + note) if note else ''))
         if lines:
@@ -430,7 +438,140 @@ def partial_reply(raw):
     return ''.join(out)
 
 
+#: The change-request card.  A 3B model reads this (~300 tokens) far more
+#: reliably than it constructs a tool call inside the 5k-token analyst turn —
+#: that turn is where it answered "modify the prompt" with prose and 0 actions.
+#: Small job, small prompt, deterministic execution of the answer.
+_INTENT = (
+    "Decide ONE thing: does the user ask to CHANGE a setting of the node they "
+    "selected on a chain canvas?\n"
+    "SELECTED NODE(S):\n%s\n"
+    "If yes, reply with ONE JSON object and nothing else:\n"
+    '{"node": "<id>", "field": "<field name>", "value": "<new value>"}\n'
+    "If no (a question, an explanation, or a request to wire, delete, record "
+    "or run), reply exactly:\n"
+    '{"node": "", "field": "", "value": ""}\n'
+    "RULES\n"
+    "- field MUST be one of the field names listed above for that node.\n"
+    "- value is the text the user wants STORED: for \"set the prompt to X\" "
+    "it is X, with the instruction words removed, never summarised away.\n"
+    "- ONE field only; if several are asked for, take the first.\n"
+    "- Never invent a value the user did not give.\n"
+)
+
+
 # ---------------------------------------------------------------- turn
+
+
+#: A message that ASKS for a change.  The field a message names is only read
+#: as a target when one of these is there too — "what does the prompt do?"
+#: names a field too, and must never write.
+_CHANGE_VERBS = frozenset((
+    'change', 'set', 'modify', 'rewrite', 'reword', 'rephrase', 'revise',
+    'update', 'improve', 'adapt', 'edit', 'replace', 'add', 'put', 'type',
+    'paste', 'make', 'turn', 'clear', 'remove',
+))
+#: "make it say X" is a dictation even though it is a change; these win.
+_LITERAL_VERBS = frozenset(('set', 'put', 'type', 'paste', 'exactly',
+                            'verbatim'))
+#: ...and these ask for the setting to be AUTHORED, not pasted.
+_REWRITE_VERBS = frozenset(('modify', 'rewrite', 'reword', 'rephrase',
+                            'revise', 'update', 'improve', 'adapt', 'edit',
+                            'change', 'replace'))
+
+
+def _words_of(query):
+    return set(re.findall(r'[a-z]+', str(query or '').lower()))
+
+
+def _asks_to_change(query):
+    return bool(_words_of(query) & _CHANGE_VERBS)
+
+
+def _asks_for_rewrite(query):
+    """True when the setting must be AUTHORED, not dictated.
+
+    "modify the prompt to create emails" and "set the prompt to say hi" are
+    different jobs, and answering both with the user's literal words is how a
+    prompt ended up as the bare fragment "create emails for people".
+    """
+    words = _words_of(query)
+    if words & _LITERAL_VERBS:
+        return False
+    return bool(words & _REWRITE_VERBS)
+
+
+#: The value card.  The FIELD is already decided (``tools.named_field`` read it
+#: out of the user's own words), so the model is asked one thing only: the text
+#: to store.  Given the current value and the user's request, a 3B can write a
+#: prompt; asked to CHOOSE a field name it picked "description" instead.
+_VALUE_BODY = (
+    "NODE: %s %s \"%s\"\n"
+    "SETTING: %s\n"
+    "CURRENT VALUE:\n\"\"\"\n%s\n\"\"\"\n"
+    "USER: %s\n"
+    "Reply with ONE JSON object and nothing else:\n"
+    '{"value": "<the new value>"}\n'
+    "RULES\n"
+)
+_VALUE_LITERAL = _VALUE_BODY + (
+    "- \"value\" is exactly the text the user dictated for that setting.\n"
+    "- Drop only the words that ask for the change; add nothing, summarise\n"
+    "  nothing, explain nothing.\n"
+)
+_VALUE_REWRITE = _VALUE_BODY + (
+    "- \"value\" is the ENTIRE replacement text of that setting, ready to use\n"
+    "  as-is: keep what it must still do, change what the user asks.\n"
+    "- Write the text itself — never a description of the change, never a\n"
+    "  sentence about the node, never a question back.\n"
+)
+
+
+def _value_of(raw):
+    """The string in ``{"value": ...}`` — '' when the model answered prose.
+
+    Strict on purpose: an old 3B habit is to answer "I have changed the
+    prompt to ...", and storing that sentence as the prompt is worse than
+    falling through to the analyst turn.
+    """
+    text = str(raw or '').strip()
+    start = text.find('{')
+    while start >= 0:
+        end = _balanced_end(text, start)
+        if end > start:
+            try:
+                loaded = json.loads(text[start:end + 1], strict=False)
+            except ValueError:
+                loaded = None
+            if isinstance(loaded, dict):
+                value = loaded.get('value')
+                if isinstance(value, str):
+                    return value.strip()
+        start = text.find('{', start + 1)
+    return ''
+
+
+def _intent_of(raw):
+    """``{'node','field','value'}`` from the intent card, {} when it said no.
+
+    A model that answers prose (or a field it does not declare) yields {}: the
+    analyst turn then handles the message as before, so a bad card costs one
+    short call, never the turn.
+    """
+    text = str(raw or '').strip()
+    start = text.find('{')
+    while start >= 0:
+        end = _balanced_end(text, start)
+        if end > start:
+            try:
+                loaded = json.loads(text[start:end + 1], strict=False)
+            except ValueError:
+                loaded = None
+            if isinstance(loaded, dict) and 'field' in loaded:
+                return loaded
+        start = text.find('{', start + 1)
+    return {}
+
 
 def _clip_part(text, limit):
     """*text* clipped to *limit* chars, saying so (never a silent cut)."""
@@ -465,7 +606,7 @@ def _fit_parts(pieces, budget):
 
 
 def _format_turn(query, digest, index, selection, history, results,
-                 flow_text=''):
+                 flow_text='', hint=''):
     """The whole turn, fitted to ``PROMPT_TURN_CHARS``.
 
     Order on the page: chat tail, stored flow, digest, index, selection, tool
@@ -482,6 +623,11 @@ def _format_turn(query, digest, index, selection, history, results,
         if text:
             lines.append('%s: %s' % (item.get('role') or 'user', text))
     tail = ['USER: ' + str(query or '').strip()]
+    # The change skeleton goes LAST, in the tail (never clipped): a weak model
+    # reads the end of the prompt, and the action used to be an inference from
+    # three blocks above instead of a shape to copy.
+    if hint:
+        tail.insert(0, hint)
     if results:
         tail.insert(0, 'Now reply with the JSON object ("reply" holds the '
                        'answer; no tool-markup syntax). Call another tool only '
@@ -520,6 +666,78 @@ class BuilderAssistant:
     def _stopped(self):
         stop = self._ctx.get('stop')
         return bool(callable(stop) and stop())
+
+    def _intent(self, query, menu, settings, note=None):
+        """The change card's answer, or {} (a card failure costs one call).
+
+        Only the card is allowed to fail soft: it is an OPTIONAL pre-pass, and
+        the analyst turn below is the real path, so a broken pre-pass must not
+        end the message.  Every write it asks for still goes through
+        ``tools.edit_node``, which validates the node and the field.
+        """
+        prompt = (_INTENT % menu) + '\nUSER: ' + str(query or '').strip()
+        try:
+            return _intent_of(_reasoning.generate(prompt, '', settings,
+                                                   cancel=self._stopped))
+        except BuilderError as exc:
+            if callable(note):
+                note('the change card failed (%s) — answering normally' % exc)
+            return {}
+
+    def _value(self, query, snapshot, node_id, field, settings, note=None):
+        """The replacement VALUE for a setting the user NAMED, or ''.
+
+        Fail-soft like the intent card: this is a pre-pass, and the analyst
+        turn below is still the path for everything else.
+        """
+        node = _describe.resolve(snapshot, node_id)
+        current = node.properties.get(field)
+        current = '' if current is None else str(current)
+        template = (_VALUE_REWRITE if _asks_for_rewrite(query)
+                    else _VALUE_LITERAL)
+        prompt = template % (node.id, node.type, node.name[:40], field,
+                             _clip_part(current, 2000) or '(empty)',
+                             str(query or '').strip())
+        try:
+            return _value_of(_reasoning.generate(prompt, '', settings,
+                                                 cancel=self._stopped))
+        except BuilderError as exc:
+            if callable(note):
+                note('the value card failed (%s) — answering normally' % exc)
+            return ''
+
+    def _write_named(self, query, snapshot, settings, results, step):
+        """Write the field the user NAMED.  A payload, 'refused', or None.
+
+        The field comes from the user's words (``tools.named_field``), the
+        value from one small call.  None means "nothing was written" and the
+        caller may still try its own path; 'refused' means the write was
+        attempted and ``edit_node`` said no, which is reported, not retried
+        against a different field.
+        """
+        target = _tools.named_field(self._ctx, snapshot, query)
+        if not target:
+            return None
+        node_id, field = target
+        value = self._value(query, snapshot, node_id, field, settings,
+                            note=step)
+        if not value:
+            step('no value for %s.%s — answering normally' % (node_id, field))
+            return None
+        try:
+            applied = _tools.execute(
+                'edit_node', {'node': node_id, 'values': {field: value}},
+                self._ctx)
+        except BuilderError as exc:
+            results.append('edit_node %s -> REFUSED: %s'
+                           % (json.dumps({'node': node_id, 'field': field}),
+                              exc))
+            step('intent refused: %s' % exc)
+            return 'refused'
+        step('changed before the analyst turn: %s.%s' % (node_id, field))
+        return {'reply': applied, 'text': applied, 'steps': 1,
+                'stopped': False, 'flow': {}, 'walk': False,
+                'changed': True}
 
     def route(self, query, progress_cb=None, trace=None, on_reply_delta=None):
         """Answer one user message -> ``{'reply', 'text', 'steps', 'stopped'}``.
@@ -562,6 +780,7 @@ class BuilderAssistant:
             flow_text = ''
         selection = _tools.selection_text(self._ctx, snapshot,
                                           limit=PROMPT_SELECTION_CHARS)
+        hint = _tools.change_hint(self._ctx, snapshot)
         history = self._ctx.get('history') or []
         _step('chain: %s' % ('described — answering from its metadata'
                              if described else 'undescribed — reading the canvas'))
@@ -603,7 +822,7 @@ class BuilderAssistant:
                     query,
                     _flow.headline(stored) if described
                     else _describe.structure(snapshot, 1500),
-                    '', '', history, [])
+                    '', selection, history, [], hint=hint)
                 try:
                     return _reasoning.generate(
                         lean, _system_prompt(registry=False),
@@ -616,6 +835,47 @@ class BuilderAssistant:
         results = []
         steps = 0
         changed = False
+        refused = None
+        # The field the user NAMED first, with the model writing only its
+        # value: a 3B asked to pick the field answered "description" and the
+        # prompt never changed.  Then the cheap card, for a change whose field
+        # the message does not spell ("make it use llama3.2").  Anything both
+        # decline falls through to the analyst turn unchanged.
+        named = None
+        if selection and _asks_to_change(query):
+            outcome = self._write_named(query, snapshot, settings, results,
+                                        _step)
+            if isinstance(outcome, dict):
+                return outcome
+            named = outcome
+        if selection and hint and named is None:
+            intent = self._intent(query, _tools.selection_menu(self._ctx,
+                                                               snapshot),
+                                  settings, note=_step)
+            field = str(intent.get('field') or '').strip()
+            if field:
+                node_ref = str(intent.get('node') or '').strip() or \
+                    _tools.selected_ids(self._ctx)[0]
+                try:
+                    applied = _tools.execute(
+                        'edit_node', {'node': node_ref,
+                                      'values': {field: intent.get('value')}},
+                        self._ctx)
+                except BuilderError as exc:
+                    # Card named a field the node does not declare (or a node
+                    # the user did not select): the refusal is the correction,
+                    # so it seeds the analyst turn's evidence and THAT turn can
+                    # repair or explain.  Nothing is swallowed.
+                    refused = exc
+                    results.append('edit_node %s -> REFUSED: %s'
+                                   % (json.dumps({'node': node_ref,
+                                                  'field': field})[:120], exc))
+                    _step('intent refused: %s' % exc)
+                else:
+                    _step('changed before the analyst turn')
+                    return {'reply': applied, 'text': applied, 'steps': 1,
+                            'stopped': False, 'flow': {}, 'walk': False,
+                            'changed': True}
         for round_index in range(MAX_ROUNDS):
             if self._stopped():
                 return {'reply': '\n\n'.join(settled), 'text': '(stopped)',
@@ -627,7 +887,7 @@ class BuilderAssistant:
             buffer['text'] = ''
             reply_raw = _generate(
                 _format_turn(query, digest, index, selection, history, results,
-                             flow_text),
+                             flow_text, hint=hint),
                 _system_prompt(), settings,
                 on_delta=_delta, cancel=self._stopped)
             if reply_raw is None:
@@ -658,10 +918,27 @@ class BuilderAssistant:
                 _note('tool:' + action['name'])
                 _step('tool: %s %s' % (action['name'],
                                        json.dumps(action['arguments'])[:160]))
-                output = _tools.execute(action['name'], action['arguments'],
-                                        self._ctx)
+                try:
+                    output = _tools.execute(action['name'], action['arguments'],
+                                            self._ctx)
+                except BuilderError as exc:
+                    # The prompt already promises this ("if a tool raised, report
+                    # its message") but the exception left the turn, so the one
+                    # repair path a small model has never ran.  The refusal text
+                    # IS the correction — it carries the field menu or the
+                    # selection — so it goes back as the next round's evidence.
+                    # Still loud: a turn that ends having written nothing
+                    # re-raises it below, so a refusal is never swallowed.
+                    refused = exc
+                    _step('refused: %s' % exc)
+                    results.append('%s %s -> REFUSED: %s'
+                                   % (action['name'],
+                                      json.dumps(action['arguments'])[:120],
+                                      str(exc)))
+                    continue
                 if action['name'] in _tools.WRITE_TOOLS:
                     changed = True
+                    refused = None
                 text = str(output)
                 if len(text) > RESULT_CLIP:
                     text = (text[:RESULT_CLIP]
@@ -672,6 +949,8 @@ class BuilderAssistant:
 
         reply = '\n\n'.join(part for part in settled if part).strip()
         if not reply:
+            if refused is not None:
+                raise refused
             raise BuilderProtocolError(
                 'the model called tools for all %d rounds but never wrote an '
                 'answer — it keeps emitting tool-call markup instead of the '

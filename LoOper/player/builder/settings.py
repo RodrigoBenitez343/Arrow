@@ -1,8 +1,9 @@
-"""settings.py — the builder's engine choice.
+"""settings.py — the builder's model choice.
 
-Two keys only: which engine the builder's model call routes to, and which
-model (blank = that engine's configured default).  The file lives in the
-durable runtime dir and is written atomically.  A corrupt file raises — the
+Which engine the builder's model call routes to, which model (blank =
+that engine's configured default) and the KV cache quant level for the
+local engine (blank = engine default).  The file lives in the durable
+runtime dir and is written atomically.  A corrupt file raises — the
 builder never silently falls back to defaults over the user's settings.
 """
 
@@ -21,6 +22,7 @@ ENGINES = (
 DEFAULTS = {
     'engine': 'llamacpp',
     'model': '',       # '' = whatever the engine serves by default
+    'kv_type': '',     # '' = engine default; q8_0/f16/q4_0... at generation
 }
 
 _FILENAME = 'builder_settings.json'

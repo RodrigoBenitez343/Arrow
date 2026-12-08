@@ -6,7 +6,7 @@ fields that describe it (aligned with ``node_templates.NODE_FIELDS``), and the
 cases it is for.
 
 Consumed by the analyst prompt (``capability_registry``), by the digest's node
-vocabulary, and rendered to ``docs/NODE_RUNBOOK.md``:
+vocabulary, and rendered to ``LoOper/docs/NODE_RUNBOOK.md``:
 
     python -m player.builder.runbook --write     # regenerate the doc
     python -m player.builder.runbook --print     # stdout
@@ -164,6 +164,7 @@ RUNBOOK: Dict[str, dict] = {
             "orch_headless": "run the orchestrator's web work headless",
             "use_llamacpp": "run against the built-in llama.cpp engine",
             "llamacpp_model_path": "GGUF file for the engine",
+            "llamacpp_kv_type": "KV cache quant level (auto/q8_0/f16/q4_0...)",
             "web_mode": "reason over the shared browser page",
             "semantic_description": "what this node does (agent routing)",
             "output_variable": "variable the answer publishes under",
@@ -860,12 +861,13 @@ An Arrow chain has two kinds of edge, and they are never interchangeable:
 
 ## How chains are built
 
-The builder chat is read-only: it explains a chain from its topology and
-never creates, edits, wires or records anything. Chains are authored on the
-canvas (nodes + their dialogs) and recorded with the recorders; the panel
-can load documents into a selected node's own field — a context node's
-Documents / Skills streams, an LLM's system message, a sequence's recording
-path.
+The builder chat changes only what the user SELECTED: `edit_node`
+writes declared settings on a selected node, `wire_nodes` connects or
+disconnects the wire between exactly two selected nodes. It never creates,
+deletes or records anything. Chains are authored on the canvas (nodes + their
+dialogs) and recorded with the recorders; the panel can load documents into a
+selected node's own field — a context node's Documents / Skills streams, an
+LLM's system message, a sequence's recording path.
 
 """
 
@@ -875,7 +877,7 @@ def _field_lines(fields: Dict[str, str]) -> List[str]:
 
 
 def render_markdown() -> str:
-    """The full, human-readable runbook (mirrored to docs/NODE_RUNBOOK.md)."""
+    """The full, human-readable runbook (mirrored to LoOper/docs/NODE_RUNBOOK.md)."""
     out: List[str] = [_DOC_HEADER]
 
     out.append("## Node reference\n")
@@ -941,8 +943,9 @@ def render_markdown() -> str:
 
 def _doc_path() -> str:
     import os
+    # LoOper/player/builder/runbook.py -> LoOper/ (the docs/ tree moved inside it).
     root = os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.dirname(os.path.abspath(__file__)))))
+        os.path.abspath(__file__))))
     return os.path.join(root, "docs", "NODE_RUNBOOK.md")
 
 

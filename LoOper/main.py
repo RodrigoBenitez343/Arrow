@@ -40,7 +40,6 @@ os.environ["FLAGS_enable_mkldnn"] = "0"
 
 import atexit
 import multiprocessing
-import hashlib
 import subprocess
 import threading
 import time
@@ -405,35 +404,6 @@ def start_api_server():
         return None
 
 
-def _log_machine_id() -> None:
-    """Log this machine's hardware-bound id (never blocks startup).
-
-    Licensing no longer gates the app; the fingerprint is kept because the
-    planned P2P instance counter needs one stable id per machine.  Only a
-    short hash reaches run.log, so board/CPU serials stay out of it.
-    """
-    try:
-        from keygen.license_core import get_hardware_fingerprint
-        fingerprint = get_hardware_fingerprint()
-        if fingerprint:
-            logger.info(
-                "Machine ID: %s (hardware-bound)",
-                hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:16],
-            )
-    except Exception as e:
-        logger.warning("Machine ID unavailable: %s", e)
-
-
-def _check_license() -> bool:
-    """Retired license gate: record the machine id, always allow startup.
-
-    Kept because run_app() calls it.  A machine with no license.bin and no
-    validator now starts normally instead of exiting.
-    """
-    _log_machine_id()
-    return True
-
-
 def _log_native_deps() -> None:
     """Log a health report for the native modules a fresh PC can lack.
 
@@ -553,6 +523,14 @@ def run_install_deps() -> int:
     _log_native_deps()
     print("arrow: verifying runtime assets (models, engine utilities)...")
     try:
+        from AI.config_loader import sync_models_dir
+        moved, removed = sync_models_dir()
+        if moved:
+            print(f"arrow: moved {len(moved)} model file(s) out of _internal "
+                  "into AI/models")
+        if removed:
+            print(f"arrow: removed {len(removed)} model(s) this build does not "
+                  f"ship: {', '.join(removed)}")
         from AI.model_downloads import ModelDownloadTracker, run_provisioning
         ok = run_provisioning(block=True)
         tracker = ModelDownloadTracker.get_instance()
@@ -572,15 +550,29 @@ def run_app():
     setup_logging()
     _log_privilege_mode()
     _log_vendored_patch_state()
-    # Validate license before starting (skip in dev mode)
-    if not _check_license():
-        logger.error("Exiting due to invalid license.")
-        sys.exit(1)
 
     # Load AI configuration
     logger.info("LocalOperator starting up... v%s", APP_VERSION)
     logger.info("Loading AI configuration...")
     config = load_ai_config()
+
+    # ONE models folder that matches THIS build: fold any legacy
+    # _internal/AI/models copy into <install>/AI/models, then drop .gguf files
+    # the build does not ship - an update replaces the engine and its assets,
+    # only chains and workspaces carry over (AI/config_loader.sync_models_dir).
+    # Runs before the API server and before the model list is populated, so
+    # picker and loader agree.
+    try:
+        from AI.config_loader import sync_models_dir
+        _moved, _removed = sync_models_dir()
+        if _moved:
+            logger.warning("Moved %d legacy model file(s) from _internal into "
+                           "AI/models: %s", len(_moved), ", ".join(_moved[:5]))
+        if _removed:
+            logger.warning("Removed %d model(s) this build does not ship: %s",
+                           len(_removed), ", ".join(_removed))
+    except Exception as e:
+        logger.error("Model folder sync error: %s", e)
 
     if should_auto_start_api():
         logger.info("Auto-start API enabled - starting LLM API server...")

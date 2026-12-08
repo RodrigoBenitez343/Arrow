@@ -42,8 +42,8 @@ VERSIONS_TIMEOUT_S = 90.0
 # A download is a handful of large files pulled once; the peer bounds each asset
 # read at 60 s, so this is a generous outer cap for the whole release.
 DOWNLOAD_TIMEOUT_S = 900.0
-# Claiming the running version pulls a whole release's blocks (no file is
-# written). Bigger than a download because the peer also has to find them.
+# Claiming the running version pulls whatever of it this machine lacks - no
+# file is written outside the staging folder.
 CLAIM_TIMEOUT_S = 2400.0
 QUIT_TIMEOUT_S = 15.0
 
@@ -125,6 +125,9 @@ def _apply_event(state, event) -> None:
         state.writable = bool(event.get("writable", state.writable))
         if "joined" in event:
             state.joined = bool(event.get("joined"))
+        if event.get("pool"):
+            # Compute pool: who is in the room and what each one announced.
+            state.pool = event.get("pool")
     elif kind == "progress":
         name = str(event.get("name") or "file")
         total = int(event.get("total") or 0)
@@ -147,8 +150,16 @@ def peer_root() -> str:
 
 
 def download_root() -> str:
-    """Staging dir for a downloaded release (installer + its cabinets)."""
+    """Staging dir for a downloaded release (the app archive an update unpacks)."""
     return os.path.join(_data_root(), "release-download")
+
+
+def install_root() -> str:
+    """The app tree this build runs: what an update replaces and what the peer
+    serves from. Frozen: the folder arrow.exe sits in. Source: the repo root."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 _VERSION_RE = re.compile(r"^\d+(\.\d+)*$")
@@ -174,9 +185,9 @@ def _tree_bytes(path) -> int:
     return total
 
 
-# An install hands off to msiexec and quits, so the app can come back while
-# Windows is still installing from this very directory. A staged release whose
-# files were written this recently is left alone until the next launch.
+# An install quits the app and unpacks the archive over it, so the app can come
+# back while Windows is still copying from this very directory. A staged release
+# whose files were written this recently is left alone until the next launch.
 INSTALL_GRACE_S = 600.0
 
 
@@ -197,11 +208,10 @@ def _tree_age_s(path) -> float:
 def prune_downloads(keep=None) -> dict:
     """Delete staged releases nothing will install any more.
 
-    Every update stages a release under ``download_root()/<version>`` - the
-    installer zip plus the MSI and its cabinets it unpacks to, 2.4 GB for the
-    desktop build - and nothing ever removed the previous one. A machine that
-    updated five times held five installers; the newest was installed and the
-    older ones stayed until the disk filled.
+    Every update stages the files that differ under ``download_root()/<version>``
+    and nothing ever removed the previous copy. A machine that updated five times
+    held five staged trees; the newest was written out and the older ones stayed
+    until the disk filled.
 
     ``keep=<version>`` is the release that was just downloaded: everything else
     goes. With no ``keep`` - the call made at launch - what stays is whatever is
@@ -354,15 +364,7 @@ def main_js() -> str:
     return os.path.join(_peer_dir(), "main.js")
 
 
-def installer_path(files) -> str:
-    """The asset a machine runs (kind: installer) from a download() result."""
-    for f in files or []:
-        if f.get("kind") == "installer":
-            return f.get("path") or ""
-    return ""
-
-
-# --- the background updater ------------------------------------------------
+# --- the background updater --------------------------------------------------
 # ONE process owns the corestore, and it is not this one.  The app is a CLIENT of
 # the standalone ArrowUpdater.exe, which holds the peer, the control channel and
 # the seeding while a session lasts.
@@ -391,6 +393,44 @@ def control_file() -> str:
 def daemon_log() -> str:
     """The updater's own log: the only place a headless failure explains itself."""
     return os.path.join(peer_root(), "updater.log")
+
+
+def stale_marker(root=None) -> str:
+    """Left by the peer when its store can never answer again (main.js STALE_FILE)."""
+    return os.path.join(root or peer_root(), "stale-replica.json")
+
+
+def rebuild_stale_replica(root=None) -> bool:
+    """Replace a store the peer itself reported as unusable.
+
+    The peer cannot delete a directory it holds open, so it writes the reason
+    and exits; the replacement happens here, before anything opens the store
+    again. The store and the versions it claimed are worthless together, which
+    is exactly what reclaim_peer_store() already does for size. Never raises.
+    """
+    root = root or peer_root()
+    marker = stale_marker(root)
+    if not os.path.isfile(marker):
+        return False
+    if _seeder_if_alive() is not None:
+        return False  # somebody owns the directory right now
+    reason = "the replica was stale"
+    try:
+        with open(marker, "r", encoding="utf-8") as fh:
+            reason = (json.load(fh) or {}).get("reason") or reason
+    except Exception:
+        pass
+    for path in (os.path.join(root, "store"), os.path.join(root, "seeded.json"),
+                 marker, marker + ".tmp"):
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            elif os.path.isfile(path):
+                os.remove(path)
+        except OSError as e:
+            logger.warning("could not rebuild %s: %s", path, e)
+    log_line("warn", f"peer: rebuilt the release replica - re-syncing from the room ({reason})")
+    return True
 
 
 def updater_exe() -> str:
@@ -547,6 +587,8 @@ class DaemonClient:
         self.last_heartbeat = 0.0
         self._progress = {}
         self._answers = {}
+        # The compute pool snapshot the peer broadcasts (see lib/pool.js).
+        self.pool = None
         self._ids = 0
         self._lock = threading.Lock()
         self._closed = False
@@ -653,6 +695,15 @@ class DaemonClient:
         """Tell the daemon which build this install RUNS now (after an update)."""
         return self.request("version", CONTROL_TIMEOUT_S, version=str(version))
 
+    def set_pool(self, enabled, capacity=None):
+        """Announce (or stop announcing) this machine's compute capacity."""
+        answer = self.request("pool", CONTROL_TIMEOUT_S,
+                              enabled=bool(enabled),
+                              capacity=capacity or {})
+        if answer.get("pool"):
+            self.pool = answer["pool"]
+        return answer
+
     def _absorb(self, answer) -> None:
         """A status answer is the state the UI reads without another round trip."""
         if "peers" in answer:
@@ -664,6 +715,8 @@ class DaemonClient:
         self.writable = bool(answer.get("writable", self.writable))
         if "joined" in answer:
             self.joined = bool(answer.get("joined"))
+        if answer.get("pool"):
+            self.pool = answer["pool"]
         self.last_heartbeat = time.time()
 
     # --- lifetime -----------------------------------------------------
@@ -734,9 +787,11 @@ def start_daemon(wait=DAEMON_START_S):
     if not os.path.isfile(channel):
         raise RuntimeError(f"no release channel descriptor: {channel}")
     os.makedirs(peer_root(), exist_ok=True)
+    rebuild_stale_replica()
     reclaim_peer_store()
     cmd = [exe, main, "--root", peer_root(), "--channel", channel,
-           "--version", str(APP_VERSION), "--listen", "0",
+           "--version", str(APP_VERSION), "--install", install_root(),
+           "--listen", "0",
            "--control", control_file(), "--log", daemon_log()]
     def spawn():
         # The peer resolves its node_modules from main.js's own directory.
@@ -826,6 +881,8 @@ class ReleaseUpdater:
         self.started_at = time.time()
         self.last_heartbeat = 0.0
         self._progress = {}
+        # Compute pool snapshot (filled by the peer's heartbeat lines).
+        self.pool = None
 
     def start(self) -> "ReleaseUpdater":
         bare = bare_exe()
@@ -839,13 +896,16 @@ class ReleaseUpdater:
                 "(this build cannot check for updates)"
             )
         os.makedirs(self.root, exist_ok=True)
+        # A store the peer itself called unusable is replaced before anything
+        # opens it - the fd lock allows exactly one peer.
+        rebuild_stale_replica(root=self.root)
         # A store that grew before retention existed is rebuilt here, before
         # anything opens it - the fd lock allows exactly one peer.
         reclaim_peer_store(root=self.root)
         # The build this install runs: the peer advertises exactly that version
         # (see ReleasePeer.catalog), instead of every release it ever pulled.
         cmd = [bare, main, "--root", self.root, "--channel", channel,
-               "--version", str(APP_VERSION)]
+               "--version", str(APP_VERSION), "--install", install_root()]
         self.proc = subprocess.Popen(
             cmd,
             cwd=os.path.dirname(main),
@@ -955,6 +1015,14 @@ class ReleaseUpdater:
     def status(self):
         return self._command(5, "status", 30.0)
 
+    def set_pool(self, enabled, capacity=None):
+        """Announce (or stop announcing) this machine's compute capacity."""
+        answer = self._command(7, "pool", 30.0, enabled=bool(enabled),
+                               capacity=capacity or {})
+        if answer.get("pool"):
+            self.pool = answer["pool"]
+        return answer
+
     def quit(self) -> None:
         # Take the reference out of the slot first: atexit runs during
         # interpreter shutdown, and a half-closed pipe must not resurrect it.
@@ -1055,6 +1123,24 @@ def _keep_seeding(updater: "ReleaseUpdater") -> None:
             except Exception:
                 pass
         _SEEDER = updater
+    # The one choke point both the daemon and the in-app child pass through:
+    # the pool learns what this machine offers at launch, not when the AI
+    # Settings tab happens to be opened.  Never fatal - a pool that cannot
+    # announce is a status line, not a broken updater.
+    try:
+        _pool_mod().configure(updater)
+    except Exception as e:
+        log_line("warn", f"pool: not announced yet ({e})")
+
+
+def _pool_mod():
+    """``LoOper/pool.py`` from either layout (source tree or frozen)."""
+    try:
+        import pool
+        return pool
+    except ImportError:
+        from LoOper import pool
+        return pool
 
 
 def shutdown_seeder() -> None:
@@ -1174,10 +1260,11 @@ def ensure_peer():
         return peer
 
 
-# A copied install (an MSI handed over on a stick) carries the channel but NO
-# release blocks: it runs 1.2.9 and can hand 1.2.9 to nobody until it downloads
-# a release it may not even want.  Claiming the running version once per machine
-# fixes that - seeded.json then makes every later launch a no-op.
+# Every running install already holds the files of the build it runs, so it is a
+# seeder for its own version by construction: the channel serves whatever is on
+# disk. Claiming is now only "fetch what is missing" and is driven by a check,
+# not by a separate launch-time job - hashing 5 GB on every start to learn
+# something the peer can see by stat() was pure waste.
 _CLAIM = {"thread": None, "attempts": 0, "last": 0.0}
 _CLAIM_LOCK = threading.Lock()
 CLAIM_RETRY_S = 600.0
@@ -1296,12 +1383,11 @@ def _supervise(interval) -> None:
                     previous = ""
                     notes.clear()
 
-            if (peer is not None and peer.joined
-                    and time.time() - peer.started_at > CLAIM_GRACE_S):
-                # Seed what this machine RUNS, so an install that arrived as a
-                # copied MSI serves its own version instead of only whatever it
-                # happened to download.  A no-op once seeded.json lists it.
-                start_claim_worker()
+            if peer is not None and peer.joined:
+                # No claim job here: the peer serves its own build from the
+                # install tree it runs (see ReleasePeer._servable), so being on
+                # the channel IS being a seeder.
+                pass
         except Exception as e:
             text = str(e)
             # A second app holding the corestore, or a build with no channel,
@@ -1379,6 +1465,47 @@ def peer_state():
         "joined": peer.joined,
         "root": peer.root,
     }
+
+
+def pool_state():
+    """The compute pool as the peer last broadcast it, or an empty state.
+
+    Read-only and cheap: the AI Settings tab renders this from a 2 s timer,
+    so it must never open a socket or wait for one.
+    """
+    empty = {"alive": False, "enabled": False, "self": None, "peers": [],
+             "totals": {"machines": 0, "cores": 0, "ramMb": 0,
+                        "gpu": 0, "models": 0}}
+    peer = _seeder_if_alive()
+    if peer is None or not getattr(peer, "pool", None):
+        return dict(empty)
+    snapshot = dict(peer.pool)
+    snapshot["alive"] = True
+    return snapshot
+
+
+def configure_pool(enabled=None):
+    """(Re)announce this machine's capacity on the live peer.
+
+    Called when the AI Settings toggle changes.  Starts the peer when this
+    machine has none yet - the supervisor may still be settling.  Never
+    raises: the caller is a dialog, not a batch job.
+    """
+    try:
+        import pool as pool_mod
+    except ImportError:
+        try:
+            from LoOper import pool as pool_mod
+        except Exception:
+            return None
+    if enabled is not None:
+        pool_mod.set_enabled(enabled)
+    try:
+        peer = _seeder_if_alive() or ensure_peer()
+    except Exception as e:
+        log_line("warn", f"pool: no peer to announce from ({e})")
+        return None
+    return pool_mod.configure(peer, enabled)
 
 
 def _holders(remotes):
@@ -1475,8 +1602,9 @@ def check_for_update(version=APP_VERSION):
         return info
 
     try:
-        return _with_peer(work, lock_timeout=120.0)
+        result = _with_peer(work, lock_timeout=120.0)
     except Exception as e:
         logger.error("update check failed: %s", e)
         log_line("error", f"update check failed: {e}")
         return {"status": "error", "error": str(e)}
+    return result

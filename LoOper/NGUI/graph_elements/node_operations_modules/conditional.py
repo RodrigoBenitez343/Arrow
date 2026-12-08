@@ -125,7 +125,8 @@ class ConditionalOperationsMixin:
                     'model': node.get_property('llm_model') or '',
                     'prompt': node.get_property('llm_prompt') or '',
                     'timeout': float(node.get_property('llm_timeout') or node.get_property('timeout') or 10.0),
-                    'use_vision': str(node.get_property('llm_use_vision') or 'false').strip().lower() in ('true', '1', 'yes')
+                    'use_vision': str(node.get_property('llm_use_vision') or 'false').strip().lower() in ('true', '1', 'yes'),
+                    'kv_type': node.get_property('llm_kv_type') or ''
                 }
             if condition_type == 'layout_match' and node.get_property('image_path'):
                 cfg = {
@@ -275,6 +276,7 @@ class ConditionalOperationsMixin:
                     node.set_property('llm_prompt', str(condition_data.get('prompt', '')))
                     node.set_property('llm_timeout', str(float(condition_data.get('timeout', 10.0))))
                     node.set_property('llm_use_vision', str(bool(condition_data.get('use_vision', False))).lower())
+                    node.set_property('llm_kv_type', str(condition_data.get('kv_type', '')))
                     node.set_name('LLM Conditional')
                 elif 'layout_match_conditionals' in config and config['layout_match_conditionals']:
                     condition_type = 'layout_match'
@@ -429,6 +431,7 @@ class ConditionalOperationsMixin:
             'llm_engine': node.get_property('web_llm_engine') or 'ollama',
             'llm_model': node.get_property('web_llm_model') or '',
             'llm_prompt': node.get_property('web_llm_prompt') or '',
+            'llm_kv_type': node.get_property('web_llm_kv_type') or '',
             'llm_timeout': _f('web_llm_timeout', 10.0),
             'layout_locator': node.get_property('web_layout_locator') or '',
             'layout_x': node.get_property('web_layout_x') or '',
@@ -454,6 +457,7 @@ class ConditionalOperationsMixin:
         node.set_property('web_llm_engine', str(web_condition.get('llm_engine') or 'ollama'))
         node.set_property('web_llm_model', str(web_condition.get('llm_model') or ''))
         node.set_property('web_llm_prompt', str(web_condition.get('llm_prompt') or ''))
+        node.set_property('web_llm_kv_type', str(web_condition.get('llm_kv_type') or ''))
         node.set_property('web_llm_timeout', str(float(web_condition.get('llm_timeout', 10.0) or 10.0)))
         node.set_property('web_layout_locator', str(web_condition.get('layout_locator') or ''))
         for key in ('layout_x', 'layout_y', 'layout_w', 'layout_h'):

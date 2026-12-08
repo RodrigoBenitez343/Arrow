@@ -2,9 +2,9 @@
 
 Two visual aids, nothing else:
 
-* **boxes** — a titled, coloured frame around the nodes of one section of the
-  chain (the sections come from the chain's own ``flow`` metadata, or from the
-  phases of the walk when the chain was never described);
+* **the box** — a titled, coloured frame around the WHOLE chain (the box
+  comes from the chain's own ``flow`` metadata: one section holding every
+  node, its text the chain's summary — what the automation is FOR);
 * **the walk highlight** — a ring over the node the Builder is explaining,
   moved step by step during a smoke test.
 
@@ -16,18 +16,23 @@ An important shape note: the box geometry follows the live nodes.  A 300 ms
 timer re-fits every box while one is on screen, so dragging a node does not
 leave a frame around empty space.
 
-Where the text goes: each section's title and note sit in the TOP-LEFT corner
+Where the text goes: the box's title and note sit in the TOP-LEFT corner
 INSIDE its frame, and every member node carries a small note just under it
 saying what that node does — the same sentence the node dialog shows.  The
-frame is the section's footprint; nothing is stacked on top of it, so the
+frame is the chain's footprint; nothing is stacked on top of it, so the
 annotation costs the chain no height at all.
+
+Neither the frame nor its texts answer a hit test (``shape()`` is empty): the
+canvas starts its selection marquee only when nothing is under the cursor, so
+an annotation that answered would swallow every drag that begins over a box.
 """
 
 import logging
 
 from NodeGraphQt.constants import Z_VAL_NODE
 from PyQt5.QtCore import QObject, QRect, QRectF, QTimer, Qt
-from PyQt5.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPen
+from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
+                         QPainterPath, QPen)
 from PyQt5.QtWidgets import QGraphicsItem
 
 logger = logging.getLogger(__name__)
@@ -124,6 +129,17 @@ class _BoxItem(QGraphicsItem):
             rect = part if rect.isEmpty() else rect.united(part)
         return rect.adjusted(-2.0, -2.0, 2.0, 2.0)
 
+    def shape(self):
+        """Empty: the frame never answers a hit test.
+
+        ``acceptedMouseButtons`` is not enough — the canvas looks for the
+        rubber band with ``scene.items(rect)``, which asks every item's
+        ``shape()``.  A frame that answered with its rectangle covered the
+        whole section and swallowed the drag, so selecting nodes by dragging
+        over a box did nothing.
+        """
+        return QPainterPath()
+
     # -- painting ------------------------------------------------------
 
     def paint(self, painter, option, widget=None):
@@ -179,6 +195,10 @@ class _TextItem(QGraphicsItem):
 
     def boundingRect(self):
         return self._rect.adjusted(-2.0, -2.0, 2.0, 2.0)
+
+    def shape(self):
+        """Empty: a label or a note never answers a hit test (see _BoxItem)."""
+        return QPainterPath()
 
     @classmethod
     def _title_font(cls):

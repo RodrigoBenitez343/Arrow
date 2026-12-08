@@ -190,6 +190,31 @@ def test_the_button_starts_the_staged_pass(qapp, monkeypatch):
     assert panel._worker is worker
 
 
+def test_the_canvas_prints_the_new_sentence_not_the_stored_one(
+        qapp, monkeypatch):
+    """Both the box note and the node dialog read the node's ``description``,
+    and that property is written AFTER the snapshot handed to the overlay — so
+    re-describing left the canvas showing the old sentence."""
+    panel, graph, _stored, _saved = _panel(monkeypatch)
+    node = sorted(graph.all_nodes(), key=lambda n: n.name())[0]
+    node.set_property('description', 'THE OLD SENTENCE')
+
+    panel._on_describe_done({
+        'flow': {'summary': 'S',
+                 'sections': [{'title': 'one', 'note': 'N',
+                               'nodes': [node.id]}],
+                 'nodes': [{'node': node.id, 'does': 'THE NEW SENTENCE'}]},
+        'total': 1, 'done': 1, 'failed': [],
+    })
+
+    assert node.get_property('description') == 'THE NEW SENTENCE'
+    overlay = panel._overlay()
+    notes = [by_id for _s, _f, _l, by_id in overlay._boxes if node.id in by_id]
+    assert notes, 'the canvas draws a sentence under the node'
+    assert all(by_id[node.id]._text == 'THE NEW SENTENCE' for by_id in notes), \
+        [by_id[node.id]._text for by_id in notes]
+
+
 def test_a_finished_pass_is_stored_and_written(qapp, monkeypatch, tmp_path):
     panel, graph, stored, saved = _panel(monkeypatch)
     chain_file = tmp_path / 'chain.json'

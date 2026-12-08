@@ -1536,10 +1536,14 @@ def test_web_recorder_overlay_survives_page_changes():
     assert proc.returncode == 0, proc.stdout + proc.stderr
     data = json.loads(proc.stdout.strip().splitlines()[-1])
     assert data["afterInit"] == 0  # no <html> yet -> nothing built, no crash
-    assert data["afterReady"] == 3  # box + label + cheat sheet, once root exists
-    assert data["hasBox"] and data["hasCheat"]
+    assert data["afterReady"] == 4  # box + label + cheat sheet + action bubble
+    assert data["hasBox"] and data["hasCheat"] and data["hasAction"]
+    assert data["actionOk"] is True
+    assert data["typingOk"] is True  # writing reports before the buffer flush
+    assert data["keyOk"] is True     # presses show, releases do not replace them
     assert data["rebuildOk"] is True  # page dropped it -> DOM change rebuilds it
     assert data["offOk"] is True  # after stop the flag keeps it away
+    assert data["doneOk"] is True  # saved-session indicator survives teardown
 
 
 # ------------------------------------------------------------------ chain runtime

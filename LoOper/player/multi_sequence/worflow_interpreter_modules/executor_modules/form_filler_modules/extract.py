@@ -641,6 +641,7 @@ class FormFillerExtractMixin:
                 temperature=cfg["temperature"],
                 max_tokens=cfg["max_tokens"],
                 context_size=cfg.get("context_size") or 0,
+                kv_type=cfg.get("kv_type") or "",
                 log_calls=False,
                 # One round only: every form-filler call asks for a short
                 # structured reply (a value, a question, a verdict), and

@@ -71,9 +71,9 @@ This document is the **technical reference** for the current codebase: architect
 | Persistent goals | Wake-driven goal ledger; blocked lifecycle | `player/agentic_ops/goal_ledger.py` |
 | Memory | Turn-based in-run context + SQLite persistence + RAG + consolidation + activity timeline | `port_store.py`, `AI/context_database.py`, `context_ops.py`, `player/agentic_ops/run_memory.py` |
 | Scheduling | once / daily / weekly / interval, JSON-persisted, in-process runs | `NGUI/scheduler_service.py` |
-| RDP sandbox | Run automation inside an isolated Windows session | `sandbox_agent.py`, `setup_rdp_agent.py`, `utils/rdpwrap/` |
+| RDP sandbox | Run automation inside an isolated Windows session | `sandbox_agent.py`, `setup_rdp_agent.py`, `LoOper/utils/rdpwrap/` |
 | Agent export | Compile a workspace agent's pinned brain chain + transitive assets into a standalone exe | `builder/agent_exporter.py`, `builder/agent_standalone_entry.py` |
-| Licensing | Offline HMAC-signed license files bound to hardware | `keygen/` |
+| Licensing | Offline HMAC-signed license files bound to hardware | an offline signer kept off the repository |
 
 ---
 
@@ -252,7 +252,7 @@ Around the pillars sit two satellite surfaces: the **agent transport** (aiohttp 
 
 ```mermaid
 flowchart LR
-    Launcher["LoOper.py / Looper.exe<br/>launcher + interpreter mode"] --> GUI["GUI process<br/>PyQt5 main window"]
+    Launcher["app_entry.py / Looper.exe<br/>launcher + interpreter mode"] --> GUI["GUI process<br/>PyQt5 main window"]
     GUI --> APIp["FastAPI server<br/>in-process or subprocess :8000"]
     GUI --> Llama["llama-server subprocess<br/>GGUF inference :8081"]
     GUI --> Mtmd["llama-mtmd-cli subprocess<br/>vision inference"]
@@ -264,7 +264,7 @@ flowchart LR
     GUI --> Export["Exported agent exe<br/>ARROW_DIRECT_ENGINE=1"]
 ```
 
-- **Launcher (`LoOper.py`)** — a bootstrap process that can run the GUI, or execute a `.py` argument directly (interpreter mode), which is how the RDP sandbox agent and exported agents are spawned.
+- **Launcher (`LoOper/app_entry.py`)** — a bootstrap process that can run the GUI, or execute a `.py` argument directly (interpreter mode), which is how the RDP sandbox agent and exported agents are spawned.
 - **GUI process** — PyQt5 main window; hosts the graph editor, overlays, builder panel, scheduler thread, recorder listeners, and (by default) the FastAPI server.
 - **llama.cpp subprocess** — the bundled `llama-server.exe` (default port 8081) serves all GGUF inference; engine lifecycle is managed by `AI/llama_cpp_engine.py` (start on demand, health-check, release).
 - **Vision subprocess** — multimodal inference runs through `llama-mtmd-cli` with a GGUF + mmproj projector pair.
@@ -834,7 +834,7 @@ flowchart LR
 
 ### 12.3 The runbook — one source of truth for nodes
 
-`player/builder/runbook.py` is the structured node reference every builder component consumes: what each node is FOR, the ports it exposes (collected from `NGUI/nodes_resources/*.py`), the fields that matter (aligned with `node_templates.NODE_EDIT_FIELDS`), when to use it, and when the builder must ASK the user instead of guessing. `node_templates.py` turns it into the type registry and the per-type edit fields the read tools report; the same source renders `docs/NODE_RUNBOOK.md` (`python -m player.builder.runbook --write`). It no longer drives canvas mutations, because the builder makes none. On-the-fly chain learning (the freeze loop) is a runtime feature of orchestrator mode (§11.3), never a build-time one.
+`player/builder/runbook.py` is the structured node reference every builder component consumes: what each node is FOR, the ports it exposes (collected from `NGUI/nodes_resources/*.py`), the fields that matter (aligned with `node_templates.NODE_EDIT_FIELDS`), when to use it, and when the builder must ASK the user instead of guessing. `node_templates.py` turns it into the type registry and the per-type edit fields the read tools report; the same source renders `LoOper/docs/NODE_RUNBOOK.md` (`python -m player.builder.runbook --write`). It no longer drives canvas mutations, because the builder makes none. On-the-fly chain learning (the freeze loop) is a runtime feature of orchestrator mode (§11.3), never a build-time one.
 
 ---
 
@@ -1120,15 +1120,17 @@ LoOperV2/
 │   ├── builder/                 # Standalone agent exporter + standalone entry
 │   ├── chains/                  # Legacy flat chains folder (migrated into workspaces/ on first launch)
 │   ├── workspaces/              # Per-agent folders: workspace.json + chains/ + plans.json
+│   ├── app_entry.py             # Frozen-build entry point (PyInstaller)
 │   ├── sequences/ web_sequences/ data/  # Recordings, context.db, models, voices, artifacts/
-│   └── tests/                   # Pytest suite (~100 modules)
+│   ├── docs/                    # User guide, NODE_RUNBOOK.md, business analyses, compatibility docs
+│   ├── utils/                   # App-used vendored source: llama.cpp (engine), nano-graphrag, rdpwrap
+│   ├── benchmarks/              # Engine metrics benches + report.py (same engine_metrics.jsonl)
+│   └── tests/                   # Pytest suite (~100 modules) + execution-skip regressions
 ├── build_pipeline/              # PyInstaller spec, WiX MSI generator, APK build, PowerShell scripts
 ├── keygen/                      # Offline license generation/validation
-├── utils/                       # Vendored engines and toolkits (llama.cpp, ComoRAG, nano-graphrag,
-│                                #   openjev (checkpoint + archived pre-Laya tools), aider, little-coder, rdpwrap, playwright-mcp, …)
-├── docs/                        # User guide, NODE_RUNBOOK.md, business analyses, compatibility docs
+├── utils/                       # Reference checkouts only (ComoRAG, openjev, aider, little-coder, playwright-mcp,
+│                                #   BitNet, ggmlc, …): cloned to borrow code from, never imported by the app or build
 ├── runtime/                     # Runtime shims
-└── tests/                       # Standalone harnesses (execution skip regressions, …)
 ```
 
 ---
@@ -1136,9 +1138,9 @@ LoOperV2/
 ## 22. Licensing & distribution
 
 - Individual use is free: every automation feature and node type, no execution limits.
-- License files are **offline HMAC-signed and hardware-bound** (`keygen/`); no activation servers.
+- License files are **offline HMAC-signed and hardware-bound** by a signer kept off the repository; no activation servers.
 - The enterprise right is **agent export** — compiling a complete agent (the agent's pinned brain chain + transitive assets) into a distributable executable.
-- The packaged MSI installer (WiX) is the recommended path for end users; source runs use `Arrow_setup.bat` (one-shot bootstrap + launcher) or `LoOper.py` (see the root `README.md` for the customer-facing quick start; this file is the technical reference). The Android phone client installs from the APK built by `build_pipeline/build_phone_apk.ps1`.
+- The packaged MSI installer (WiX) is the recommended path for end users; source runs use `Arrow_setup.bat` (one-shot bootstrap + launcher) or `LoOper/app_entry.py` (see the root `README.md` for the customer-facing quick start; this file is the technical reference). The Android phone client installs from the APK built by `build_pipeline/build_phone_apk.ps1`.
 
 ---
 

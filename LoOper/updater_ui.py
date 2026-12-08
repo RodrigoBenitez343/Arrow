@@ -16,14 +16,15 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 
 try:  # LoOper/ on sys.path: the app and the test suite both run that way
-    from updater import (check_for_update, installer_path, log_line, prune_downloads,
+    from updater import (check_for_update, log_line, prune_downloads,
                          start_supervisor)
 except ImportError:  # imported as LoOper.updater_ui
-    from LoOper.updater import (check_for_update, installer_path, log_line,
-                                prune_downloads, start_supervisor)
+    from LoOper.updater import (check_for_update, log_line, prune_downloads,
+                                start_supervisor)
 
 logger = logging.getLogger("looper.updater_ui")
 
@@ -120,115 +121,103 @@ def start_update_poller(parent) -> None:
     _POLLERS.append(timer)
 
 
-def _extract_setup_zip(zip_path, dest_dir):
-    """Extract Arrow_setup.zip and return the program that installs it.
+# An update is the release's files written over this one: the staging folder
+# holds exactly the files that differ, each already checked against the signed
+# sha256. Nothing runs, nothing needs elevation - the MSI exists only for a
+# first install.
+SWAP_SCRIPT = r'''@echo off
+setlocal
+:wait
+tasklist /FI "IMAGENAME eq {exe}" /NH | find /I "{exe}" >nul && (timeout /t 2 /nobreak >nul & goto wait)
+tasklist /FI "IMAGENAME eq {updater}" /NH | find /I "{updater}" >nul && (timeout /t 2 /nobreak >nul & goto wait)
+if exist "{src}\_removed.txt" for /f "usebackq delims=" %%L in ("{src}\_removed.txt") do del /f /q "{dest}\%%L" 2>nul
+robocopy "{src}" "{dest}" /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /XF _removed.txt >nul
+if errorlevel 8 echo %date% %time% copy failed >> "{dest}\\update-failed.txt"
+start "" "{dest}\\{exe}"
+'''
 
-    Arrow_setup.exe when the release carries one (the elevated launcher, see
-    build_pipeline/arrow_setup_launcher.cs), otherwise the bare arrow.msi.
+
+def _payload_dir() -> str:
+    """The install directory an update replaces (frozen app only)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _apply_payload(src) -> bool:
+    """Write the staged files over this install and restart it.
+
+    The running exe and the updater daemon (our child, same directory) both
+    lock their own files, so the copy cannot happen from here: a detached cmd
+    waits for both to exit, copies with the Windows-builtin robocopy, and starts
+    the app again. A failure lands in update-failed.txt beside the app.
     """
-    import zipfile
-    os.makedirs(dest_dir, exist_ok=True)
+    exe = os.path.basename(sys.executable) if getattr(sys, "frozen", False) else "arrow.exe"
+    dest = _payload_dir()
+    script = os.path.join(tempfile.gettempdir(), "arrow-update-%d.cmd" % os.getpid())
     try:
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(dest_dir)
+        with open(script, "w", encoding="ascii", newline="\r\n") as fh:
+            fh.write(SWAP_SCRIPT.format(
+                exe=exe, updater="ArrowUpdater.exe", src=src, dest=dest))
+        # DETACHED_PROCESS | CREATE_NO_WINDOW: it must outlive this process.
+        subprocess.Popen(["cmd", "/c", script],
+                         creationflags=0x00000008 | 0x08000000, close_fds=True)
     except Exception as e:
-        logger.error("Updater: failed to extract %s: %s", zip_path, e)
-        return ""
-    launcher, msi = "", ""
-    for root, _, names in os.walk(dest_dir):
-        for n in names:
-            low = n.lower()
-            if low == "arrow_setup.exe":
-                launcher = os.path.join(root, n)
-            elif low == "arrow.msi":
-                msi = os.path.join(root, n)
-    return launcher or msi
-
-
-def _run_installer(installer) -> bool:
-    """Start the installer, hands off to Windows, return True when it ran.
-
-    Arrow_setup.exe carries a requireAdministrator manifest, so CreateProcess
-    (what subprocess uses) refuses it with error 740 - it has to go through
-    ShellExecute with the runas verb, which is also what raises the UAC prompt.
-    A bare MSI keeps the old path: msiexec /passive, which prompts by itself
-    when the package needs elevation.
-    """
-    if installer.lower().endswith(".exe"):
-        import ctypes
-        result = ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", installer, "/passive", os.path.dirname(installer), 1
-        )
-        if result <= 32:
-            logger.error(
-                "Updater: could not start %s (ShellExecute returned %s)",
-                installer, result,
-            )
-            return False
-        return True
-    # /passive shows progress and raises the UAC prompt the per-machine
-    # MSI needs - the app runs as a standard user, so a fully silent
-    # install would just fail.
-    flags = 0x08000000 if os.name == "nt" else 0
-    subprocess.Popen(["msiexec", "/i", installer, "/passive"], creationflags=flags)
+        logger.error("Updater: could not start the file swap: %s", e)
+        return False
     return True
 
 
 def install_release(result) -> None:
-    """Prompt to install an already-downloaded release, then hand off to msiexec.
+    """Prompt to install an already-downloaded release, then swap its files.
 
     Shared by the background launch check and the manual Check-for-updates
-    dialog, so both follow the same extract -> confirm -> msiexec -> quit path.
+    dialog, so both follow the same confirm -> copy-over -> restart path.
     Must run on the GUI thread (it opens a modal QMessageBox).
     """
     from PyQt5.QtWidgets import QApplication, QMessageBox
 
     version = result.get("version") or "?"
     files = result.get("files") or []
-    msi = installer_path(files)
+    staged = result.get("dir") or ""
+    moved = [f for f in files if f.get("staged")]
+    # What the release dropped: robocopy copies a tree and never removes, so the
+    # peer wrote the names this update deletes beside the files it staged.
+    removed = result.get("removed") or []
     logger.info(
-        "Updater: release %s available (%d files) at %s",
-        version, len(files), result.get("dir"),
+        "Updater: release %s available (%d of %d files to write, %d to delete) at %s",
+        version, len(moved), len(files), len(removed), staged,
     )
-    # The desktop installer ships as Arrow_setup.zip: unpack it so the
-    # launcher/msiexec can run with its external cabinets beside it.
-    if msi and msi.lower().endswith(".zip"):
-        msi = _extract_setup_zip(msi, os.path.dirname(msi))
-    if not msi or not os.path.isfile(msi):
-        logger.error("Updater: downloaded release %s has no installer file", version)
+    if not staged or not os.path.isdir(staged) or not (moved or removed):
+        logger.error("Updater: release %s staged no files to write", version)
         QMessageBox.warning(
             None, "Update",
-            f"Arrow {version} was downloaded but its installer is missing.",
+            f"Arrow {version} was downloaded but nothing is ready to write.\n\n"
+            "Try the update again in a moment.",
         )
         return
     box = QMessageBox()
     box.setWindowTitle("Update available")
     box.setText(f"Arrow {version} is ready to install.")
     box.setInformativeText(
-        "Install now? Arrow will close and Windows will install the update."
+        f"{len(moved)} file(s) will be replaced"
+        + (f" and {len(removed)} removed" if removed else "")
+        + ". Install now? Arrow will close, "
+        "write the new build over its own files and start again."
     )
     box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
     box.setDefaultButton(QMessageBox.Yes)
     if box.exec_() != QMessageBox.Yes:
         logger.info("Updater: user declined to install %s", version)
         return
-    logger.info("Updater: installing %s from %s", version, msi)
-    try:
-        started = _run_installer(msi)
-    except Exception as e:
-        logger.error("Updater: failed to launch installer: %s", e)
-        started = False
-    if not started:
+    logger.info("Updater: writing %s from %s", version, staged)
+    if not _apply_payload(staged):
         QMessageBox.critical(
             None, "Update",
-            f"Could not start the Arrow {version} installer.\n\n"
-            "Windows needs your approval to install it - run the installer "
-            "again and choose Yes when the permission prompt appears.",
+            f"Could not start replacing Arrow with {version}.\n\n"
+            "The downloaded files are still in the staging folder.",
         )
         return
-    # Hand off to the installer; the app must close so its locked exe can be
-    # replaced.  The downloaded cabinets sit beside the MSI, so msiexec
-    # resolves them from the same directory.
     QApplication.instance().quit()
 
 

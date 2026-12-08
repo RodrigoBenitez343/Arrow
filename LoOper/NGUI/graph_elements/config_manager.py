@@ -1044,11 +1044,12 @@ class ConfigManager:
 
             # LLM conditional properties — must be serialized so runtime can evaluate
             if conditional_data.get('condition_type') == 'llm':
-                conditional_data['llm_engine'] = node.get_property('llm_engine') or 'ollama'
+                conditional_data['llm_engine'] = node.get_property('llm_engine') or 'llamacpp'
                 conditional_data['llm_model'] = node.get_property('llm_model') or ''
                 conditional_data['llm_prompt'] = node.get_property('llm_prompt') or ''
                 conditional_data['llm_timeout'] = self._safe_get_float(node, 'llm_timeout', 10.0)
                 conditional_data['llm_use_vision'] = str(node.get_property('llm_use_vision') or 'false').strip().lower() in ('true', '1', 'yes')
+                conditional_data['llm_kv_type'] = node.get_property('llm_kv_type') or ''
 
             # Web-mode conditional fields — serialized so the runtime can
             # evaluate a live-browser condition (player/.../web_conditions.py).
@@ -1061,9 +1062,10 @@ class ConfigManager:
                 conditional_data['web_target_text'] = node.get_property('web_target_text') or ''
                 conditional_data['web_case_sensitive'] = str(node.get_property('web_case_sensitive') or 'false').strip().lower() in ('true', '1', 'yes')
                 conditional_data['web_js'] = node.get_property('web_js') or ''
-                conditional_data['web_llm_engine'] = node.get_property('web_llm_engine') or 'ollama'
+                conditional_data['web_llm_engine'] = node.get_property('web_llm_engine') or 'llamacpp'
                 conditional_data['web_llm_model'] = node.get_property('web_llm_model') or ''
                 conditional_data['web_llm_prompt'] = node.get_property('web_llm_prompt') or ''
+                conditional_data['web_llm_kv_type'] = node.get_property('web_llm_kv_type') or ''
                 conditional_data['web_llm_timeout'] = self._safe_get_float(node, 'web_llm_timeout', 10.0)
                 conditional_data['web_layout_locator'] = node.get_property('web_layout_locator') or ''
                 for _k in ('web_layout_x', 'web_layout_y', 'web_layout_w', 'web_layout_h'):
@@ -1108,6 +1110,7 @@ class ConfigManager:
                 node.get_llm_config() if hasattr(node, "get_llm_config") else {}
             )
             llm_data = {
+                "engine": llm_config.get("engine", ""),
                 "prompt": llm_config.get("prompt", ""),
                 "model": llm_config.get("model", ""),
                 "system_message": llm_config.get("system_message", ""),
@@ -1164,6 +1167,7 @@ class ConfigManager:
                 "llamacpp_gpu_layers": llm_config.get("llamacpp_gpu_layers", 0),
                 "llamacpp_threads": llm_config.get("llamacpp_threads", -1),
                 "llamacpp_context_size": llm_config.get("llamacpp_context_size", 0),
+                "llamacpp_kv_type": llm_config.get("llamacpp_kv_type", ""),
                 "node_id": node.id,
                 "position": node.pos(),
                 "connections": self._get_node_connections(node),
@@ -1313,6 +1317,13 @@ class ConfigManager:
                 "output_variable": config.get("output_variable", "result"),
                 "timeout": config.get("timeout", 30),
                 "description": config.get("description", ""),
+                # Code-generation LLM choice (studio dialog) — persists so the
+                # node keeps its model + KV cache level across save/load.
+                "gen_model": config.get("gen_model", ""),
+                "gen_prompt": config.get("gen_prompt", ""),
+                "use_llamacpp": config.get("use_llamacpp", False),
+                "llamacpp_model_path": config.get("llamacpp_model_path", ""),
+                "llamacpp_kv_type": config.get("llamacpp_kv_type", ""),
                 "input_vars": config.get("input_vars", []),
                 "output_vars": config.get("output_vars", []),
                 "project_files": config.get("project_files", {}),
@@ -1406,6 +1417,7 @@ class ConfigManager:
                 "decision_criterion": config.get("decision_criterion", ""),
                 "decision_evaluator": config.get("decision_evaluator", "llm"),
                 "decision_model": config.get("decision_model", ""),
+                "decision_kv_type": config.get("decision_kv_type", ""),
                 "decision_default": bool(config.get("decision_default", False)),
                 "question_mode": config.get("question_mode", "text"),
                 "choices": config.get("choices", "[]"),
@@ -2012,9 +2024,10 @@ class ConfigManager:
                         node.set_property("web_target_text", cond_data.get("web_target_text", ""))
                         node.set_property("web_case_sensitive", str(cond_data.get("web_case_sensitive", False)).lower())
                         node.set_property("web_js", cond_data.get("web_js", ""))
-                        node.set_property("web_llm_engine", cond_data.get("web_llm_engine", "ollama"))
+                        node.set_property("web_llm_engine", cond_data.get("web_llm_engine", "llamacpp"))
                         node.set_property("web_llm_model", cond_data.get("web_llm_model", ""))
                         node.set_property("web_llm_prompt", cond_data.get("web_llm_prompt", ""))
+                        node.set_property("web_llm_kv_type", cond_data.get("web_llm_kv_type", ""))
                         node.set_property("web_llm_timeout", str(cond_data.get("web_llm_timeout", 10.0)))
                         node.set_property("web_layout_locator", cond_data.get("web_layout_locator", ""))
                         for _wk in ("web_layout_x", "web_layout_y", "web_layout_w", "web_layout_h"):
@@ -2054,11 +2067,12 @@ class ConfigManager:
                     )
                     # LLM conditional properties
                     if condition_type == 'llm':
-                        node.set_property('llm_engine', cond_data.get('llm_engine', 'ollama'))
+                        node.set_property('llm_engine', cond_data.get('llm_engine', 'llamacpp'))
                         node.set_property('llm_model', cond_data.get('llm_model', ''))
                         node.set_property('llm_prompt', cond_data.get('llm_prompt', ''))
                         node.set_property('llm_timeout', str(cond_data.get('llm_timeout', 10.0)))
                         node.set_property('llm_use_vision', str(cond_data.get('llm_use_vision', 'false')).lower())
+                        node.set_property('llm_kv_type', cond_data.get('llm_kv_type', ''))
                     # Set descriptive name matching the condition type (matches GUI behavior)
                     _cond_names = {
                         'code': 'Code Condition',
@@ -2125,6 +2139,7 @@ class ConfigManager:
                     "llm.LLMNode", name="LLM"
                 )
                 if node:
+                    node.set_property("engine", llm_data.get("engine", ""))
                     node.set_property("prompt", llm_data.get("prompt", ""))
                     node.set_property("model", llm_data.get("model", ""))
                     node.set_property(
@@ -2283,6 +2298,9 @@ class ConfigManager:
                     node.set_property(
                         "llamacpp_context_size",
                         str(llm_data.get("llamacpp_context_size", 0)),
+                    )
+                    node.set_property(
+                        "llamacpp_kv_type", llm_data.get("llamacpp_kv_type", "")
                     )
                     # ----------------------------------------
                     position = llm_data.get("position", [0, 0])
@@ -2528,6 +2546,11 @@ class ConfigManager:
                     )
                     node.set_property("timeout", str(code_data.get("timeout", 30)))
                     node.set_property("description", code_data.get("description", ""))
+                    node.set_property("gen_model", code_data.get("gen_model") or "llama3.2:latest")
+                    node.set_property("gen_prompt", code_data.get("gen_prompt") or "")
+                    node.set_property("use_llamacpp", "true" if code_data.get("use_llamacpp") else "false")
+                    node.set_property("llamacpp_model_path", code_data.get("llamacpp_model_path") or "")
+                    node.set_property("llamacpp_kv_type", code_data.get("llamacpp_kv_type") or "")
                     # Custom IO ports
                     node.set_property("input_vars", json.dumps(code_data.get("input_vars", [])))
                     node.set_property("output_vars", json.dumps(code_data.get("output_vars", [])))
@@ -2723,6 +2746,7 @@ class ConfigManager:
                     node.set_property("decision_criterion", input_data.get("decision_criterion", "") or "")
                     node.set_property("decision_evaluator", str(input_data.get("decision_evaluator", "llm") or "llm"))
                     node.set_property("decision_model", input_data.get("decision_model", "") or "")
+                    node.set_property("decision_kv_type", input_data.get("decision_kv_type", "") or "")
                     node.set_property("decision_default", bool(input_data.get("decision_default", False)))
                     node.set_property("question_mode", str(input_data.get("question_mode", "text") or "text"))
                     node.set_property("choices", input_data.get("choices", "[]") or "[]")
