@@ -802,6 +802,7 @@ def wiring_brief(snapshot, node):
             '%s%s' % ({_ports.BRANCH_TRUE: 'true→',
                        _ports.BRANCH_FALSE: 'false→',
                        _ports.BRANCH_EXHAUSTED: 'exhausted→',
+                       _ports.BRANCH_FALLBACK: 'fallback→',
                        _ports.LOOP_OUT: 'loop→'}.get(e.src_role, '→'), e.dst_id)
             for e in outgoing))
     elif not node.is_passive:
@@ -1364,6 +1365,7 @@ def subtree(snapshot, ref, limit=DIGEST_LIMIT):
         for edge in _branch_order(node, snapshot.exec_out_edges(node_id_)):
             marker = {_ports.BRANCH_TRUE: 'true', _ports.BRANCH_FALSE: 'false',
                       _ports.BRANCH_EXHAUSTED: 'exhausted',
+                      _ports.BRANCH_FALLBACK: 'fallback',
                       _ports.LOOP_OUT: 'loop'}.get(edge.src_role, '')
             visit(edge.dst_id, depth + 1, path | {node_id_},
                   marker or None)

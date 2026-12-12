@@ -58,10 +58,11 @@ def start_recording():
     print("⏹ ESC to save and exit")
 
     # Start listeners
-    # The right-Ctrl box is a MARK: swallow its press at the hook (the app under
-    # the cursor must not be dragged) and hand it to on_click, since a swallow
-    # aborts pynput's own dispatch.
-    shield = LeftClickShield(recorder.visual_marker_active, on_click)
+    # The right-Ctrl box and an Insert-marked repeating set are MARKS: swallow
+    # their presses at the hook (the app under the cursor must not be dragged /
+    # opened) and hand them to on_click, since a swallow aborts pynput's own
+    # dispatch.
+    shield = LeftClickShield(recorder.mark_active, on_click)
     mouse_listener = mouse.Listener(
         on_click=on_click, on_scroll=on_scroll, on_move=on_move,
         **shield.listener_options())

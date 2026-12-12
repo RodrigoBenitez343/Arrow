@@ -114,6 +114,11 @@ class SequenceExecutor:
         # a previous web node's values never leak into the next one.
         self._web_page_data = {}
         self._web_entity_exhausted = False
+        # Desktop twin: the last sequence run's repeating-set verdict and whether
+        # an action fallback fired - read by the player to pick the sequence
+        # node's 'entity_exhausted' / 'fallback' branch port.
+        self._desktop_entity_exhausted = False
+        self._desktop_fallback_used = False
 
     def _get_expected_app_context_from_sequence(self, sequence_data):
         try:
@@ -1589,6 +1594,13 @@ enablecredsspsupport:i:1
         Returns:
             bool: True if sequence executed successfully
         """
+        # Per-run branch facts the PLAYER reads after a sequence node ran - the
+        # desktop twin of _web_entity_exhausted: did the repeating sibling set
+        # run out ('entity_exhausted'), and did an action's fallback fire
+        # ('fallback').  Reset here so a previous node can never leak into this
+        # one; SequenceNode.update_output_ports decides whether the ports exist.
+        self._desktop_entity_exhausted = False
+        self._desktop_fallback_used = False
         # Extract sequence file from name field if sequence_file not present
         seq_file = item.get('sequence_file')
         if not seq_file:
@@ -1949,9 +1961,34 @@ enablecredsspsupport:i:1
                     except (ValueError, TypeError) as e:
                         logger.warning(f"Invalid action index '{action_idx}' in action_fallbacks: {e}")
                         continue
+
+            # 3. Per-step match strictness (Sequence Properties -> Steps...).
+            # 'exact' allows no fuzzy template match, so a step whose element is
+            # gone fails instead of clicking a lookalike and routes the node's
+            # 'fallback' port.
+            step_match = item.get('step_match') or {}
+            if isinstance(step_match, dict):
+                for action_idx, mode in step_match.items():
+                    try:
+                        action = sequence_data['actions'][int(action_idx)]
+                    except (ValueError, TypeError, IndexError):
+                        logger.warning(f"Invalid step index '{action_idx}' in step_match")
+                        continue
+                    if isinstance(action, dict) and mode:
+                        action['match_mode'] = str(mode)
+
+            # 4. Auto-scroll the repeating set to rows outside the list's
+            # viewport (Sequence Properties toggle).  Injected onto the repeat
+            # actions only: the replay wheels the list instead of stopping at
+            # the rows that happened to be on screen.
+            auto_scroll = item.get('auto_scroll_repeat', True)
+            for action in sequence_data['actions']:
+                if isinstance(action, dict) and action.get('repeat'):
+                    action['auto_scroll_repeat'] = bool(auto_scroll)
         
             # Create fallback callback that handles sequences and aborts current sequence
             def fallback_callback(fallback_seq_name, action_idx):
+                self._desktop_fallback_used = True
                 if stop_flag and stop_flag():
                     logger.info("Fallback execution stopped by user request")
                     return
@@ -2019,6 +2056,17 @@ enablecredsspsupport:i:1
                         set_sandbox_agent_url(app_ctx.get("rdp_agent_url"))
                     
                 player.play_sequence(fallback_callback=fallback_callback, stop_flag=stop_flag)
+                # A step that could not be performed is the node's 'fallback'
+                # branch verdict: either a configured fallback sequence ran
+                # (callback above) or playback aborted with no fallback at all.
+                self._desktop_fallback_used = bool(
+                    self._desktop_fallback_used
+                    or getattr(player, 'action_failed', False))
+                # The repeating set running out is the node's branch verdict:
+                # with the 'entity_exhausted' toggle ON the node routes that
+                # port instead of its base 'output'.
+                self._desktop_entity_exhausted = bool(
+                    getattr(player, 'repeat_exhausted', False))
                 try:
                     if self.fallback_handler is not None:
                         lac = getattr(player, "last_app_context", None)

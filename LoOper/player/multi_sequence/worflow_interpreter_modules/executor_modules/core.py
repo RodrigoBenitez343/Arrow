@@ -641,6 +641,28 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
             if node['type'] == 'sequence':
                 with self._screen_guard(node):
                     success = self._execute_sequence_node(node, stop_flag) is not None
+                # Branch verdicts, gated on the ports being ON and wired: an
+                # action fallback firing outranks the repeating set running
+                # out, which outranks the base 'output' (see
+                # _sequence_branch_port).  Read via the node like a
+                # conditional's verdict so a reload/loop-back re-derives it.
+                if success and self._is_branch_source(node):
+                    _port = self._sequence_branch_port(
+                        node,
+                        exhausted=bool(getattr(
+                            self.sequence_executor,
+                            '_desktop_entity_exhausted', False)),
+                        fallback_used=bool(getattr(
+                            self.sequence_executor,
+                            '_desktop_fallback_used', False)),
+                    )
+                    conditional_result = _port != 'output'
+                    node['last_branch_port'] = _port
+                    node['last_conditional_result'] = conditional_result
+                    if 'data' in node:
+                        node['data']['last_branch_port'] = _port
+                    logger.info("Sequence %s branch port=%s",
+                                current_node_id, _port)
             elif node['type'] == 'web_sequence':
                 success = self._execute_web_sequence_node(node, stop_flag) is not None
                 # The repeating-element set running out is this node's branch
@@ -963,12 +985,12 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
                 if self._is_branch_source(node):
                     if branch_node:
                         next_nodes.append(branch_node)
-                    # Orchestrator and WEB SEQUENCE branch ports are
-                    # multi-output: EVERY target of the taken bucket drives,
-                    # not only the first (which serves as the chosen-branch
-                    # marker for the dependency gate).
+                    # Orchestrator, WEB SEQUENCE and desktop SEQUENCE branch
+                    # ports are multi-output: EVERY target of the taken bucket
+                    # drives, not only the first (which serves as the chosen-
+                    # branch marker for the dependency gate).
                     if (self._is_orchestrator_like(node)
-                            or str(node.get('type')) == 'web_sequence'):
+                            or str(node.get('type')) in ('web_sequence', 'sequence')):
                         _b_conns = node.get('connections', {}) or {}
                         if isinstance(_b_conns, dict):
                             for _c in (_b_conns.get(_chosen_bucket) or []):

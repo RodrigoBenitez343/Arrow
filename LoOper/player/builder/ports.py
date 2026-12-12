@@ -29,6 +29,7 @@ EXEC_OUT = 'exec_out'
 BRANCH_TRUE = 'branch_true'
 BRANCH_FALSE = 'branch_false'
 BRANCH_EXHAUSTED = 'branch_exhausted'
+BRANCH_FALLBACK = 'branch_fallback'
 LOOP_OUT = 'loop_out'
 DATA_IN = 'data_in'
 DATA_OUT = 'data_out'
@@ -45,7 +46,8 @@ NAMED_OUT = 'named_out'
 
 #: Roles an execution walk follows (in order of preference when a node has
 #: several: the base exec output first, then the branch ports).
-EXEC_ROLES = (EXEC_OUT, BRANCH_TRUE, BRANCH_FALSE, BRANCH_EXHAUSTED, LOOP_OUT)
+EXEC_ROLES = (EXEC_OUT, BRANCH_TRUE, BRANCH_FALSE, BRANCH_EXHAUSTED,
+              BRANCH_FALLBACK, LOOP_OUT)
 #: Roles that consume execution.
 EXEC_SINK_ROLES = (EXEC_IN,)
 
@@ -56,6 +58,7 @@ ROLE_LABEL = {
     BRANCH_TRUE: 'branch true',
     BRANCH_FALSE: 'branch false',
     BRANCH_EXHAUSTED: 'branch exhausted',
+    BRANCH_FALLBACK: 'branch fallback',
     LOOP_OUT: 'loop out',
     DATA_IN: 'data in',
     DATA_OUT: 'data out',
@@ -116,7 +119,8 @@ def _p(role, meaning):
 PORT_TABLE = {
     'input': {
         'in': {
-            'input': _p(EXEC_IN, _EXEC_TRIGGER + ' (the upstream value rides it)'),
+            'input': _p(EXEC_IN, _EXEC_TRIGGER),
+            'data': _p(DATA_IN, 'upstream data the node carries/forwards (same channel as every node)'),
         },
         'out': {
             'output': _p(EXEC_OUT, _NEXT + '; carries nothing'),
@@ -177,7 +181,18 @@ PORT_TABLE = {
     },
     'sequence': {
         'in': {'input': _p(EXEC_IN, _EXEC_TRIGGER)},
-        'out': {'output': _p(EXEC_OUT, _NEXT)},
+        'out': {
+            'output': _p(EXEC_OUT, _NEXT + ' — taken when neither branch fires'),
+            # Toggled branch ports (branch_items): off = the port does not
+            # exist at all.  Priority per run: fallback > entity_exhausted >
+            # output.
+            'entity_exhausted': _p(BRANCH_EXHAUSTED,
+                                   'the repeating sibling set has nothing left to click '
+                                   '(toggle: entity_exhausted)'),
+            'fallback': _p(BRANCH_FALLBACK,
+                           'a step could not be performed: no match, error, or its '
+                           "fallback sequence ran (toggle: fallback)"),
+        },
     },
     'action': {
         'in': {'input': _p(EXEC_IN, _EXEC_TRIGGER)},
@@ -247,6 +262,7 @@ MODE_PORTS = {
     'conditional': ('output',),
     'web_sequence': ('page_text', 'page_html', 'title', 'url',
                      'entity_exhausted'),
+    'sequence': ('entity_exhausted', 'fallback'),
 }
 
 #: Roles a data edge may flow INTO.

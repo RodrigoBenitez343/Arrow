@@ -13,7 +13,9 @@ most-used commands are never a click away inside a dropdown.
 import logging
 
 from PyQt5.QtCore import Qt, QSize, pyqtSignal
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QToolButton, QWidget
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QWidget
+
+from .hover_button import HoverGlowToolButton
 
 from ..constants import ACCENT_COLOR, SIDE_PANEL_BG
 from ..i18n import _
@@ -73,13 +75,9 @@ class FloatDockBar(QWidget):
 
         self._buttons = {}
         for key, icon_name, label in items:
-            btn = QToolButton(self._content_frame)
-            btn.setCheckable(True)
-            btn.setFixedSize(BUTTON_SIZE, BUTTON_SIZE)
+            btn = HoverGlowToolButton("", size=BUTTON_SIZE, icon=BUTTON_ICON, parent=self._content_frame)
             ico = None
             if node_icons:
-                # Wear the exact icon the node type uses (get_node_icon), so a
-                # list's switcher and the nodes inside it are the same family.
                 try:
                     from .collapsible_toolbar import get_node_icon
                     ico = get_node_icon(icon_name, BUTTON_ICON)
@@ -92,22 +90,6 @@ class FloatDockBar(QWidget):
                 btn.setIconSize(QSize(BUTTON_ICON, BUTTON_ICON))
             btn.setToolTip(label)
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setStyleSheet(
-                f"""
-                QToolButton {{
-                    background-color: {SIDE_PANEL_BG};
-                    border: 1px solid rgba(255, 255, 255, 0.08);
-                    border-radius: 10px;
-                }}
-                QToolButton:checked {{
-                    background-color: {ACCENT_COLOR};
-                    border-color: {ACCENT_COLOR};
-                }}
-                QToolButton:hover {{
-                    border-color: {ACCENT_COLOR};
-                }}
-                """
-            )
             btn.clicked.connect(lambda _c=False, k=key: self.panel_requested.emit(k))
             lay.addWidget(btn)
             self._buttons[key] = btn
@@ -122,7 +104,7 @@ class FloatDockBar(QWidget):
             btn.setChecked(k == key)
 
 
-class CanvasSideButton(QToolButton):
+class CanvasSideButton(HoverGlowToolButton):
     """A checkable icon button pinned to the canvas edge.
 
     Used for the Builder chat toggle: same surface family as the dock row,
@@ -130,29 +112,9 @@ class CanvasSideButton(QToolButton):
     """
 
     def __init__(self, icon_name, tooltip, parent=None):
-        super().__init__(parent)
-        self.setCheckable(True)
-        # Same size as the dock row's buttons so the row and this float match.
-        self.setFixedSize(BUTTON_SIZE, BUTTON_SIZE)
+        super().__init__("", size=BUTTON_SIZE, icon=BUTTON_ICON,
+                         parent=parent, tooltip=tooltip)
         ico = tabler_qicon(icon_name, BUTTON_ICON)
         if ico is not None and not ico.isNull():
             self.setIcon(ico)
             self.setIconSize(QSize(BUTTON_ICON, BUTTON_ICON))
-        self.setToolTip(tooltip)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setStyleSheet(
-            f"""
-            QToolButton {{
-                background-color: {SIDE_PANEL_BG};
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 10px;
-            }}
-            QToolButton:checked {{
-                background-color: {ACCENT_COLOR};
-                border-color: {ACCENT_COLOR};
-            }}
-            QToolButton:hover {{
-                border-color: {ACCENT_COLOR};
-            }}
-            """
-        )

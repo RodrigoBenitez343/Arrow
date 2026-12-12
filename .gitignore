@@ -226,6 +226,11 @@ automation.log*
 graphify-out/
 
 # -----------------------------------------------------------------------------
+# agents/ — local agent workspace (AGENTS.md + MCP codebase-memory clone)
+# -----------------------------------------------------------------------------
+agents/
+
+# -----------------------------------------------------------------------------
 # Secrets & private artifacts
 # -----------------------------------------------------------------------------
 # The whole offline license tree stays private: the validator logic in source is

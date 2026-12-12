@@ -111,3 +111,30 @@ def test_listener_options_are_gated_on_windows():
         assert set(options) == {"win32_event_filter"}
     else:
         assert options == {}  # win32_event_filter is a Windows-only option
+
+
+def test_marking_a_repeat_set_swallows_its_clicks():
+    """An Insert-marked repeating set is a MARK like the right-Ctrl box: the two
+    clicks that define it must never land in the app (the first one would open
+    the mail / select the file being marked)."""
+    recorder_mod = pytest.importorskip("recorder.element_recorder")
+
+    class _Keys:
+        def __init__(self, insert=False, visual=False):
+            self._insert, self._visual = insert, visual
+
+        def marker_active(self):
+            return self._insert
+
+        def visual_active(self):
+            return self._visual
+
+    def armed_by(insert=False, visual=False):
+        recorder = recorder_mod.ElementRecorder.__new__(recorder_mod.ElementRecorder)
+        recorder.keyboard_handler = _Keys(insert, visual)
+        return recorder.mark_active()
+
+    assert armed_by() is False
+    assert armed_by(insert=True) is True        # Insert held -> repeat mark
+    assert armed_by(visual=True) is True        # right Ctrl held -> visual box
+

@@ -6,7 +6,7 @@ from difflib import SequenceMatcher
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QToolButton,
     QFrame, QSizePolicy, QApplication, QGraphicsDropShadowEffect,
-    QLineEdit, QComboBox, QScrollArea, QGridLayout, QMessageBox
+    QLineEdit, QComboBox, QScrollArea, QGridLayout
 )
 from PyQt5.QtCore import Qt, QPoint, QSize, QTimer, QMimeData, QPropertyAnimation, QEasingCurve, QAbstractAnimation
 from PyQt5.QtCore import QFileSystemWatcher
@@ -574,18 +574,14 @@ class ActionsToolbar(QWidget):
         outer.addStretch(1)
 
         # Floating toggle button (solid triangle) centered under the actions frame
-        self._toggle_btn_actions = QToolButton(self.graph_view)
-        self._toggle_btn_actions.setToolTip(_("Toggle Actions Toolbar"))
+        from .hover_button import HoverGlowToolButton
         ico2 = make_toggle_triangle_icon('UP', 14, GRAPH_PLANE)
-        self._toggle_btn_actions.setIcon(ico2)
+        self._toggle_btn_actions = HoverGlowToolButton(
+            "", size=28, icon=14, parent=self.graph_view,
+            tooltip=_("Toggle Actions Toolbar"), icon_qicon=ico2)
         self._toggle_btn_actions.setIconSize(QSize(14, 14))
         self._toggle_btn_actions.setAutoRaise(True)
         self._toggle_btn_actions.setCursor(Qt.PointingHandCursor)
-        self._toggle_btn_actions.setFixedSize(24, 28)
-        self._toggle_btn_actions.setStyleSheet(
-            f"QToolButton {{ background-color: transparent; border: none; }}"
-            f"QToolButton:hover {{ background-color: rgba(255,255,255,0.06); border-radius: 4px; }}"
-        )
         self._toggle_btn_actions.clicked.connect(self._toggle_actions_toolbar)
         try:
             QTimer.singleShot(0, self._position_actions_toggle)
@@ -832,21 +828,15 @@ class ActionsToolbar(QWidget):
 
         Desktop sequences and web sessions are separate recorders (and land in
         different folders), so the choice is made explicit here instead of
-        silently defaulting to the desktop one.
+        silently defaulting to the desktop one.  The prompt itself is shared
+        with the canvas radial menu's Record card.
         """
         try:
-            box = QMessageBox(self)
-            box.setWindowTitle(_("Record"))
-            box.setText(_("What do you want to record?"))
-            web_btn = box.addButton(_("Web sequence"), QMessageBox.AcceptRole)
-            desk_btn = box.addButton(_("Desktop sequence"), QMessageBox.AcceptRole)
-            box.addButton(QMessageBox.Cancel)
-            box.exec_()
-            clicked = box.clickedButton()
-            if clicked is web_btn:
-                self._record_kind_chosen('web')
-            elif clicked is desk_btn:
-                self._record_kind_chosen('desktop')
+            from ..dialogs.record_target import ask_record_target
+
+            kind = ask_record_target(self)
+            if kind:
+                self._record_kind_chosen(kind)
         except Exception as e:
             logger.error(f"Record prompt failed: {e}")
 

@@ -1357,6 +1357,13 @@ class ConditionalMixin:
             # that port once the repeating-element set is done, and to its
             # base 'output' while elements are still left to click.
             branch = 'entity_exhausted' if result else 'output'
+        elif str(node.get('type')) == 'sequence':
+            # Desktop twin: the run itself reported the port it takes
+            # ('fallback' > 'entity_exhausted' > 'output').
+            branch = str(data.get('last_branch_port')
+                         or node.get('last_branch_port') or '')
+            if not branch:
+                branch = 'entity_exhausted' if result else 'output'
         else:
             # Determine which branch to follow based on result
             branch = 'true' if result else 'false'
@@ -1467,7 +1474,7 @@ class ConditionalMixin:
                 # _get_output_connected_nodes) so a Context node fed via the
                 # LLM 'context' port is still reachable.
                 EXEC_PORTS = ('output', 'true', 'false', 'error', 'route',
-                              'entity_exhausted')
+                              'entity_exhausted', 'fallback')
 
                 # Check for dict-style connections (e.g. {'output': [{'node_id': '...'}]})
                 if isinstance(conns, dict):

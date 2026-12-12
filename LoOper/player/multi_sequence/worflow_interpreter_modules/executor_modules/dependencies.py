@@ -6,6 +6,35 @@ logger = logging.getLogger(__name__)
 #: dialog puts this port on the node; execution follows it instead of the base
 #: 'output' once every matching repeating element has been clicked.
 WEB_EXHAUSTED_PORT = 'entity_exhausted'
+#: A desktop sequence node's second branch port: taken when a step could not
+#: be performed (no match, error, or its fallback sequence ran).  Same toggle
+#: contract as the web node's branch port.
+SEQUENCE_FALLBACK_PORT = 'fallback'
+#: Every branch port a sequence (desktop or web) node can expose.
+SEQUENCE_BRANCH_PORTS = (SEQUENCE_FALLBACK_PORT, WEB_EXHAUSTED_PORT)
+
+
+def _is_decision_input(node):
+    """True for an Input node that routes on a decision (decision_mode or a
+    routed yes/no answer).
+
+    Such a node judges INFORMATION inserted on its 'data' input port (a
+    passthrough Input's 'data' output, an LLM's 'context' output), so that
+    edge is an execution dependency for it: the decision cannot run before
+    the information exists.  For every other node a named port stays a
+    data-only edge that never gates readiness.
+    """
+    try:
+        node = node or {}
+        if str(node.get('type')) != 'input':
+            return False
+        data = node.get('data') or {}
+        for key in ('decision_mode', 'route_on_answer'):
+            if str(data.get(key, False)).strip().lower() in ('true', '1', 'yes', 'on'):
+                return True
+    except Exception:
+        return False
+    return False
 
 class DependenciesMixin:
     def _find_all_starting_nodes(self):
@@ -145,15 +174,18 @@ class DependenciesMixin:
                         # Without this, ContextNodes are never scheduled and LLM downstream
                         # nodes read empty context (pre-initialized value).
                         if output_type not in ('output', 'true', 'false', 'context',
-                                               WEB_EXHAUSTED_PORT) and (not (completed_node.get('type') == 'code' and output_type == (completed_node.get('last_output_port') or 'output'))):
+                                               WEB_EXHAUSTED_PORT,
+                                               SEQUENCE_FALLBACK_PORT) and (not (completed_node.get('type') == 'code' and output_type == (completed_node.get('last_output_port') or 'output'))):
                             continue
                         # Context port → non-context targets (e.g. Output nodes) are data
                         # supplements already handled via their 'output' connection.
                         # Only 'context' → context-type targets need explicit scheduling
                         # so the ContextNode's _execute_context_node builds structured context
-                        # before downstream LLMs read from it.
+                        # before downstream LLMs read from it.  A decision Input is the
+                        # other consumer that MUST wait for 'context'/'data' info.
                         if output_type == 'context' and target_node.get('type') != 'context':
-                            continue
+                            if not _is_decision_input(target_node):
+                                continue
                         if self._are_all_dependencies_satisfied(target_node_id, completed_nodes):
                             if target_node_id not in newly_ready:
                                 newly_ready.append(target_node_id)
@@ -206,18 +238,21 @@ class DependenciesMixin:
         achieved, 'route' when not) only when a ``route`` connection is
         actually wired.  A web sequence branches on whether its repeating
         element set ran out ('entity_exhausted' when it did, else 'output'),
-        and only when that port is ON and wired.  An unwired routing flag keeps
-        the node on the normal output path.
+        and only when that port is ON and wired.  A desktop sequence branches
+        the same way on 'entity_exhausted' plus 'fallback' (an action fallback
+        fired).  An unwired routing flag keeps the node on the normal output
+        path.
         """
         try:
             node = node or {}
             ntype = node.get('type')
             if ntype == 'conditional':
                 return True
-            if ntype == 'web_sequence':
+            if ntype in ('web_sequence', 'sequence'):
                 conns = node.get('connections', {})
-                return isinstance(conns, dict) and bool(
-                    conns.get(WEB_EXHAUSTED_PORT))
+                if not isinstance(conns, dict):
+                    return False
+                return any(bool(conns.get(port)) for port in SEQUENCE_BRANCH_PORTS)
             if ntype == 'orchestrator':
                 conns = node.get('connections', {})
                 return isinstance(conns, dict) and bool(conns.get('route'))
@@ -247,13 +282,33 @@ class DependenciesMixin:
         except Exception:
             return False
 
+    @staticmethod
+    def _sequence_branch_port(node, exhausted=False, fallback_used=False):
+        """Which branch port a DESKTOP sequence run takes.
+
+        Priority: 'fallback' (an action's fallback sequence ran) then
+        'entity_exhausted' (the repeating set has nothing left to click), else
+        the base 'output'.  A port only wins when it is actually wired, so a
+        toggled-but-unconnected port can never swallow the continuation.
+        """
+        conns = (node or {}).get('connections') or {}
+        if not isinstance(conns, dict):
+            return 'output'
+        if fallback_used and conns.get(SEQUENCE_FALLBACK_PORT):
+            return SEQUENCE_FALLBACK_PORT
+        if exhausted and conns.get(WEB_EXHAUSTED_PORT):
+            return WEB_EXHAUSTED_PORT
+        return 'output'
+
     def _branch_buckets(self, node, result):
         """The ``(taken, untaken)`` output buckets of a branch source.
 
         One authority for every branch shape: conditionals and decision
         Inputs pick true/false, orchestrators (and LLM nodes in orchestrator
         mode) pick output/route on fulfilment, a web sequence picks
-        output/entity_exhausted on the repeating-element set running out.
+        output/entity_exhausted on the repeating-element set running out.  A
+        desktop sequence picks whatever the run reported in
+        ``last_branch_port`` ('fallback' > 'entity_exhausted' > 'output').
         """
         ntype = str((node or {}).get('type') or '')
         try:
@@ -262,6 +317,12 @@ class DependenciesMixin:
             orchestrator_like = ntype == 'orchestrator'
         if ntype == 'web_sequence':
             hit, miss = WEB_EXHAUSTED_PORT, 'output'
+        elif ntype == 'sequence':
+            port = str((node or {}).get('last_branch_port') or '')
+            if port not in SEQUENCE_BRANCH_PORTS:
+                port = WEB_EXHAUSTED_PORT if result else 'output'
+            return (port, 'output') if port != 'output' else (
+                'output', WEB_EXHAUSTED_PORT)
         elif orchestrator_like:
             hit, miss = 'output', 'route'
         else:
@@ -303,7 +364,8 @@ class DependenciesMixin:
         # execution graph and would cause false loop-back detection (see
         # _find_newly_ready_nodes for the matching filtering logic used during
         # dependency scanning).
-        EXECUTION_PORTS = {'output', 'true', 'false', 'error', 'route'}
+        EXECUTION_PORTS = {'output', 'true', 'false', 'error', 'route',
+                           WEB_EXHAUSTED_PORT, SEQUENCE_FALLBACK_PORT}
         for output_type, output_connections in connections.items():
             if not isinstance(output_connections, list):
                 continue
@@ -527,9 +589,10 @@ class DependenciesMixin:
         # inputs even when they use the base 'input' port — the conditional
         # gating below handles their branch semantics.
         filtered_inputs = []
+        _gates_data = _is_decision_input(node)
         for _inp in inputs:
             ip = str(_inp.get('input_port', 'input'))
-            if ip != 'input':
+            if ip != 'input' and not (_gates_data and ip == 'data'):
                 continue  # Named ports are data-only, never block
             if _inp['from_node'] in self.skipped_nodes:
                 continue
@@ -757,7 +820,7 @@ class DependenciesMixin:
             return False
         # Ports that carry execution flow (not data)
         EXECUTION_PORTS = {'output', 'true', 'false', 'error', 'route',
-                           WEB_EXHAUSTED_PORT}
+                           WEB_EXHAUSTED_PORT, SEQUENCE_FALLBACK_PORT}
         visited = {start_id}
         if exclude_node:
             visited.add(exclude_node)

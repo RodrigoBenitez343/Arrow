@@ -113,16 +113,24 @@ class InputOperationsMixin:
                 )
             elif hasattr(node, 'rebuild_decision_ports'):
                 node.rebuild_decision_ports()
-            # Edit-time hint: while routing is enabled the true/false ports own
-            # the flow; a leftover 'output' wiring is ignored at runtime.
+            # Edit-time hint: the base 'output' keeps driving the next node
+            # whenever the true/false branches are NOT wired.  Wiring both the
+            # branches and 'output' makes the continuation ambiguous (the
+            # executor follows the branches), so flag it.
             try:
                 if config.get('decision_mode') or config.get('route_on_answer'):
-                    _out_port = node.output_ports().get('output') if hasattr(node, 'output_ports') else None
-                    if _out_port is not None and _out_port.connected_ports():
+                    _ports = node.output_ports() if hasattr(node, 'output_ports') else {}
+                    _out_port = _ports.get('output')
+                    _branch_wired = any(
+                        bool(_ports.get(p) is not None and _ports[p].connected_ports())
+                        for p in ('true', 'false')
+                    )
+                    if (_branch_wired and _out_port is not None
+                            and _out_port.connected_ports()):
                         logger.warning(
-                            "Input %s routes on true/false but its 'output' port "
-                            "still has connections — they are ignored while "
-                            "routing is enabled", node.id,
+                            "Input %s has both true/false branches and 'output' "
+                            "wired — the branches own the flow, the 'output' "
+                            "wires are ignored", node.id,
                         )
             except Exception:
                 pass

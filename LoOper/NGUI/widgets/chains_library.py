@@ -1507,17 +1507,14 @@ class ChainsLibrary(QWidget):
         main_layout.addWidget(self._content_frame)
 
         # Toggle button
-        self._toggle_btn = QToolButton(self.graph_view)
+        from .hover_button import HoverGlowToolButton
         ico = make_toggle_triangle_icon('LEFT', 14, GRAPH_PLANE)
-        self._toggle_btn.setIcon(ico)
+        self._toggle_btn = HoverGlowToolButton(
+            "", size=28, icon=14, parent=self.graph_view,
+            tooltip=_("Toggle Library Panel"), icon_qicon=ico)
         self._toggle_btn.setIconSize(QSize(14, 14))
-        self._toggle_btn.setFixedSize(24, 28)
-        self._toggle_btn.setCursor(Qt.PointingHandCursor)
         self._toggle_btn.setAutoRaise(True)
-        self._toggle_btn.setStyleSheet(
-            f"QToolButton {{ background-color: transparent; border: none; }}"
-            f"QToolButton:hover {{ background-color: rgba(255,255,255,0.06); border-radius: 4px; }}"
-        )
+        self._toggle_btn.setCursor(Qt.PointingHandCursor)
         self._toggle_btn.clicked.connect(self._toggle_panel)
         
         # Initial list refresh (start with sequences visible by default)

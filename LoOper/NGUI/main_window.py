@@ -183,6 +183,10 @@ class MainWindow(QMainWindow):
     # hide/restore onto the GUI thread (see _screen_access_begin).
     _screenHideRequested = pyqtSignal()
     _screenShowRequested = pyqtSignal()
+    # A recording ended (sequence name) on the recorder's worker thread: queued
+    # to the GUI thread so the window comes back AND the canvas can insert the
+    # sequence node it asked for.
+    _recordingFinished = pyqtSignal(str)
     
     def __init__(self):
         logger.info("Initializing MainWindow")
@@ -351,6 +355,8 @@ class MainWindow(QMainWindow):
                 self._screen_hide_now, Qt.BlockingQueuedConnection)
             self._screenShowRequested.connect(
                 lambda: self._screen_restore_timer.start(), Qt.QueuedConnection)
+            self._recordingFinished.connect(self._on_recording_finished,
+                                            Qt.QueuedConnection)
             try:
                 from player.execution_overlay_bus import bus as _exec_bus
                 _exec_bus.set_screen_hooks(
@@ -589,7 +595,8 @@ class MainWindow(QMainWindow):
 
     def _build_window_controls(self):
         """Minimize / maximize-restore / close (top-right corner)."""
-        from PyQt5.QtWidgets import QHBoxLayout, QWidget
+        from PyQt5.QtWidgets import QHBoxLayout, QWidget, QLabel
+        from .constants import RED_PRIMARY
 
         bar = QWidget()
         lay = QHBoxLayout(bar)
@@ -597,6 +604,17 @@ class MainWindow(QMainWindow):
         # screen top border when the window is maximized.
         lay.setContentsMargins(2, 5, 8, 5)
         lay.setSpacing(2)
+        # Stretch spacer: pushes the buttons (and the EXPERIMENTAL badge) to
+        # the right edge regardless of window width — at any resolution/DPI.
+        lay.addStretch(1)
+        # "EXPERIMENTAL" badge — shown only while agent mode is active.
+        self._experimental_badge = QLabel(bar)
+        self._experimental_badge.setText("EXPERIMENTAL")
+        self._experimental_badge.setStyleSheet(
+            f"QLabel {{ color: {RED_PRIMARY}; font-weight: bold; font-size: 12px; }}"
+        )
+        self._experimental_badge.setVisible(False)
+        lay.addWidget(self._experimental_badge)
         lay.addWidget(self._make_top_button(
             bar, "MINUS", _("Minimize"), self.showMinimized))
         lay.addWidget(self._make_top_button(
@@ -698,6 +716,9 @@ class MainWindow(QMainWindow):
             else:
                 btn.setIcon(_tabler_qicon("MESSAGE_2", 16))
                 btn.setToolTip(_("Agent mode"))
+        badge = getattr(self, '_experimental_badge', None)
+        if badge is not None:
+            badge.setVisible(self._agent_mode_active)
         self._relayout_top_bar()
 
     def _agent_dot_live(self) -> bool:
@@ -1643,7 +1664,13 @@ class MainWindow(QMainWindow):
             pass
 
     def record_sequence(self):
-        """Starts the recording process with user input for sequence name"""
+        """Starts the recording process with user input for sequence name.
+
+        Returns True only when recording actually started (False when the name
+        prompt was cancelled): the canvas asks for this so a pending "insert
+        the recorded sequence node here" request is dropped instead of firing
+        on the next recording started from anywhere else.
+        """
         logger.info("Record sequence requested")
         try:
             # Get sequence name from user
@@ -1658,6 +1685,7 @@ class MainWindow(QMainWindow):
             if ok and sequence_name.strip():
                 logger.info(f"Starting recording for sequence: {sequence_name.strip()}")
                 self.start_recording(sequence_name.strip())
+                return True
             elif ok:
                 logger.warning("User provided empty sequence name")
                 QMessageBox.warning(self, _("Invalid Input"), _("Please enter a valid sequence name."))
@@ -1667,6 +1695,7 @@ class MainWindow(QMainWindow):
             logger.error(f"Error in record_sequence: {str(e)}")
             logger.error(f"Traceback: {traceback.format_exc()}")
             QMessageBox.critical(self, _("Recording Error"), f"Failed to start recording: {str(e)}")
+        return False
 
     def execute_chain_config(self, chain_config):
         """Execute a specific chain configuration."""
@@ -2260,10 +2289,13 @@ class MainWindow(QMainWindow):
                     # A right-Ctrl visual-search box TELLS the recorder what to
                     # search for, so its press must never reach the app under
                     # the cursor (that is what turns the box into a real file
-                    # drag / canvas stroke).  The shield swallows it at the hook
-                    # and hands it to on_click by hand - suppressing aborts
-                    # pynput's own dispatch, so the recording still sees it.
-                    shield = LeftClickShield(recorder.visual_marker_active, on_click)
+                    # drag / canvas stroke).  Same for an Insert-marked repeating
+                    # set: the mark only teaches replay what the set looks like,
+                    # so marking a row must not open / select it.  The shield
+                    # swallows both at the hook and hands them to on_click by
+                    # hand - suppressing aborts pynput's own dispatch, so the
+                    # recording still sees them.
+                    shield = LeftClickShield(recorder.mark_active, on_click)
                     try:
                         mouse_listener = mouse.Listener(
                             on_move=on_move, on_click=on_click, on_scroll=on_scroll,
@@ -2307,9 +2339,14 @@ class MainWindow(QMainWindow):
                     print(f"\n✅ Recording '{sequence_name}' saved successfully!")
                     thread_logger.info(f"Recording completed successfully for sequence: {sequence_name}")
                     
-                    # Restore window using Qt's thread-safe mechanism
+                    # Restore window using Qt's thread-safe mechanism.  NOT a
+                    # QTimer.singleShot: this runs on the recorder's
+                    # event-loop-less worker thread, where the timer would never
+                    # fire (see recording_overlay.py).  The queued signal lands
+                    # on the GUI thread, which restores the window and lets the
+                    # canvas insert this recording where it was asked for.
                     thread_logger.debug("Requesting window restoration on main thread")
-                    QTimer.singleShot(0, lambda: self._restore_window())
+                    self._recordingFinished.emit(sequence_name)
                 except Exception as e:
                     thread_logger.error(f"Failed to initialize recording: {str(e)}")
                     thread_logger.error(f"Recording initialization traceback: {traceback.format_exc()}")
@@ -2511,8 +2548,30 @@ class MainWindow(QMainWindow):
         self._poll_agent_dot()
         self.update()
     
+    def _on_recording_finished(self, sequence_name=''):
+        """GUI thread: a recording just ended (ESC).
+
+        Bring the app back, then let the canvas insert the recorded sequence
+        node — a recording that was never asked to land on the canvas (toolbar
+        Record) has no pending spot there and inserts nothing.
+        """
+        try:
+            self._restore_window()
+        except Exception as e:
+            logger.error(f"Restoring the window after recording failed: {e}")
+        try:
+            self.graph_view.finish_recorded_sequence(sequence_name)
+        except Exception as e:
+            logger.error(f"Inserting the recorded sequence failed: {e}")
+
     def _handle_recording_error(self, error_msg):
         """Handle recording error and restore window (thread-safe)"""
+        try:
+            # Nothing was recorded, so a 'place it on the canvas' request from
+            # the radial Record card must not fire on the NEXT recording.
+            self.graph_view.cancel_pending_sequence_insert()
+        except Exception:
+            pass
         self._restore_window()
         QMessageBox.critical(self, _("Recording Error"), _("Recording failed: {error}").format(error=error_msg))
 

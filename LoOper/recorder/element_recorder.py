@@ -186,6 +186,17 @@ class ElementRecorder:
         except Exception:
             return False
 
+    def mark_active(self):
+        """True while ANY marking gesture is held (repeat Insert or right-Ctrl).
+
+        Public: the recording input shield arms on this, so the presses that
+        MARK a repeating set are swallowed at the OS level instead of landing in
+        the app under the cursor.  Marking two sibling rows must not open the
+        first mail / select the first file - the mark only TELLS replay what the
+        set looks like.
+        """
+        return self._marker_active() or self.visual_marker_active()
+
     def _emit_action(self, action, mark_x, mark_y):
         """Record an action, applying the Insert repeating-element marker.
 
@@ -245,6 +256,11 @@ class ElementRecorder:
                 print("\n[MARK] Repeating set defined - replay clicks each sibling row")
                 return True
             # Not a sibling pair: flush the old candidate, buffer this one.
+            print("\n[MARK] Not sibling rows: ct %s/%s class %r/%r" % (
+                (anchor.get('desc') or {}).get('control_type'),
+                desc.get('control_type'),
+                (anchor.get('desc') or {}).get('class_name'),
+                desc.get('class_name')))
             self._flush_repeat_anchor()
         self._repeat_anchor = {'action': action, 'desc': desc}
         print("\n[MARK] Marked a repeating row - Insert+click a sibling row to define the set")

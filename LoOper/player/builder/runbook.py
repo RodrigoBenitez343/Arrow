@@ -26,7 +26,7 @@ RUNBOOK: Dict[str, dict] = {
             "carry, or a user question) and feeds it downstream; decision mode "
             "also judges it and routes true/false."
         ),
-        "ports_in": ("input",),
+        "ports_in": ("input", "data"),
         "ports_out": ("output", "data"),
         "ports_out_modes": {"decision_mode / route_on_answer": ("true", "false")},
         "fields": {
@@ -378,13 +378,30 @@ RUNBOOK: Dict[str, dict] = {
             "by the desktop recorder (clicks, typing, scrolls, drags)."
         ),
         "ports_in": ("input",),
-        "ports_out": ("output",),
+        "ports_out": ("output", "entity_exhausted", "fallback"),
         "fields": {
             "sequence_file": "the recording file",
             "description": "what the recording does (agent routing)",
             "loop_count": "run the recording N times",
             "extra_delay": "seconds between passes / before replay",
             "use_app_opened": "target the app this sequence opened",
+            "auto_scroll_repeat": "auto-scroll a repeating set to the rows "
+                                  "scrolled out of the list's viewport (on by "
+                                  "default; off = stop at the rows on screen)",
+            "click_drift_min": "min random px offset per click (0 = exact)",
+            "click_drift_max": "max random px offset per click (0 = exact)",
+            "branch_items": "toggles that ADD branch ports: entity_exhausted "
+                            "(nothing left to click in the Insert-marked "
+                            "repeating set) and fallback (a step could not be "
+                            "performed: no match, error, or its fallback "
+                            "sequence ran). A port only exists while its "
+                            "toggle is on; priority fallback > "
+                            "entity_exhausted > output.",
+            "step_match": "per-step match strictness: {step index: exact | "
+                          "high | medium | loose}. Each step runs ONE "
+                          "template check at that confidence (exact = element "
+                          "or identical pixels only); a miss FAILS the step "
+                          "and routes fallback - no looser check runs after it.",
         },
         "modes": {
             "element-first": "replays by re-finding the recorded UIA "
@@ -650,6 +667,17 @@ PORT_RULES: Tuple[str, ...] = (
     "element set is done. Off = the port does not exist and `output` always "
     "runs. Its page items (page_text/page_html/title/url) are DATA ports, "
     "also only present while toggled on.",
+    "A desktop Sequence exposes the SAME branch ports when toggled on: "
+    "`entity_exhausted` (the Insert-marked repeating set has nothing left to "
+    "click) and `fallback` (a step could not be performed: no match, error, "
+    "or its fallback sequence ran). Per run the "
+    "node takes `fallback` > `entity_exhausted` > `output`; an untoggled or "
+    "unwired port never exists and `output` always runs.",
+    "Desktop Sequence steps carry a match strictness (`step_match`, set per "
+    "step in Sequence Properties -> Steps…): exact = element identity or "
+    "identical pixels only, high (default) = 0.85, medium 0.75, loose 0.65. "
+    "The chosen confidence is the ONLY check that runs - a miss is a hard "
+    "failure that routes `fallback`, never a looser lookalike click.",
     "The LLM node also takes `prompt` (text REPLACES its prompt template) and "
     "`context` (history/data) inputs; its `context` output feeds Context nodes "
     "and other LLMs.",
@@ -762,7 +790,8 @@ WIRE_NOTES: Dict[str, str] = {
     "llm": "output -> next input; context -> ctx_in; prompt port takes "
            "wired text",
     "conditional": "true -> continue, false -> the other branch",
-    "sequence": "output -> next input (replays its recorded actions)",
+    "sequence": "output -> next input (replays its recorded actions); "
+                "entity_exhausted -> loop exit; fallback -> repair path",
     "web_sequence": "output -> next; entity_exhausted -> exit; page items own ports",
     "chain_import": "output -> next; into tools (chains) or brains "
                     "(sub-brains)",

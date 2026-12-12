@@ -358,8 +358,7 @@ def _find_main_window():
             if found: return
             if win32gui.IsWindowVisible(hwnd):
                 title = win32gui.GetWindowText(hwnd)
-                # Search for the main window title case-insensitively
-                if title and "looper" in title.lower():
+                if title and any(k in title.lower() for k in ("arrow", "looper")):
                     # Double check it's not this process (the splash process)
                     _, wpid = win32process.GetWindowThreadProcessId(hwnd)
                     if int(wpid) != current_pid:
@@ -389,8 +388,8 @@ def _find_main_window_for_pid(pid: int):
             title = win32gui.GetWindowText(hwnd)
             if not title:
                 return
-            # Be flexible with title but ensure it contains LoOper
-            if "looper" not in title.lower():
+            # Be flexible with title but ensure it contains the app name
+            if not any(k in title.lower() for k in ("arrow", "looper")):
                 return
             _, wpid = win32process.GetWindowThreadProcessId(hwnd)
             if int(wpid) != int(pid):
@@ -573,7 +572,9 @@ def launch():
                 # The trail dissolves rather than the window vanishing under
                 # it: the splash closes itself when the fade has landed.
                 splash.fade()
-                    
+                # The app is up: quit promptly instead of waiting on the
+                # 60 s fallback timer.  The fade is ~0.45 s; quit after it lands.
+                QTimer.singleShot(int(FADE_S * 1000) + 100, app.quit)
         elif ready_seen and not (has_window_pid or has_window_any):
             if proc.poll() is None:
                 _kill_process_tree()

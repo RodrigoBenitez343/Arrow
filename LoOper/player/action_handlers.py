@@ -20,7 +20,8 @@ from .config import CV2_AVAILABLE
 from .computer_vision import TemplateMatching
 from .key_defs import MODIFIER_NAMES, key_to_name, pynput_key_for
 from .screenshot_cleanup import register_temporal_screenshot
-from .uia_locator import element_tiers, resolve_element, resolve_repeat
+from .uia_locator import (element_tiers, repeat_scroll_direction,
+                          resolve_element, resolve_repeat)
 try:  # LoOper/ on sys.path: the app and the test suite both run that way
     from platform_gate import screenshot as capture_screen
 except ImportError:  # imported as LoOper.*
@@ -166,6 +167,39 @@ def _use_element_first(action):
     container region whose subtree re-find lands the click in the wrong spot.
     """
     return bool(action.get('element')) and action.get('match') != 'visual'
+
+
+#: Template confidence of a step's ONE match check, keyed by its match mode
+#: (set per step in Sequence Properties -> Steps...).
+#:
+#: This is a HARD CAP and a HARD FAILURE: the chosen rung is the ONLY check
+#: that runs and a miss fails the step (routes the sequence node's 'fallback'
+#: port).  The old cascade walked template -> multiscale -> region down to
+#: 0.65, so a step whose template had changed could click something that was
+#: merely similar.  Per-step threshold is the only way to widen it, on purpose.
+MATCH_MODES = {
+    'high': 0.85,
+    'medium': 0.75,
+    'loose': 0.65,
+}
+DEFAULT_MATCH_MODE = 'high'
+EXACT_MATCH_CONFIDENCE = 0.99
+
+
+def _search_strategies(action):
+    """The ONE template check this click step may run, at its match mode.
+
+    There is no ladder behind it: a lower-confidence or other-method check
+    never runs automatically (that is what produced wrong-place clicks).
+    'exact' means element identity (tried first) or a pixel-identical frame.
+    """
+    mode = str(action.get('match_mode') or DEFAULT_MATCH_MODE).strip().lower()
+    if mode == 'exact':
+        return [{'method': 'template', 'confidence': EXACT_MATCH_CONFIDENCE,
+                 'grayscale': False, 'name': 'Exact match (0.99)'}]
+    confidence = MATCH_MODES.get(mode, MATCH_MODES[DEFAULT_MATCH_MODE])
+    return [{'method': 'template', 'confidence': confidence,
+             'grayscale': True, 'name': f'Hard match ({confidence})'}]
 
 
 class ActionHandlers:
@@ -371,6 +405,25 @@ class ActionHandlers:
             self._held_keys.discard(key_to_name(mod))
         self._held_keys.discard(key_to_name(key))
 
+    def _scroll_repeat_into_view(self, direction, point):
+        """Wheel the repeating set's list so the next row scrolls into view.
+
+        One fixed chunk (3 notches) per call: the next pass re-resolves the set
+        and clicks whatever came into view, so a long list is walked in steps
+        instead of guessing a distance.  Mirrors handle_scroll_action's three
+        transports (agent / VNC / local desktop).
+        """
+        amount = -3 if direction == 'down' else 3  # pyautogui: negative = down
+        with self.typing_lock:
+            agent_url = getattr(self.bot, 'sandbox_agent_url', None)
+            if agent_url:
+                self._send_agent_action({"action": "scroll", "amount": amount})
+            elif self.vnc_bridge:
+                self.vnc_bridge.key_press('down' if direction == 'down' else 'up')
+            else:
+                pyautogui.scroll(amount, x=int(point[0]), y=int(point[1]))
+        time.sleep(0.25)  # let the list settle before the next resolve
+
     def handle_click_action(self, idx, action, fallback_callback=None, stop_flag=None):
         """
         Handles click actions with visual template matching.
@@ -473,13 +526,43 @@ class ActionHandlers:
             repeat_state = self.bot.selection_memory.setdefault(repeat_key, {})
             processed = repeat_state.setdefault('processed', set())
             info = resolve_repeat(repeat, processed)
+            if info is None and action.get('auto_scroll_repeat', True):
+                # Every unclicked row is scrolled out of the list's viewport:
+                # wheel the list one chunk towards them and re-resolve.  Off =
+                # the set stops at the rows that were on screen.
+                scroll = repeat_scroll_direction(repeat, processed)
+                if scroll:
+                    direction, point = scroll
+                    logger.info(f"Repeating set: unclicked rows are out of "
+                                f"view; scrolling {direction} to reach them")
+                    self._scroll_repeat_into_view(direction, point)
+                    info = resolve_repeat(repeat, processed)
             if info is None:
+                # The node's 'entity_exhausted' branch verdict (see
+                # SequenceExecutor.execute_sequence): nothing left to click in
+                # this set, so the chain may exit its loop.
+                try:
+                    self.bot.repeat_exhausted = True
+                except Exception:
+                    pass
                 logger.info(f"Repeating set exhausted for action {idx}; nothing to click")
+                return True
+            if info.get('timeout'):
+                # NOT exhaustion: the UIA walk just did not finish, so the cursor
+                # is still free to move on a later pass.  Never fall back to the
+                # recorded element here (that is the one row the marks were made
+                # on, so it would be re-clicked on every pass).
+                logger.warning(f"Repeating set unresolved (UIA timeout) for "
+                               f"action {idx}; skipping pass")
                 return True
             if not info.get('missing'):
                 processed.add(info['key'])
                 target_coords = (int(info['point'][0]), int(info['point'][1]))
                 screenshot_found = True
+                try:
+                    self.bot.repeat_exhausted = False
+                except Exception:
+                    pass
                 logger.info(f"Repeating set: action {idx} -> row '{info['key']}' "
                             f"({len(processed)}/{info.get('total')}) "
                             f"kind={repeat.get('kind')}")
@@ -540,28 +623,9 @@ class ActionHandlers:
                 
             logger.info(f"Attempting to find button for action {idx} via screenshot: {os.path.basename(screenshot_path)} (Attempt {attempt + 1}/{retry_attempts})")
             
-            # Optimized search strategies with improved confidence thresholds
-            search_strategies = [
-                # High-confidence template matching first
-                {'method': 'template', 'confidence': 0.85, 'grayscale': True, 'name': 'High-confidence grayscale (0.85)'},
-                {'method': 'template', 'confidence': 0.85, 'grayscale': False, 'name': 'High-confidence color (0.85)'},
-                
-                # Multi-scale matching for size variations (prioritized)
-                {'method': 'multiscale', 'confidence': 0.8, 'grayscale': True, 'scales': [0.9, 1.0, 1.1], 'name': 'Fine multi-scale (0.8)'},
-                {'method': 'multiscale', 'confidence': 0.75, 'grayscale': True, 'scales': [0.8, 1.0, 1.2], 'name': 'Standard multi-scale (0.75)'},
-                
-                # Region-based search with reasonable expansion
-                {'method': 'region', 'confidence': 0.8, 'grayscale': True, 'expand_factor': 2.5, 'name': 'Focused region search (0.8)'},
-                {'method': 'region', 'confidence': 0.75, 'grayscale': True, 'expand_factor': 3.5, 'name': 'Expanded region search (0.75)'},
-                
-                # Medium confidence fallbacks
-                {'method': 'template', 'confidence': 0.75, 'grayscale': True, 'name': 'Medium-confidence grayscale (0.75)'},
-                {'method': 'multiscale', 'confidence': 0.7, 'grayscale': True, 'scales': [0.7, 1.0, 1.3], 'name': 'Wide multi-scale (0.7)'},
-                
-                # Lower confidence as last resort
-                {'method': 'template', 'confidence': 0.65, 'grayscale': True, 'name': 'Low-confidence grayscale (0.65)'},
-                {'method': 'region', 'confidence': 0.65, 'grayscale': True, 'expand_factor': 4.0, 'name': 'Large region search (0.65)'},
-            ]
+            # Search strategies capped by the step's per-step match mode
+            # (Sequence Properties -> Steps...).  'exact' refuses lookalikes.
+            search_strategies = _search_strategies(action)
 
             for strategy in search_strategies:
                 # Check stop flag before each search strategy
@@ -646,32 +710,9 @@ class ActionHandlers:
                                     confidence=strategy['confidence'],
                                     grayscale=strategy['grayscale']
                                 )
-                    
-                    elif strategy['method'] == 'multiscale':
-                        # Multi-scale template matching with shared screenshot
-                        location = self.template_matcher.multiscale_template_match(
-                            screenshot_template, 
-                            strategy['confidence'],
-                            strategy['scales'],
-                            strategy['grayscale'],
-                            current_screen_cv
-                        )
-                    
-                    elif strategy['method'] == 'region':
-                        # Region-based search with original coordinates as hint and shared screenshot
-                        coords = action.get('coordinates', {})
-                        hint_x = coords.get('x', 0) if isinstance(coords, dict) else action.get('x', 0)
-                        hint_y = coords.get('y', 0) if isinstance(coords, dict) else action.get('y', 0)
-                        location = self.template_matcher.region_based_search(
-                            screenshot_template,
-                            hint_x,
-                            hint_y,
-                            strategy['confidence'],
-                            strategy['expand_factor'],
-                            strategy['grayscale'],
-                            current_screen_cv
-                        )
-                    
+                    # No other method: a step checked at its chosen confidence
+                    # either matches or FAILS (the node's 'fallback' route).
+
                     if location:
                         screen_width, screen_height = pyautogui.size()
                         try:

@@ -45,7 +45,7 @@ class TTSFieldsWidget(QGroupBox):
         )
         model_layout.addWidget(self.voice_model_edit)
         self.browse_btn = QPushButton(_("Browse…"))
-        self.browse_btn.setFixedWidth(80)
+        # No fixed width: the themed button padding clipped the label to "rowse…".
         self.browse_btn.clicked.connect(self._browse_voice_model)
         model_layout.addWidget(self.browse_btn)
         voice_layout.addRow(_("Voice Model:"), model_layout)

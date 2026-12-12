@@ -142,6 +142,11 @@ def _fallback_node_icon(node_type: str, size: int, pad: int = 3) -> QIcon:
         p.drawEllipse(ox + int(0.30*s), oy + int(0.30*s), int(0.40*s), int(0.40*s))
         p.drawLine(ox + int(0.5*s), oy + int(0.5*s), ox + int(0.86*s), oy + int(0.86*s))
         p.drawLine(ox + int(0.62*s), oy + int(0.72*s), ox + int(0.72*s), oy + int(0.62*s))
+    elif node_type == 'record':
+        # Record mark: a ring with a solid dot in it.
+        p.drawEllipse(ox + int(0.14*s), oy + int(0.14*s), int(0.72*s), int(0.72*s))
+        p.setBrush(QColor(TEXT_COLOR))
+        p.drawEllipse(ox + int(0.36*s), oy + int(0.36*s), int(0.28*s), int(0.28*s))
     p.end()
     try:
         pix.setDevicePixelRatio(dpr)
@@ -712,6 +717,7 @@ def get_node_icon(node_type: str, size: int) -> QIcon:
                 'output': ['ARROW_BACK', 'ARROW_BACK_UP', 'CIRCLE_DOT', 'INPUT'],
                 'sequence': ['PLAYLIST', 'LIST_NUMBERS', 'LIST_CHECK'],
                 'action': ['HAND_CLICK', 'POINTER', 'CURSOR_TEXT'],
+                'record': ['PLAYER_RECORD', 'CIRCLE_DOT', 'PLAY_CIRCLE'],
                 'web_sequence': ['GLOBE', 'WORLD', 'BROWSER', 'WORLD_WWW'],
             }
             names = icon_map.get(node_type)
@@ -742,6 +748,29 @@ def get_node_icon(node_type: str, size: int) -> QIcon:
         icon = maker(size) if maker else _fallback_node_icon(node_type, size, pad=2)
     _ICON_CACHE[key] = icon
     return icon
+
+
+def special_node_cards():
+    """The special-node cards: (label, node type, card color, GraphViewWidget
+    factory method, tooltip).
+
+    ONE source for the right-hand toolbar and for the canvas radial menu, so
+    both show the same cards, in the same order, with the same glyphs.  Built
+    per call (not at import) so the labels follow the active UI language.
+    """
+    return [
+        (_("LLM"), "llm", LLM_COLOR, "add_llm_node", _("Add LLM Node")),
+        (_("Chain"), "chain_import", CHAIN_IMPORT_COLOR, "add_chain_import_node", _("Add Chain Import Node")),
+        (_("Code"), "code", CODE_NODE_COLOR, "add_code_node", _("Add Code Node")),
+        (_("Input"), "input", INPUT_NODE_COLOR, "add_input_node", _("Add Input Node")),
+        (_("Handle"), "handle", HANDLE_NODE_COLOR, "add_handle_node", _("Add Handle Node")),
+        (_("Form"), "form_filler", FORM_FILLER_COLOR, "add_form_filler_node", _("Add Form Filling Node")),
+        (_("MCP"), "mcp", MCP_NODE_COLOR, "add_mcp_node", _("Add MCP Server Node")),
+        (_("Output"), "output", OUTPUT_NODE_COLOR, "add_output_node", _("Add Output Node")),
+        (_("Context"), "context", CONTEXT_NODE_COLOR, "add_context_node", _("Add Context Node")),
+        (_("Cond"), "conditional", CONDITIONAL_COLOR, "add_conditional_node", _("Add Conditional Node")),
+        (_("Web"), "web_sequence", WEB_SEQUENCE_COLOR, "add_web_sequence_node", _("Add Web Sequence Node")),
+    ]
 
 
 class DraggableButton(QPushButton):
@@ -1181,19 +1210,8 @@ class CollapsibleToolbar(QWidget):
         cards_layout.setSpacing(6)
 
         # Node creation buttons – stacked cards, compact height
-        for label, ntype, color, handler, tip in [
-            (_("LLM"), "llm", LLM_COLOR, lambda: self.graph_view.add_llm_node(), _("Add LLM Node")),
-            (_("Chain"), "chain_import", CHAIN_IMPORT_COLOR, lambda: self.graph_view.add_chain_import_node(), _("Add Chain Import Node")),
-            (_("Code"), "code", CODE_NODE_COLOR, lambda: self.graph_view.add_code_node(), _("Add Code Node")),
-            (_("Input"), "input", INPUT_NODE_COLOR, lambda: self.graph_view.add_input_node(), _("Add Input Node")),
-            (_("Handle"), "handle", HANDLE_NODE_COLOR, lambda: self.graph_view.add_handle_node(), _("Add Handle Node")),
-            (_("Form"), "form_filler", FORM_FILLER_COLOR, lambda: self.graph_view.add_form_filler_node(), _("Add Form Filling Node")),
-            (_("MCP"), "mcp", MCP_NODE_COLOR, lambda: self.graph_view.add_mcp_node(), _("Add MCP Server Node")),
-            (_("Output"), "output", OUTPUT_NODE_COLOR, lambda: self.graph_view.add_output_node(), _("Add Output Node")),
-            (_("Context"), "context", CONTEXT_NODE_COLOR, lambda: self.graph_view.add_context_node(), _("Add Context Node")),
-            (_("Cond"), "conditional", CONDITIONAL_COLOR, lambda: self.graph_view.add_conditional_node(), _("Add Conditional Node")),
-            (_("Web"), "web_sequence", WEB_SEQUENCE_COLOR, lambda: self.graph_view.add_web_sequence_node(), _("Add Web Sequence Node")),
-        ]:
+        for label, ntype, color, method, tip in special_node_cards():
+            handler = (lambda m=method: getattr(self.graph_view, m)())
             btn = self._make_node_button(label, ntype, color, handler, tooltip=tip)
             cards_layout.addWidget(btn)
         # Cards keep their compact height and stack from the top instead of
@@ -1216,16 +1234,13 @@ class CollapsibleToolbar(QWidget):
         main_layout.addWidget(self._content_frame)
 
         # Floating toggle button (solid triangle), parented to graph_view to float outside
-        self._toggle_btn_nodes = QToolButton(self.graph_view)
-        self._toggle_btn_nodes.setToolTip(_("Toggle Nodes Toolbar"))
+        from .hover_button import HoverGlowToolButton
+        self._toggle_btn_nodes = HoverGlowToolButton(
+            "", size=28, icon=14, parent=self.graph_view,
+            tooltip=_("Toggle Nodes Toolbar"))
         self._set_triangle_icon('RIGHT', SIDE_PANEL_BG)
         self._toggle_btn_nodes.setAutoRaise(True)
         self._toggle_btn_nodes.setCursor(Qt.PointingHandCursor)
-        self._toggle_btn_nodes.setFixedSize(24, 28)
-        self._toggle_btn_nodes.setStyleSheet(
-            f"QToolButton {{ background-color: transparent; border: none; }}"
-            f"QToolButton:hover {{ background-color: #0FFFFFFF; border-radius: 4px; }}"
-        )
         self._toggle_btn_nodes.clicked.connect(self._toggle_nodes_toolbar)
         
         QTimer.singleShot(0, self._position_nodes_toggle)

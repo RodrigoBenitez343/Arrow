@@ -218,6 +218,12 @@ class SequenceOperationsMixin:
                 f"Failed to delete sequence node: {str(e)}"
             )
 
+    def _sequence_path(self, sequence_file):
+        """Absolute path of a node's sequence file (filename-only property)."""
+        name = os.path.basename(str(sequence_file or ''))
+        folder = getattr(self.parent_widget, 'sequences_folder', '') or ''
+        return os.path.join(folder, name) if name and folder else ''
+
     def edit_sequence(self, node):
         """Edit a Sequence node's properties via dialog."""
         try:
@@ -233,7 +239,11 @@ class SequenceOperationsMixin:
                     'extra_delay': float(node.get_property('extra_delay') or 1.0),
                 }
 
-            dialog = SequencePropertiesDialog(current_config, self.parent_widget)
+            dialog = SequencePropertiesDialog(
+                current_config,
+                self.parent_widget,
+                sequence_path=self._sequence_path(current_config.get('sequence_file')),
+            )
             if dialog.exec_() == dialog.Accepted:
                 props = dialog.get_properties()
                 logger.debug(f"Sequence dialog accepted with properties: {props}")
@@ -242,7 +252,17 @@ class SequenceOperationsMixin:
                 node.set_property('use_app_opened', 'true' if props.get('use_app_opened', True) else 'false')
                 node.set_property('click_drift_min', str(props.get('click_drift_min', 5.0)))
                 node.set_property('click_drift_max', str(props.get('click_drift_max', 10.0)))
+                node.set_property('branch_items', json.dumps(props.get('branch_items', [])))
+                node.set_property('step_match', json.dumps(props.get('step_match', {})))
+                node.set_property(
+                    'auto_scroll_repeat',
+                    'true' if props.get('auto_scroll_repeat', True) else 'false')
                 node.set_property('description', str(props.get('description', '') or ''))
+                # The toggles decide which branch ports the node carries.
+                try:
+                    node.update_output_ports()
+                except Exception as exc:
+                    logger.warning(f"Failed to update sequence branch ports: {exc}")
                 logger.info(f"Successfully edited Sequence node: {node.id}")
             else:
                 logger.debug("Sequence dialog cancelled")
@@ -301,11 +321,15 @@ class SequenceOperationsMixin:
             
             if main_window and hasattr(main_window, 'record_sequence'):
                 logger.debug("Found main window, starting recording")
-                main_window.record_sequence()
+                # True only when recording actually started (name prompt not
+                # cancelled) - the canvas uses it to drop a pending insert.
+                started = main_window.record_sequence()
                 logger.info("Successfully started sequence recording")
+                return bool(started)
             else:
                 logger.error("Could not find main window to start recording")
                 print("Could not find main window to start recording")
+                return False
         except Exception as e:
             logger.error(f"Error starting sequence recording: {e}")
             raise

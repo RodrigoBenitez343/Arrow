@@ -3,6 +3,7 @@ from NodeGraphQt import NodeGraph
 from PyQt5.QtWidgets import QVBoxLayout, QSplitter, QGraphicsView
 from ..nodes import SequenceNode, WebSequenceNode, ActionNode, ConditionalNode, LLMNode, ChainImportNode, FormFillerNode, CodeNode, ContextNode, InputNode, HandleNode, MCPNode, OutputNode
 from ..constants import GRAPH_PLANE
+from ..nodes_resources.base_node import sync_all_tool_role_ports
 from .pipe_styling import restyle_pipes
 
 logger = logging.getLogger(__name__)
@@ -143,8 +144,12 @@ class GraphManager:
             # Connect port connection signal for validation + type coloring
             logger.debug("Connecting port_connected signal for validation")
             self.node_graph.port_connected.connect(self._on_port_connected)
-            self.node_graph.port_disconnected.connect(
-                lambda *_: restyle_pipes(self.node_graph))
+            self.node_graph.port_disconnected.connect(self._on_port_disconnected)
+            # Deleting an orchestrator takes its tools/brains ports with it:
+            # nothing emits port_disconnected for the held chains, so re-derive
+            # them here or they would stay morphed with dead wires.
+            self.node_graph.nodes_deleted.connect(
+                lambda *_: sync_all_tool_role_ports(self.node_graph))
             
             logger.info("Node graph setup completed successfully")
         except Exception as e:
@@ -608,6 +613,9 @@ class GraphManager:
         - input_port: The port that receives the connection (on the target node)
         - output_port: The port that sends data (on the source node)
         """
+        # A node wired into an orchestrator's tools/brains port is HELD by the
+        # orchestrator: keep only that wire, hide the rest of its ports.
+        sync_all_tool_role_ports(self.node_graph)
         if not self._context_port_validation_enabled:
             restyle_pipes(self.node_graph)
             return
@@ -656,6 +664,11 @@ class GraphManager:
         else:
             # Color the new pipe by connection type (exec/loopback/context/…)
             restyle_pipes(self.node_graph)
+
+    def _on_port_disconnected(self, *args):
+        """A separated node gets its full port set back (it may join a chain)."""
+        restyle_pipes(self.node_graph)
+        sync_all_tool_role_ports(self.node_graph)
 
     def _disconnect_ports(self, output_port, input_port):
         """Safely disconnect two ports."""

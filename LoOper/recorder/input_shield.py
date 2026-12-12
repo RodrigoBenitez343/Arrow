@@ -1,12 +1,15 @@
 # input_shield.py
-"""Swallow the physical left button while the visual marker is held.
+"""Swallow the physical left button while a recording MARK is held.
 
 Recording a gesture must sometimes TELL the recorder what to act on without
 acting on it: a right-Ctrl visual-search box marks the region replay should
 search for, so the press that draws it must never reach the app under the
 cursor (in Explorer it would start a file drag; in a canvas it would paint).
-The web recorder gets this for free - its marked click is suppressed in the
-page - so the desktop twin has to suppress it at the OS input level.
+An Insert-held click marks a repeating sibling set the same way - the mark only
+teaches replay what the set looks like, so the two clicks that define it must
+not open the first mail / select the first file.  The web recorder gets this for
+free - its marked click is suppressed in the page - so the desktop twin has to
+suppress it at the OS input level.
 
 The swallow is a pynput low-level hook filter (``win32_event_filter``).  That
 filter runs on the hook thread BEFORE pynput dispatches the event, and
@@ -37,9 +40,10 @@ class LeftClickShield:
     """Deliver + swallow the left button while ``is_armed`` says so.
 
     ``is_armed`` is the marker predicate the recorder itself arms the gesture
-    with, so suppression and recording can never disagree about whether a press
-    belongs to a visual box.  ``deliver`` receives the swallowed event in
-    pynput's ``on_click`` shape: ``(x, y, button, pressed)``.
+    with (``ElementRecorder.mark_active``), so suppression and recording can
+    never disagree about whether a press belongs to a mark.  ``deliver``
+    receives the swallowed event in pynput's ``on_click`` shape:
+    ``(x, y, button, pressed)``.
     """
 
     def __init__(self, is_armed, deliver):

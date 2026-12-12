@@ -152,6 +152,10 @@ class SequencePlayer(SeleniumBot):
         self.running = True
         self.loop_counter = 0
         self.last_app_context = None
+        # Set when a step could not be performed (no match / error / fallback
+        # sequence ran).  Read by the sequence executor: the node's 'fallback'
+        # branch port is the route an action failure takes.
+        self.action_failed = False
         
         # Load sequence immediately unless lazy loading is enabled
         if not lazy_load:
@@ -258,11 +262,13 @@ class SequencePlayer(SeleniumBot):
                     
                     if not success:
                         logger.info(f"Fallback triggered for action {idx}. Stopping current sequence.")
+                        self.action_failed = True
                         return  # Exit current sequence to allow fallback to run
                 except Exception as e:
                     logger.error(f"Action {idx} failed: {str(e)}")
                     import traceback
                     logger.error(f"Full traceback: {traceback.format_exc()}")
+                    self.action_failed = True
                     break # Stop playback on failure.
         finally:
             # Release any keys still held by key_event replay (stuck-key safety)

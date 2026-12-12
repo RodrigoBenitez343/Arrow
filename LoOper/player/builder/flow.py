@@ -678,6 +678,7 @@ def _wiring(snapshot, node):
             label = {_ports.BRANCH_TRUE: 'true → ',
                      _ports.BRANCH_FALSE: 'false → ',
                      _ports.BRANCH_EXHAUSTED: 'exhausted → ',
+                     _ports.BRANCH_FALLBACK: 'fallback → ',
                      _ports.LOOP_OUT: 'output (loop) → '}.get(edge.src_role, '')
             parts.append('%s%s' % (label, edge.dst_id))
         lines.append('hands execution to ' + ', '.join(parts))

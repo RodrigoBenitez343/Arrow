@@ -1,3 +1,4 @@
+import json
 import os
 from NodeGraphQt import BaseNode
 from .base_node import _add_multi_input
@@ -6,6 +7,7 @@ from ..constants import (
     FALLBACK_COLOR,
     INPUT_PORT_COLOR,
     OUTPUT_PORT_COLOR,
+    PORT_TRUE_COLOR,
     UNIVERSAL_PORT_TYPE
 )
 
@@ -14,6 +16,14 @@ class SequenceNode(BaseNode):
     
     __identifier__ = 'sequence'
     NODE_NAME = 'Sequence'
+
+    #: Dialog toggles that put an EXECUTION branch port on the node - the
+    #: desktop twin of the web sequence's 'entity_exhausted' toggle.  Both
+    #: ports are evaluated in this priority order per run: 'fallback' (a step
+    #: could not be performed: no match, error, or its fallback sequence ran),
+    #: then 'entity_exhausted' (the repeating sibling set has nothing left to
+    #: click), else the base 'output'.
+    BRANCH_PORT_ITEMS = ('fallback', 'entity_exhausted')
     
     def __init__(self):
         super(SequenceNode, self).__init__()
@@ -38,6 +48,10 @@ class SequenceNode(BaseNode):
 
         in_port = _add_multi_input(self, 'input', in_rgb, True, data_type=UNIVERSAL_PORT_TYPE)
         out_port = self.add_output('output', color=out_rgb, display_name=True, multi_output=True)
+        self._out_rgb = out_rgb
+        self._branch_rgb = tuple(
+            int(PORT_TRUE_COLOR.strip('#')[i:i+2], 16) for i in (0, 2, 4))
+        self._toggle_ports = []
         # out_port.model.type_ = UNIVERSAL_PORT_TYPE
         try:
             in_port.set_multi_connection(True)
@@ -65,6 +79,19 @@ class SequenceNode(BaseNode):
         # (0-0 disables the nudge).  Editable from the sequence properties dialog.
         self.create_property('click_drift_min', '5.0')
         self.create_property('click_drift_max', '10.0')
+        # JSON list of the BRANCH ports that are ON (e.g. ["entity_exhausted"]);
+        # each item names an output port it puts on the node. empty = none.
+        self.create_property('branch_items', '[]')
+        # JSON map of {step index: match mode} from Sequence Properties ->
+        # Steps... ('exact' | 'high' | 'medium' | 'loose').  An absent step
+        # uses the default 'high' - the replay ladder must never silently
+        # crawl to a 0.65 lookalike.
+        self.create_property('step_match', '{}')
+        # Auto-scroll a repeating set: when every unclicked row is scrolled out
+        # of the list's viewport, wheel the list so the next row comes into
+        # view instead of leaving the set "exhausted".
+        self.create_property('auto_scroll_repeat', 'true')
+        self.update_output_ports()
 
         # Visual indicator for editable nodes (border accent)
         try:
@@ -128,12 +155,122 @@ class SequenceNode(BaseNode):
             if 'description' in sequence_config:
                 self.set_property(
                     'description', str(sequence_config.get('description') or ''))
+            # The toggles decide which branch ports exist; restore them BEFORE
+            # any edge is wired back onto the node.
+            if 'branch_items' in sequence_config:
+                self.set_property(
+                    'branch_items',
+                    json.dumps(sequence_config.get('branch_items') or []))
+            if 'step_match' in sequence_config:
+                self.set_property(
+                    'step_match',
+                    json.dumps(sequence_config.get('step_match') or {}))
+            auto_scroll = sequence_config.get('auto_scroll_repeat')
+            if auto_scroll is not None:
+                if isinstance(auto_scroll, str):
+                    auto_scroll = auto_scroll.strip().lower() in ("true", "1", "yes", "y", "on")
+                self.set_property(
+                    'auto_scroll_repeat', 'true' if bool(auto_scroll) else 'false')
+        self.update_output_ports()
         
         has_fallbacks = any(key.startswith(f"{sequence_idx}_") for key in self.action_fallbacks.keys())
         if has_fallbacks:
             self.set_color(*[int(FALLBACK_COLOR.strip('#')[i:i+2], 16) for i in (0, 2, 4)])
         else:
             self.set_color(*[int(DARK_GREY.strip('#')[i:i+2], 16) for i in (0, 2, 4)])
+
+
+    def update_output_ports(self):
+        """Morph the dynamic BRANCH ports to match the dialog toggles.
+
+        Same contract as the web sequence node: a toggled item has its own
+        execution port ('entity_exhausted' / 'fallback'), an untoggled one has
+        no port at all and the node continues on its base 'output'.  Turning a
+        branch toggle OFF moves its wires to 'output' first, so the
+        continuation an untoggled node takes survives.
+        """
+        try:
+            wanted = [key for key in self._parse_branch_items(
+                self.get_property('branch_items'))
+                if key in self.BRANCH_PORT_ITEMS]
+            ports = {p.name(): p for p in self.output_ports()}
+            base_out = ports.get('output')
+
+            for name in [n for n in self._toggle_ports if n not in wanted]:
+                port = ports.get(name)
+                if port is not None and base_out is not None:
+                    for dst in list(port.connected_ports()):
+                        try:
+                            port.disconnect_from(dst, push_undo=False)
+                            base_out.connect_to(dst, push_undo=False)
+                        except Exception:
+                            pass
+                if port is not None:
+                    self._delete_output_port(port)
+                self._toggle_ports = [n for n in self._toggle_ports if n != name]
+
+            for name in wanted:
+                if name in ports or name in self._toggle_ports:
+                    continue
+                try:
+                    port = self.add_output(
+                        name, color=self._branch_rgb, display_name=True,
+                        multi_output=True)
+                except Exception:
+                    continue
+                try:
+                    port.set_multi_connection(True)
+                except Exception:
+                    try:
+                        setattr(port, '_multi_connection', True)
+                    except Exception:
+                        pass
+                self._toggle_ports.append(name)
+        except Exception:
+            pass
+
+    def _delete_output_port(self, port):
+        """Remove one output port, with the deletion permission NodeGraphQt
+        requires (otherwise delete_output silently refuses and the port of an
+        OFF toggle would stay on the node)."""
+        try:
+            allowed = self.port_deletion_allowed()
+        except Exception:
+            allowed = True
+        try:
+            if not allowed:
+                self.set_port_deletion_allowed(True)
+            self.delete_output(port)
+        except Exception:
+            pass
+        finally:
+            if not allowed:
+                try:
+                    self.set_port_deletion_allowed(False)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _parse_branch_items(value):
+        """Parse the branch_items property (JSON list string) into a list."""
+        if isinstance(value, list):
+            return value
+        try:
+            parsed = json.loads(value or '[]')
+            return parsed if isinstance(parsed, list) else []
+        except Exception:
+            return []
+
+    @staticmethod
+    def _parse_step_match(value):
+        """Parse the step_match property (JSON map string) into a dict."""
+        if isinstance(value, dict):
+            return value
+        try:
+            parsed = json.loads(value or '{}')
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
     
     def get_sequence_config(self):
         """Get the current sequence configuration from the node"""
@@ -144,5 +281,10 @@ class SequenceNode(BaseNode):
             'use_app_opened': str(self.get_property('use_app_opened') or 'true').strip().lower() in ("true", "1", "yes", "y", "on"),
             'click_drift_min': float(self.get_property('click_drift_min') or 5.0),
             'click_drift_max': float(self.get_property('click_drift_max') or 10.0),
+            'branch_items': self._parse_branch_items(self.get_property('branch_items')),
+            'step_match': self._parse_step_match(self.get_property('step_match')),
+            'auto_scroll_repeat': (
+                str(self.get_property('auto_scroll_repeat') or 'true')
+                .strip().lower() in ("true", "1", "yes", "y", "on")),
             'description': str(self.get_property('description') or ''),
         }

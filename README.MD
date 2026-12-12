@@ -6,6 +6,20 @@ Meet Arrow: the automation platform that turns your Windows PC into a workplace 
 
 No cloud computers. No per-message fees. No vendor between you and your data. Every bot you build is a file on your machine, and every step it takes is something you can watch, audit, stop, or change.
 
+![An Arrow chain on the canvas: typed nodes wired together, success and failure paths coloured as they run](assets/screenshots/chain-graph.png)
+
+---
+
+## Screenshots
+
+| The chain, opened for editing | Node palette, with the Builder reading the graph |
+|---|---|
+| ![Chain editor: node search on the left, typed nodes with their ports, Builder chat on the right](assets/screenshots/chain-editor.png) | ![Node palette on the canvas and the Builder panel answering what the chain is made of](assets/screenshots/node-palette.png) |
+
+| A workspace holding every chain a teammate can use | Logs, with live engine metrics beside them |
+|---|---|
+| ![Workspace rail on the left, an imported chain group selected on the canvas](assets/screenshots/workspace-chains.png) | ![Logs dialog streaming entries next to live charts from engine_metrics.jsonl](assets/screenshots/logs-metrics.png) |
+
 ---
 
 ## What makes Arrow different

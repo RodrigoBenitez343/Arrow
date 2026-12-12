@@ -869,6 +869,20 @@ class ConfigManager:
                 ),
                 "click_drift_min": float(node.get_property("click_drift_min") or 5.0),
                 "click_drift_max": float(node.get_property("click_drift_max") or 10.0),
+                # Branch-port toggles (entity_exhausted / fallback): saved with
+                # the node, or the dialog checkboxes would reset to none on
+                # every reload while the saved edges to those ports went stale.
+                "branch_items": self._parse_branch_items(
+                    node.get_property("branch_items")),
+                # Per-step match strictness (Sequence Properties -> Steps...):
+                # without this, every reload would reset all steps to the
+                # default 'high' and silently re-loosen exact steps.
+                "step_match": self._parse_step_match(
+                    node.get_property("step_match")),
+                # Auto-scroll a repeating set to the rows scrolled out of view.
+                "auto_scroll_repeat": (
+                    str(node.get_property("auto_scroll_repeat") or "true")
+                    .strip().lower() in ("true", "1", "yes", "y", "on")),
                 "actions": node.get_property("actions") or [],
                 "node_id": node.id,
                 "position": node.pos(),  # pos() returns [x, y] list directly
@@ -946,6 +960,24 @@ class ConfigManager:
             return parsed if isinstance(parsed, list) else []
         except Exception:
             return []
+
+    def _parse_branch_items(self, value):
+        """Parse a sequence node's branch_items property into a list."""
+        try:
+            parsed = json.loads(value or '[]')
+            return parsed if isinstance(parsed, list) else []
+        except Exception:
+            return []
+
+    def _parse_step_match(self, value):
+        """Parse a sequence node's step_match property into a dict."""
+        if isinstance(value, dict):
+            return value
+        try:
+            parsed = json.loads(value or '{}')
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
 
     def _safe_get_int(self, node, prop_name, default):
         """Safely get an integer property from a node."""
@@ -1816,6 +1848,26 @@ class ConfigManager:
                     node.set_property(
                         "click_drift_max", str(seq_data.get("click_drift_max", 10.0))
                     )
+                    # Branch ports must exist BEFORE connections are restored,
+                    # or the saved edges to 'entity_exhausted'/'fallback' would
+                    # be skipped as stale.
+                    node.set_property(
+                        "branch_items",
+                        json.dumps(seq_data.get("branch_items") or []),
+                    )
+                    node.set_property(
+                        "step_match",
+                        json.dumps(seq_data.get("step_match") or {}),
+                    )
+                    node.set_property(
+                        "auto_scroll_repeat",
+                        "true" if bool(seq_data.get("auto_scroll_repeat", True))
+                        else "false",
+                    )
+                    try:
+                        node.update_output_ports()
+                    except Exception:
+                        pass
                     node.set_property(
                         "description", str(seq_data.get("description") or "")
                     )
@@ -2215,6 +2267,13 @@ class ConfigManager:
                     )
                     try:
                         node.rebuild_orchestrator_ports()
+                    except Exception:
+                        pass
+                    # Orchestrator ON repaints teal (and names the node); the
+                    # reload skipped that, so a saved orchestrator came back
+                    # looking like a vanilla LLM node.
+                    try:
+                        node.refresh_visual_state()
                     except Exception:
                         pass
                     node.set_property(
@@ -2754,10 +2813,14 @@ class ConfigManager:
                     node.set_property("accept_text", bool(input_data.get("accept_text", True)))
                     node.set_property("accept_images", bool(input_data.get("accept_images", False)))
                     node.set_property("accept_documents", bool(input_data.get("accept_documents", False)))
-                    # Decision routing ports must exist before connections restore.
-                    if input_data.get("decision_mode") or input_data.get("route_on_answer"):
-                        if hasattr(node, "rebuild_decision_ports"):
-                            node.rebuild_decision_ports()
+                    # Mode-owned ports must exist before connections restore:
+                    # routing inputs expose true/false (no 'output'), plain
+                    # inputs expose 'output'.  Always run — it also REMOVES the
+                    # ports the current mode does not use.
+                    try:
+                        node.rebuild_decision_ports()
+                    except Exception:
+                        pass
                     node.set_property("tts_enabled", bool(input_data.get("tts_enabled", False)))
                     node.set_property("tts_text", input_data.get("tts_text", "") or "")
                     node.set_property("tts_language", input_data.get("tts_language", "en") or "en")
@@ -2765,9 +2828,14 @@ class ConfigManager:
                     node.set_property("tts_speed", input_data.get("tts_speed", 1.0))
                     node.set_property("tts_speaker_id", input_data.get("tts_speaker_id"))
 
-                    # Apply passthrough colour if enabled
-                    if input_data.get("passthrough") and hasattr(node, "set_passthrough"):
-                        node.set_passthrough(True)
+                    # Repaint from the saved toggles (passthrough teal >
+                    # decision teal > default).  Only the passthrough path used
+                    # to repaint, so a reloaded decision-routing node came back
+                    # in the default colour and looked like a plain Input.
+                    try:
+                        node.refresh_visual_state()
+                    except Exception:
+                        pass
 
                     # Update name if label is provided
                     label = input_data.get("label", "")
