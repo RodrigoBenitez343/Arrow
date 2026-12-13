@@ -13,7 +13,7 @@ import logging
 
 from PyQt5.QtCore import (QEasingCurve, QPointF, QPropertyAnimation, QSize, Qt,
                           pyqtProperty)
-from PyQt5.QtGui import QColor, QIcon, QPainter, QRadialGradient
+from PyQt5.QtGui import QColor, QPainter, QRadialGradient
 from PyQt5.QtWidgets import QPushButton, QToolButton
 
 from ..constants import ACCENT_COLOR, TEXT_COLOR
@@ -22,8 +22,7 @@ from ..icons import tabler_qicon
 logger = logging.getLogger(__name__)
 
 GROW_PX = 6            # how much the icon grows on hover
-FOG_ALPHA = 150        # peak fog intensity (0-255)
-FOG_ALPHA_SOFT = 90      # softer peak for the square floating tool-buttons
+FOG_ALPHA = 80        # peak fog intensity (0-255)
 _DURATION = 170        # ms, both ways
 
 
@@ -100,13 +99,16 @@ class HoverGlowButton(QPushButton):
         if self._glow > 0.01:
             painter = QPainter(self)
             painter.setRenderHint(QPainter.Antialiasing)
-            radius = max(self.width(), self.height()) * (0.42 + 0.30 * self._glow)
+            radius = max(self.width(), self.height()) * (0.40 + 0.28 * self._glow)
             grad = QRadialGradient(QPointF(self.rect().center()), radius)
             center = QColor(ACCENT_COLOR)
-            center.setAlpha(int(FOG_ALPHA_SOFT * self._glow))
+            center.setAlpha(int(FOG_ALPHA * self._glow))
+            mid = QColor(ACCENT_COLOR)
+            mid.setAlpha(int(FOG_ALPHA * 0.35 * self._glow))
             edge = QColor(ACCENT_COLOR)
             edge.setAlpha(0)
             grad.setColorAt(0.0, center)
+            grad.setColorAt(0.55, mid)
             grad.setColorAt(1.0, edge)
             painter.setPen(Qt.NoPen)
             painter.setBrush(grad)
@@ -213,13 +215,16 @@ class HoverGlowToolButton(QToolButton):
         if self._glow > 0.01:
             painter = QPainter(self)
             painter.setRenderHint(QPainter.Antialiasing)
-            radius = max(self.width(), self.height()) * (0.42 + 0.30 * self._glow)
+            radius = max(self.width(), self.height()) * (0.40 + 0.28 * self._glow)
             grad = QRadialGradient(QPointF(self.rect().center()), radius)
             center = QColor(ACCENT_COLOR)
             center.setAlpha(int(FOG_ALPHA * self._glow))
+            mid = QColor(ACCENT_COLOR)
+            mid.setAlpha(int(FOG_ALPHA * 0.35 * self._glow))
             edge = QColor(ACCENT_COLOR)
             edge.setAlpha(0)
             grad.setColorAt(0.0, center)
+            grad.setColorAt(0.55, mid)
             grad.setColorAt(1.0, edge)
             painter.setPen(Qt.NoPen)
             painter.setBrush(grad)

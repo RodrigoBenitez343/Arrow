@@ -48,7 +48,7 @@ _ACTION_BUTTON_H = BUTTON_SIZE
 # never a button frame nested inside a long row frame.
 _ACTION_BUTTON_QSS = f"""
     QPushButton {{
-        background-color: {SIDE_PANEL_BG};
+        background-color: rgba(255, 255, 255, 0.10);
         color: {TEXT_COLOR};
         border: 1px solid rgba(255, 255, 255, 0.08);
         border-radius: 10px;
@@ -58,10 +58,11 @@ _ACTION_BUTTON_QSS = f"""
         font-weight: 500;
     }}
     QPushButton:hover {{
+        background-color: rgba(255, 255, 255, 0.18);
         border-color: {ACCENT_COLOR};
     }}
     QPushButton:pressed {{
-        background-color: rgba(255, 255, 255, 0.10);
+        background-color: rgba(255, 255, 255, 0.06);
         border-color: {ACCENT_COLOR};
     }}
     QPushButton[icononly="true"] {{
@@ -806,12 +807,12 @@ class ActionsToolbar(QWidget):
             pass
 
     def _make_custom_icon_button(self, icon: QIcon, handler, tooltip=None, label_text=None):
-        btn = QPushButton(label_text or "", self)
+        from .hover_button import HoverGlowButton
+        btn = HoverGlowButton("", size=_ACTION_BUTTON_H, icon=_ACTION_ICON_PX, parent=self)
+        btn.setText(label_text or "")
         btn.clicked.connect(handler)
         if tooltip:
             btn.setToolTip(tooltip)
-        # Square cards: an Expanding width policy let the layout stretch the
-        # fixed-height button into a rectangle.
         btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         try:
             btn.setFixedSize(_ACTION_BUTTON_H, _ACTION_BUTTON_H)
@@ -851,7 +852,9 @@ class ActionsToolbar(QWidget):
             logger.error(f"Record failed ({kind}): {e}")
 
     def _make_record_icon_button(self):
-        btn = QPushButton(_("Record"), self)
+        from .hover_button import HoverGlowButton
+        btn = HoverGlowButton("", size=_ACTION_BUTTON_H, icon=_ACTION_ICON_PX, parent=self)
+        btn.setText(_("Record"))
         btn.clicked.connect(self._prompt_record_kind)
         btn.setToolTip(_("Record a sequence (web or desktop)"))
         btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)

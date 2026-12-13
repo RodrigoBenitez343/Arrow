@@ -4,7 +4,7 @@ import os
 import sys
 import logging
 from PyQt5.QtWidgets import QApplication, QWidget
-from PyQt5.QtCore import QRectF, Qt, pyqtSignal, QTimer
+from PyQt5.QtCore import QPoint, QRectF, Qt, pyqtSignal, QTimer
 from PyQt5.QtGui import QCursor
 from .constants import *
 from .node_context_menu import NodeContextMenuManager
@@ -473,14 +473,22 @@ class GraphViewWidget(QWidget):
             node = selected_nodes[0] if selected_nodes else None
             if node:
                 logger.debug(f"Context menu for node: {node.name()}")
-            # Convert position to global coordinates
-            global_pos = self.view.mapToGlobal(pos)
-            # Capture scene position for paste anchoring
+            # ``pos`` arrives in the coordinates of the widget that carries the
+            # CustomContextMenu policy (``node_graph.widget``), so it has to be
+            # mapped to screen through THAT widget.  QCursor.pos() is not a
+            # substitute: under Qt 5 high-DPI scaling it reports the wrong
+            # global point on a non-primary monitor, which opened the menu on
+            # the main screen while the window sat on another display.
+            _sv = self._scene_view()
+            src = getattr(getattr(self.graph_manager, "node_graph", None),
+                          "widget", None)
+            if src is None or not (src is self or self.isAncestorOf(src)):
+                src = self
+            global_pos = src.mapToGlobal(QPoint(pos))
             try:
-                _sv = self._scene_view()
-                self._last_context_scene_pos = (
-                    _sv.mapToScene(pos) if _sv is not None else None
-                )
+                if _sv is not None:
+                    self._last_context_scene_pos = _sv.mapToScene(
+                        _sv.mapFromGlobal(global_pos))
             except Exception:
                 self._last_context_scene_pos = None
             # Empty canvas: the radial node menu (the toolbar's special-node
@@ -489,29 +497,18 @@ class GraphViewWidget(QWidget):
             # the old canvas menu, which still carries what the node bar does
             # not (Container, New Web Sequence record).
             if node is None and not (QApplication.keyboardModifiers() & Qt.ShiftModifier):
-                self._show_radial_node_menu()
+                self._show_radial_node_menu(global_pos)
                 return
             self.context_menu_manager.show_context_menu(global_pos, node)
             logger.debug("Context menu displayed successfully")
         except Exception as e:
             logger.error(f"Error showing context menu: {str(e)}", exc_info=True)
 
-    def _show_radial_node_menu(self):
-        """Popup the radial node menu on the mouse tip (kept alive on self).
-
-        The live cursor is the anchor, not the widget-mapped click point: the
-        context-menu position arrives in viewport coordinates, and mapping it
-        through the wrapper widget left the ring a few pixels off the pointer.
-        """
+    def _show_radial_node_menu(self, anchor=None):
+        """Popup the radial node menu with the hub under *anchor* (global coords)."""
         from .widgets.radial_node_menu import RadialNodeMenu
-        tip = QCursor.pos()
+        tip = anchor if anchor is not None else QCursor.pos()
         scene_pos = self._last_context_scene_pos
-        try:
-            sv = self._scene_view()
-            if sv is not None:
-                scene_pos = sv.mapToScene(sv.viewport().mapFromGlobal(tip))
-        except Exception:
-            pass
         self._radial_menu = RadialNodeMenu(self, scene_pos)
         self._radial_menu.show_at(tip)
 

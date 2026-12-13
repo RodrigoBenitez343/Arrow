@@ -58,7 +58,13 @@ class RadialNodeMenu(QWidget):
     EXTENT = 196       # half the window: ring + card + push + margin
 
     def __init__(self, graph_view, click_scene_pos=None):
-        super().__init__(None, Qt.Popup | Qt.FramelessWindowHint
+        # Owned by the main window (not a parentless popup): an unparented
+        # Qt.Popup is placed by the platform in PRIMARY-screen coordinates, so
+        # on a multi-monitor setup it landed on the primary display instead of
+        # the one the window lives on.  Qt.Popup still makes this a window, so
+        # setGeometry() keeps taking global screen coordinates.
+        parent = graph_view.window() if graph_view is not None else None
+        super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint
                          | Qt.NoDropShadowWindowHint)
         self.graph_view = graph_view
         # Raw scene position (QPointF or [x, y]): the GraphViewWidget factories
@@ -105,14 +111,19 @@ class RadialNodeMenu(QWidget):
     def show_at(self, anchor):
         """Open with the hub EXACTLY under *anchor* — the mouse tip.
 
-        The window is not nudged onto the screen: a clamp there is what made
-        the ring sit off the pointer near a screen edge.  Only the transparent
-        margin can be clipped, the ring itself stays visible.
+        ``winId()`` runs BEFORE the geometry on purpose: a window whose native
+        handle is only created inside ``show()`` ignores the position set
+        beforehand and lands at Windows' default spot (~150,288 — the primary
+        screen), which is what parked this menu on the main display while the
+        app sat on another monitor.  Creating the handle first makes the
+        placement stick (measured: requested 2460,200 -> real HWND 2460,200).
         """
+        self.winId()
         size = self.EXTENT * 2
-        self.setGeometry(QRect(anchor.x() - self.EXTENT,
-                               anchor.y() - self.EXTENT, size, size))
-        self._center = QPointF(self.EXTENT, self.EXTENT)
+        x = anchor.x() - self.EXTENT
+        y = anchor.y() - self.EXTENT
+        self.setGeometry(QRect(x, y, size, size))
+        self._center = QPointF(anchor.x() - x, anchor.y() - y)
         self.show()
         self.raise_()
         self.setFocus()                   # wheel / Enter act on the menu
