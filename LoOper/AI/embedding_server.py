@@ -69,12 +69,13 @@ def hold() -> bool:
 
     A form pass ranks once per field; without a hold every field pays a cold
     llama-server start (and, before 1d, killed Laya on the way up).  Refused
-    when the machine cannot afford it, so a small box keeps the burst policy.
+    when the machine cannot afford it, so a small box keeps the burst policy. The
+    AI Settings toggle (``LLAMA_CPP.keep_engines_loaded``) overrides the gate.
     """
     global _HOLDS
     try:
-        from AI.engine_residency import residents_allowed
-        if not residents_allowed():
+        from AI.engine_residency import resident_allowed
+        if not resident_allowed():
             return False
     except Exception:
         return False

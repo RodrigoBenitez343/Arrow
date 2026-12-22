@@ -1,0 +1,72 @@
+<!doctype html>
+<!--
+  Demo-chain fixture: the "New Patient" form of
+  workspaces/default/chains/demo.json (form_filler node 0x1ce51956060).
+
+  Same conventions as form_filler_probe_form.html so the node's web substrate
+  reads it identically: one form (#apply-form), plain <label for> labels, no
+  network, no login.  The field list is the live run's own (Dec 21 06:01):
+  seven free-text fields plus ONE band select.  The header text matches the
+  chain's captured web_scope ("New Patient - Sample Data Safe simulation -
+  no real records").
+
+  This page is the stage for the refusal reproduction: the same form is filled
+  twice - once with the LLM node's refusal as the only evidence (Name must come
+  back N/A, the live failure) and once with the patient record (every field
+  filled, the control).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>New Patient - Sample Data (fill fixture)</title>
+<style>
+  body { font: 14px/1.5 -apple-system, Segoe UI, sans-serif; background: #f4f2ef;
+         margin: 0; padding: 24px; }
+  main.card { max-width: 560px; margin: 0 auto; background: #fff; border-radius: 8px;
+              padding: 20px 24px; box-shadow: 0 1px 4px rgba(0,0,0,.15); }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  p.intro { color: #57534e; margin: 0 0 18px; }
+  label { display: block; font-weight: 600; margin-bottom: 12px; }
+  input[type=text], input[type=email], input[type=tel], select {
+    display: block; width: 100%; padding: 7px 9px; margin-top: 4px;
+    border: 1px solid #a8a29e; border-radius: 4px; font: inherit; box-sizing: border-box; }
+</style>
+</head>
+<body>
+<main class="card">
+  <h1>New Patient</h1>
+  <p class="intro">Sample Data Safe simulation &mdash; no real records</p>
+  <form id="apply-form" autocomplete="off" onsubmit="return false;">
+    <label for="name">Name
+      <input type="text" id="name" name="name">
+    </label>
+    <label for="dob">Date of birth
+      <input type="text" id="dob" name="dob">
+    </label>
+    <label for="phone">Phone
+      <input type="text" id="phone" name="phone">
+    </label>
+    <label for="email">Email
+      <input type="email" id="email" name="email">
+    </label>
+    <label for="insurance">Insurance provider
+      <input type="text" id="insurance" name="insurance">
+    </label>
+    <label for="member_id">Member ID
+      <input type="text" id="member_id" name="member_id">
+    </label>
+    <label for="reason">Reason for visit
+      <input type="text" id="reason" name="reason">
+    </label>
+    <label for="duration">Duration of symptoms
+      <select id="duration" name="duration">
+        <option>Less than 1 year</option>
+        <option>1-2 years</option>
+        <option>2-5 years</option>
+        <option>More than 5 years</option>
+      </select>
+    </label>
+  </form>
+</main>
+</body>
+</html>

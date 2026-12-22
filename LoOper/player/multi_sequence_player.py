@@ -294,17 +294,35 @@ class MultiSequencePlayer(SeleniumBot):
         # fresh execution of the handoff chain in the single execution slot.
         self.chain_tailcall_path = None
         
-        # Ollama runner cleanup is only useful when this chain actually runs
-        # on the Ollama backend AND we are the top-level execution.  Nested
-        # chain imports share the same process/GPU, so probing per level is
-        # pure overhead (and it makes ESC cancellation O(depth) slow).
-        _do_ollama_cleanup = False
+        # Chain-start model preload: with the AI Settings toggle on, pin the
+        # burst engines for the whole chain so the chain never pays a cold
+        # start mid-run.  Top-level runs only; nested chain imports reuse the
+        # parent's holds.
+        _preload_state = None
         try:
             _is_imported_chain = bool(
                 self.llm_executor.get_variable("_is_imported_chain")
             )
         except Exception:
             _is_imported_chain = False
+        if not _is_imported_chain:
+            try:
+                from AI.chain_model_preload import preload_chain_models
+                _preload_state = preload_chain_models(
+                    self._chain_config
+                    if isinstance(self._chain_config, dict)
+                    else ({"sequences": self.sequences} if self.sequences else {}),
+                    log_fn=lambda _m: logger.info(_m),
+                )
+            except Exception as _pre_exc:
+                logger.debug("Chain preload skipped: %s", _pre_exc)
+                _preload_state = None
+
+        # Ollama runner cleanup is only useful when this chain actually runs
+        # on the Ollama backend AND we are the top-level execution.  Nested
+        # chain imports share the same process/GPU, so probing per level is
+        # pure overhead (and it makes ESC cancellation O(depth) slow).
+        _do_ollama_cleanup = False
         if not _is_imported_chain:
             _do_ollama_cleanup = self._chain_uses_ollama_engine()
 
@@ -537,6 +555,13 @@ class MultiSequencePlayer(SeleniumBot):
             if _do_ollama_cleanup:
                 try:
                     _safe_cleanup_ollama_runners()
+                except Exception:
+                    pass
+            if _preload_state:
+                try:
+                    from AI.chain_model_preload import release_chain_models
+                    release_chain_models(_preload_state,
+                                         log_fn=lambda _m: logger.info(_m))
                 except Exception:
                     pass
 

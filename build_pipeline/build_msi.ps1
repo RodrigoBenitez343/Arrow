@@ -151,16 +151,18 @@ if (Test-Path $PyQt5CrtDir) {
 
 # 2.4. Stage llama.cpp binaries for PyInstaller bundling into _internal/bin/
 #      The spec (LoOperApp.spec) bundles from LoOper/AI/bin/ during the build.
-#      Sources (priority): (1) fork rebuilt with Vulkan (build-vulkan),
-#      (2) llama.cpp source build (CPU-only), (3) WinGet system install.
+#      Sources (priority): (1) fork rebuilt with CUDA (build-cuda),
+#      (2) fork rebuilt with Vulkan (build-vulkan), (3) CPU-only source build,
+#      (4) WinGet system install.
 Write-Host "Staging llama.cpp binaries for PyInstaller bundling..." -ForegroundColor Green
 $LlamaAiBinDir = Join-Path $ProjectRoot "LoOper\AI\bin"
 $WinGetRoot = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages"
 
 function Get-LlamaBinSourceDir {
     param([string]$ProjectRoot)
-    # Priority 1+2: local fork builds (Vulkan-capable build-vulkan first)
+    # Priority 1+2: local fork builds (CUDA-capable build-cuda first, then Vulkan)
     $candidates = @(
+        (Join-Path $ProjectRoot "LoOper\utils\llama.cpp\build-cuda\bin\Release"),
         (Join-Path $ProjectRoot "LoOper\utils\llama.cpp\build-vulkan\bin\Release"),
         (Join-Path $ProjectRoot "LoOper\utils\llama.cpp\build\bin\Release")
     )

@@ -52,14 +52,14 @@ def _fresh_embed(monkeypatch):
 
 def test_hold_refuses_when_ram_budget_is_not_met(monkeypatch):
     _fresh_laya(monkeypatch)
-    monkeypatch.setattr(residency, "residents_allowed", lambda: False)
+    monkeypatch.setattr(residency, "resident_allowed", lambda: False)
     assert lc.hold() is False
     assert lc.held() is False
 
 
 def test_hold_is_a_balanced_refcount(monkeypatch):
     _fresh_laya(monkeypatch)
-    monkeypatch.setattr(residency, "residents_allowed", lambda: True)
+    monkeypatch.setattr(residency, "resident_allowed", lambda: True)
     assert lc.hold() is True and lc.hold() is True
     assert lc.held() is True
     lc.unhold()
@@ -71,7 +71,7 @@ def test_hold_is_a_balanced_refcount(monkeypatch):
 
 def test_a_held_engine_survives_release_and_idle_unload(monkeypatch):
     _fresh_laya(monkeypatch)
-    monkeypatch.setattr(residency, "residents_allowed", lambda: True)
+    monkeypatch.setattr(residency, "resident_allowed", lambda: True)
     proc = _FakeProc()
     monkeypatch.setattr(lc, "_PROC", proc)
 
@@ -99,7 +99,7 @@ def test_a_held_engine_survives_release_and_idle_unload(monkeypatch):
 
 def test_generation_start_forces_a_held_engine_out(monkeypatch):
     _fresh_laya(monkeypatch)
-    monkeypatch.setattr(residency, "residents_allowed", lambda: True)
+    monkeypatch.setattr(residency, "resident_allowed", lambda: True)
     proc = _FakeProc()
     monkeypatch.setattr(lc, "_PROC", proc)
     assert lc.hold() is True
@@ -113,7 +113,7 @@ def test_generation_start_forces_a_held_engine_out(monkeypatch):
 
 def test_embedding_start_does_not_kill_laya(monkeypatch):
     _fresh_laya(monkeypatch)
-    monkeypatch.setattr(residency, "residents_allowed", lambda: True)
+    monkeypatch.setattr(residency, "resident_allowed", lambda: True)
     proc = _FakeProc()
     monkeypatch.setattr(lc, "_PROC", proc)
     assert lc.hold() is True
@@ -127,7 +127,7 @@ def test_embedding_start_does_not_kill_laya(monkeypatch):
 
 def test_embedding_server_holds_the_same_way(monkeypatch):
     _fresh_embed(monkeypatch)
-    monkeypatch.setattr(residency, "residents_allowed", lambda: True)
+    monkeypatch.setattr(residency, "resident_allowed", lambda: True)
 
     class _FakeEngine:
         stopped = False
@@ -151,7 +151,7 @@ def test_the_form_node_holds_once_and_unholds_in_the_end(monkeypatch):
 
     _fresh_laya(monkeypatch)
     _fresh_embed(monkeypatch)
-    monkeypatch.setattr(residency, "residents_allowed", lambda: True)
+    monkeypatch.setattr(residency, "resident_allowed", lambda: True)
     held = []
     monkeypatch.setattr(lc, "hold",
                         lambda: (held.append("laya"), True)[1])
@@ -172,18 +172,56 @@ def test_the_form_node_holds_nothing_on_a_small_machine(monkeypatch):
 
     _fresh_laya(monkeypatch)
     _fresh_embed(monkeypatch)
-    monkeypatch.setattr(residency, "residents_allowed", lambda: False)
+    monkeypatch.setattr(residency, "resident_allowed", lambda: False)
     assert FormFillerNodeMixin._ff_hold_engines() == [], \
         "below the budget the burst policy stays in force (and nothing loads)"
 
 
 def test_ram_budget_gate(monkeypatch):
     monkeypatch.setenv("LOOPER_RESIDENT_BUDGET_MB", "0")
-    assert residency.residents_allowed() is True, "0 = operator forces resident"
+    assert residency.resident_allowed() is True, "0 = operator forces resident"
 
     monkeypatch.setenv("LOOPER_RESIDENT_BUDGET_MB", "1024")
     monkeypatch.setattr(residency, "available_mb", lambda: 512.0)
-    assert residency.residents_allowed() is False
+    assert residency.resident_allowed() is False
 
     monkeypatch.setattr(residency, "available_mb", lambda: 4096.0)
-    assert residency.residents_allowed() is True
+    assert residency.resident_allowed() is True
+
+
+def test_forced_toggle_overrides_budget_gate(monkeypatch):
+    """Toggle on: holds accepted even below the RAM budget."""
+    _fresh_laya(monkeypatch)
+    monkeypatch.setattr(residency, "available_mb", lambda: 1.0)
+    monkeypatch.setattr(residency, "_FORCED_RESIDENT", True)
+    assert residency.resident_allowed() is True
+    assert lc.hold() is True
+    lc.unhold()
+    monkeypatch.setattr(residency, "_FORCED_RESIDENT", None)
+
+
+def test_forced_toggle_off_forces_burst_even_above_budget(monkeypatch):
+    """Toggle off: burst policy even above the budget."""
+    _fresh_laya(monkeypatch)
+    monkeypatch.setenv("LOOPER_RESIDENT_BUDGET_MB", "0")
+    monkeypatch.setattr(residency, "available_mb", lambda: 99999.0)
+    monkeypatch.setattr(residency, "_FORCED_RESIDENT", False)
+    assert residency.residents_allowed() is True  # env gate ignores the forced toggle
+    assert residency.resident_allowed() is False
+    assert lc.hold() is False
+    monkeypatch.setattr(residency, "_FORCED_RESIDENT", None)
+
+
+def test_forced_resident_skips_sibling_release(monkeypatch):
+    """Generation server does NOT release sibling burst engines when toggle is on."""
+    _fresh_laya(monkeypatch)
+    monkeypatch.setattr(residency, "_FORCED_RESIDENT", True)
+    proc = _FakeProc()
+    monkeypatch.setattr(lc, "_PROC", proc)
+    assert lc.hold() is True
+
+    gen = LlamaCppEngine({"embedding_mode": False})
+    gen._release_sibling_bursts()
+    assert proc.alive is True, "forced residency keeps siblings loaded"
+    lc.unhold()
+    monkeypatch.setattr(residency, "_FORCED_RESIDENT", None)

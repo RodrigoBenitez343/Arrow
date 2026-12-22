@@ -589,15 +589,18 @@ class LLMPropertiesDialog(ModernDialog):
 
         llamacpp_layout.addWidget(QLabel(_("GPU Layers:")), 1, 0)
         self.gpu_layers_spin = QSpinBox()
-        # 0 = CPU-first (default).  Positive values offload that many layers
-        # to a GPU backend (Vulkan/CUDA) when the server binary supports one.
+        # 0 = Auto: offload as much as fits when the llama.cpp binary reports a
+        # usable GPU device (CUDA/Vulkan), CPU otherwise.  A negative value is
+        # not offered here - the engine reads <0 as CPU-only.
         self.gpu_layers_spin.setRange(0, 200)
         self.gpu_layers_spin.setValue(0)
         self.gpu_layers_spin.setToolTip(
             _(
-                "Layers offloaded to the GPU (--gpu-layers). 0 = CPU-only "
-                "(recommended default). Set >0 to use a Vulkan/CUDA backend "
-                "if available (e.g. integrated graphics) for acceleration."
+                "Layers offloaded to the GPU (--gpu-layers). 0 = Auto: every "
+                "layer that fits in the GPU's free VRAM, on the fastest device "
+                "the llama.cpp build can see (CUDA, else Vulkan). No usable "
+                "GPU, no driver or LOOPER_GPU=0 keeps the model on the CPU. "
+                "Set a number to cap the offload."
             )
         )
         llamacpp_layout.addWidget(self.gpu_layers_spin, 1, 1)

@@ -9,6 +9,16 @@ from .common import (
 )
 
 
+def _crag_evaluator_value(raw):
+    """Stale values (e.g. a saved 'laya' chain) resolve to embeddings."""
+    value = str(raw or "auto").strip().lower()
+    if value == "laya":
+        return "embed"
+    if value not in ("auto", "embed", "llm"):
+        return "embed"
+    return value
+
+
 class FormFillerConfigMixin:
     """Node config parsing and graph helpers."""
 
@@ -22,12 +32,10 @@ class FormFillerConfigMixin:
             # ── CRAG retrieval (the port in AI/crag) ──
             # ``crag_enabled`` off = one plain embedding pass per field.
             "crag_enabled": _as_bool(data.get("crag_enabled"), True),
-            # Backend for the relevance SCORE: 'auto' = Laya (calibrated
-            # probability), falling back to embeddings when the engine is
-            # unavailable; 'laya' / 'embed' / 'llm' force one of them.
-            "crag_evaluator": (
-                str(data.get("crag_evaluator") or "auto").strip().lower()
-                or "auto"),
+            # Backend for the relevance SCORE: 'auto'/'embed' = embeddings
+            # (any value, including a stale 'laya', resolves to embeddings at
+            # read time - the CRAG path is embedding-only now).
+            "crag_evaluator": _crag_evaluator_value(data.get("crag_evaluator")),
             # The two CRAG thresholds in the active backend's score space:
             # >= upper = CORRECT, >= lower = AMBIGUOUS, below both = INCORRECT.
             "crag_upper_threshold": _as_float(

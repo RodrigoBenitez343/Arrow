@@ -1,5 +1,9 @@
 """engine_residency.py — whether this machine can afford loaded burst engines.
 
+The AI Settings dialog can also force the resident set on or off via the
+``keep_engines_loaded`` toggle in the LLAMA_CPP config block; when set, the
+toggle wins over the RAM budget gate.
+
 Laya (encoder) and the embedding server are burst resources: both are loaded
 on first use and stopped once their burst ends, because a resident engine
 starves the generation server's KV-cache allocation on a small box (measured
@@ -16,7 +20,7 @@ one question that decides between the two policies:
 The answer is a plain env budget so the operator can tune it per machine:
 
   ``LOOPER_RESIDENT_BUDGET_MB``  free MB required before an engine is pinned
-                                 (default 1024; ``0`` or negative = always
+                                 (default 5120; ``0`` or negative = always
                                  allow, which is how a big box forces the
                                  resident set regardless of measurements)
 
@@ -26,7 +30,7 @@ default, never a silent downgrade of anything the user asked for.
 
 import os
 
-DEFAULT_BUDGET_MB = 1024
+DEFAULT_BUDGET_MB = 5120
 
 
 def budget_mb() -> int:
@@ -57,3 +61,32 @@ def residents_allowed() -> bool:
         return True
     free = available_mb()
     return free > 0.0 and free >= need
+
+
+# ── App-level override (AI Settings toggle) ────────────────────────────────
+# None = unset (env-budget gate decides), True/False = forced.  Set at startup
+# from the AI config and whenever the AI Settings dialog changes it, so the
+# gate reflects the operator's choice without a restart.
+_FORCED_RESIDENT = None
+
+
+def set_resident_mode(force):
+    """Force the resident policy: True (always hold), False (always burst),
+    or None (fall back to the env/RAM budget gate)."""
+    global _FORCED_RESIDENT
+    _FORCED_RESIDENT = None if force is None else bool(force)
+
+
+def resident_forced():
+    """True when the toggle is enforced; False when the gate decides."""
+    return _FORCED_RESIDENT is not None
+
+
+def resident_allowed() -> bool:
+    """True when the burst engines may be held loaded between requests.
+
+    Returns the AI Settings toggle when set, otherwise the RAM-budget gate.
+    """
+    if _FORCED_RESIDENT is not None:
+        return _FORCED_RESIDENT
+    return residents_allowed()

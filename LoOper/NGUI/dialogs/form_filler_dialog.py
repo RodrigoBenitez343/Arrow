@@ -270,12 +270,10 @@ class FormFillerDialog(ModernDialog):
         retr_layout.addWidget(self.crag_enabled_checkbox, 0, 0, 1, 3)
         retr_layout.addWidget(QLabel(_("Scored by:")), 1, 0)
         self.crag_evaluator_combo = QComboBox()
-        self.crag_evaluator_combo.addItems(["auto", "laya", "embed", "llm"])
+        self.crag_evaluator_combo.addItems(["auto", "embed", "llm"])
         self.crag_evaluator_combo.setToolTip(
-            _("auto: the embedded Laya engine (a calibrated relevance "
-              "probability per passage), falling back to embeddings when it "
-              "is unavailable.\n"
-              "laya / embed / llm force one backend.")
+            _("auto: embeddings (the CRAG path is embedding-only).\n"
+              "embed / llm force one backend.")
         )
         retr_layout.addWidget(self.crag_evaluator_combo, 1, 1)
         retr_layout.addWidget(QLabel(_("Decompose mode:")), 2, 0)
@@ -671,7 +669,7 @@ class FormFillerDialog(ModernDialog):
             _mode_text = 'excerption'
         self.crag_decompose_combo.setCurrentText(_mode_text)
         _eval_text = str(cfg.get('crag_evaluator') or 'auto').lower()
-        if _eval_text not in ('auto', 'laya', 'embed', 'llm'):
+        if _eval_text not in ('auto', 'embed', 'llm'):
             _eval_text = 'auto'
         self.crag_evaluator_combo.setCurrentText(_eval_text)
 

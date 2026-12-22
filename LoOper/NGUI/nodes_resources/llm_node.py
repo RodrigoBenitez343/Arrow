@@ -65,7 +65,8 @@ class LLMNode(BaseNode):
             "ocr_preprocessing": True,
             "use_async": True,  # Enable asynchronous processing by default
             # Llama.cpp specific config
-            # gpu_layers 0 = CPU-first, threads -1 = auto, context 0 = model native
+            # gpu_layers 0 = Auto (GPU when the binary finds one), threads -1 =
+            # auto, context 0 = model native
             "use_llamacpp": False,
             "llamacpp_model_path": "",
             "llamacpp_gpu_layers": 0,

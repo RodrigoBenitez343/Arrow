@@ -36,7 +36,7 @@ def clean(monkeypatch):
     monkeypatch.setattr(engine_metrics, "_append", lambda line: None)
     monkeypatch.setattr(api, "_LLAMACPP_HOLDS", 0)
     monkeypatch.setattr(api, "_LLAMACPP_UNLOAD_IDLE_SECONDS", 0.0)
-    monkeypatch.setattr("AI.engine_residency.residents_allowed", lambda: True)
+    monkeypatch.setattr("AI.engine_residency.resident_allowed", lambda: True)
     return monkeypatch
 
 
@@ -83,7 +83,7 @@ def test_an_unheld_engine_is_still_released_by_the_idle_unloader(clean):
 
 
 def test_below_the_resident_budget_the_hold_is_refused(clean):
-    clean.setattr("AI.engine_residency.residents_allowed", lambda: False)
+    clean.setattr("AI.engine_residency.resident_allowed", lambda: False)
     assert api.hold_llamacpp() is False
     assert api.llamacpp_held() is False
 

@@ -102,8 +102,7 @@ class FormFillerNodeMixin:
             from AI.laya_hooks import decide_choice
             idx, why = decide_choice(label, "", opts, material_states=False)
         except Exception as exc:  # noqa: BLE001 - a fault must not guess
-            if self._ff_laya_fault(exc):
-                raise
+            logger.debug("[FORM] negative-option rail unavailable: %s", exc)
             return ""
         if idx is not None and 0 <= idx < len(opts):
             log_block(
@@ -878,7 +877,7 @@ class FormFillerNodeMixin:
 
     @staticmethod
     def _ff_hold_engines(node=None):
-        """Keep Laya, the embedding server and the generator loaded for ONE pass.
+        """Keep the burst engines loaded for ONE pass. Laya is held because the final-decision rails (decide_choice, value_accuracy_or, same_question_or) still run on it; the CRAG retrieval path itself is embedding-only.
 
         A pass scores and ranks once per field, and the burst policy stops an
         engine as soon as one sweep ends: without this hold EVERY field paid a

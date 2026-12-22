@@ -32,7 +32,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from ..constants import (ACCENT_COLOR, DARK_GREY, LIGHT_GREY, MEDIUM_GREY, TEXT_COLOR,
+from ..constants import (ACCENT_COLOR, DARK_GREY, LIGHT_GREY, MEDIUM_GREY, TEXT_COLOR, TEXT_SECONDARY, TEXT_MUTED,
                          HAIRLINE, BTN_PRIMARY_TEXT)
 from ..i18n import _
 from .base_dialog import ModernDialog, UserGuideDialog
@@ -410,6 +410,30 @@ class AISettingsDialog(ModernDialog):
 
         advanced_group.setLayout(advanced_form)
         advanced_layout.addWidget(advanced_group)
+
+        # Engine residency: keep Laya / embedding / generation loaded.
+        residency_group = QGroupBox(_("Engine Residency"))
+        residency_form = QFormLayout()
+        self.keep_engines_toggle = ModernToggle()
+        residency_form.addRow(
+            _("Keep AI engines loaded:"), self.keep_engines_toggle)
+        residency_help = QLabel(_(
+            "When on, Laya, the embedding server and the generation server stay "
+            "loaded between passes (one cold load per pass instead of per "
+            "field). Use on machines with enough VRAM/RAM; the RAM budget "
+            "gate is bypassed."))
+        residency_help.setWordWrap(True)
+        residency_help.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+        residency_form.addRow(residency_help)
+        self._machine_label = QLabel(_("..."))
+        self._machine_label.setWordWrap(True)
+        self._machine_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 13px;")
+        residency_form.addRow(_("This machine:"), self._machine_label)
+        residency_group.setLayout(residency_form)
+        advanced_layout.addWidget(residency_group)
+        self._refresh_gpu_status()
+        self.keep_engines_toggle.stateChanged.connect(self._apply_residency_toggle)
+
         advanced_layout.addStretch()
 
         advanced_tab.setLayout(advanced_layout)
@@ -1136,6 +1160,70 @@ class AISettingsDialog(ModernDialog):
         except Exception:
             pass
 
+    def _refresh_gpu_status(self):
+        """Show this machine's cores / RAM / GPU / llama.cpp devices.
+
+        Mirrors the Compute Pool tab's detection (pool.capacity() +
+        nvidia-smi + the engine's own --list-devices probe) but renders
+        everything locally, without a peer round-trip.
+        """
+        try:
+            import pool as pool_mod
+            capacity = pool_mod.capacity()
+        except Exception:
+            try:
+                from LoOper import pool as pool_mod  # type: ignore
+                capacity = pool_mod.capacity()
+            except Exception:
+                capacity = {}
+
+        cores = int((capacity or {}).get("cores") or 0)
+        ram_mb = int((capacity or {}).get("ramMb") or 0)
+        gpu = (capacity or {}).get("gpu") or {}
+        gpu_name = gpu.get("name") or "-"
+        gpu_mb = int(gpu.get("mb") or 0)
+
+        # llama.cpp-visible devices, exactly what the engine probes.
+        devices_text = ""
+        try:
+            from AI.gpu_probe import devices as _probe_devices
+            from AI.llama_cpp_engine import LlamaCppEngine
+            from AI.config_loader import get_llamacpp_config
+            cfg = get_llamacpp_config() or {}
+            engine = LlamaCppEngine(cfg)
+            exe = engine._find_server_executable() if hasattr(engine, "_find_server_executable") else None
+            if exe:
+                devs = _probe_devices(exe)
+                if devs:
+                    parts = []
+                    for d in devs:
+                        parts.append(
+                            f"{d.get('name') or '?'} {d.get('desc') or ''} "
+                            f"({(d.get('free_mib') or 0) // 1024} GiB free of "
+                            f"{(d.get('total_mib') or 0) // 1024} GiB)")
+                    devices_text = "  |  ".join(parts)
+        except Exception:
+            devices_text = ""
+
+        lines = [
+            _("Cores: {n}").format(n=cores),
+            _("RAM: {gb}").format(gb=_gigabytes(ram_mb)),
+            _("GPU: {name} · {gb}").format(name=gpu_name, gb=_gigabytes(gpu_mb)),
+        ]
+        if devices_text:
+            lines.append(_("llama.cpp devices: {d}").format(d=devices_text))
+        elif not gpu_name or gpu_name == "-":
+            lines.append(_("llama.cpp: CPU only (no usable GPU device)"))
+        self._machine_label.setText(chr(10).join(lines))
+
+    def _apply_residency_toggle(self, state):
+        """Apply the toggle immediately, not on next app start."""
+        try:
+            from AI.engine_residency import set_resident_mode
+            set_resident_mode(state == Qt.Checked)
+        except Exception:
+            pass
+
     def load_settings(self):
         """Load settings from config file via config_loader"""
         try:
@@ -1154,6 +1242,12 @@ class AISettingsDialog(ModernDialog):
             self.auto_start_checkbox.setChecked(
                 cfg.get("AUTO_START_API", "false").lower() == "true"
             )
+            llamacpp = cfg.get("LLAMA_CPP", {}) or {}
+            keep = llamacpp.get("keep_engines_loaded", None)
+            if keep is not None:
+                self.keep_engines_toggle.blockSignals(True)
+                self.keep_engines_toggle.setChecked(str(keep).strip().lower() in ("true","1","yes","on"))
+                self.keep_engines_toggle.blockSignals(False)
         except Exception:
             # Fallback to environment variables
             self.api_port_edit.setValue(int(os.getenv("API_PORT", "8000")))
@@ -1216,6 +1310,11 @@ class AISettingsDialog(ModernDialog):
                     config = json.load(f)
             except Exception:
                 config = {}
+            # Preserve and update the LLAMA_CPP block with the residency toggle.
+            _llamacpp = dict(config.get("LLAMA_CPP") or {})
+            _llamacpp["keep_engines_loaded"] = self.keep_engines_toggle.isChecked()
+            config["LLAMA_CPP"] = _llamacpp
+
             config.update({
                 "API_PORT": str(self.api_port_edit.value()),
                 "OLLAMA_HOST": ollama_host,
@@ -1223,6 +1322,8 @@ class AISettingsDialog(ModernDialog):
                 "API_TIMEOUT": str(self.timeout_edit.value()),
                 "AUTO_START_API": str(self.auto_start_checkbox.isChecked()).lower(),
             })
+            # Re-apply the LLAMA_CPP block (update() would wipe it otherwise).
+            config["LLAMA_CPP"] = _llamacpp
 
             with open(config_path, "w") as f:
                 json.dump(config, f, indent=2)

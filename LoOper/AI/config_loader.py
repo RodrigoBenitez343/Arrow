@@ -4,7 +4,7 @@ import os
 import sys
 import json
 import shutil
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any, List, Tuple, Optional
 
 
 # In frozen builds, __file__ may resolve to a different path than where
@@ -240,7 +240,8 @@ def get_llamacpp_config() -> Dict[str, Any]:
     llamacpp_config = config.get("LLAMA_CPP", {})
     
     # Return default config if not specified
-    # CPU-first defaults: gpu_layers 0, threads -1 (auto), context 0 (native).
+    # CPU-first defaults: gpu_layers 0 = Auto (offload only when the llama.cpp
+    # binary reports a usable GPU device), threads -1 (auto), context 0 (native).
     if not llamacpp_config:
         return {
             "enabled": False,
@@ -255,3 +256,23 @@ def get_llamacpp_config() -> Dict[str, Any]:
         }
     
     return llamacpp_config
+
+
+def get_keep_engines_loaded() -> Optional[bool]:
+    """The AI Settings toggle: keep burst engines loaded between passes.
+
+    Returns True/False when the operator chose a value, or None when the
+    setting is absent (env/RAM budget gate decides).
+    """
+    cfg = get_llamacpp_config() or {}
+    raw = cfg.get("keep_engines_loaded", None)
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    s = str(raw).strip().lower()
+    if s in ("true", "1", "yes", "on"):
+        return True
+    if s in ("false", "0", "no", "off"):
+        return False
+    return None

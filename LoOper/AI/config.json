@@ -6,15 +6,17 @@
     "gpu_layers": 0,
     "threads": -1,
     "context_size": 0,
-    "batch_size": 2048
+    "batch_size": 2048,
+    "llama_cpp_path": "D:/llama.cpp",
+    "keep_engines_loaded": false
   },
-  "LOOPER_LLAMACPP_KV_TYPE": "q4_1",
+  "LOOPER_LLAMACPP_KV_TYPE": "q8_0",
   "API_PORT": "8000",
   "OLLAMA_HOST": "localhost",
   "OLLAMA_PORT": "11434",
   "API_TIMEOUT": "30",
   "AUTO_START_API": "true",
   "AGENT_TAILSCALE_IP": "100.99.132.70",
-  "AGENT_PEAR_PUBKEY": "7eef02150c6e0bd641f31339926817637eee25c8416b98533d5cda77f536620b",
+  "AGENT_PEAR_PUBKEY": "7383e09b6d2a701db47299929a8145f3d13ee4b89bc03d1f39dc147b8dd0b6af",
   "AGENT_WEB_SERVER_ENABLED": true
 }

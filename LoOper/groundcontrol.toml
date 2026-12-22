@@ -1,0 +1,27 @@
+name = "LoOper"
+path = "."
+mode = "read-write"
+index_mode = "fast"
+
+[exclude]
+patterns = [
+    "runtime/",
+    ".venv/**",
+    "venv/**",
+    "node_modules/**",
+    "__pycache__/**",
+    "*.pyc",
+    "*.log",
+    "logs/**",
+    "data/**",
+    "benchmarks/**",
+    ".git/**"
+]
+
+[chunking]
+strategy = "heading"
+target_tokens = 512
+max_tokens = 1024
+min_chunk_tokens = 50
+overlap_tokens = 64
+respect_headings = true

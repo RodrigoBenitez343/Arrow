@@ -2242,6 +2242,17 @@ async def _llamacpp_generate_impl(request: ChatRequest,
             provider=_provider,
         )
 
+        # Fresh "instance" per node: erase the slot prompt cache so the
+        # node runs against a fresh context WITHOUT reinitializing the
+        # engine (no server restart).  Best-effort; never raises.
+        try:
+            if (LLAMACPP_ENGINE is not None
+                    and getattr(LLAMACPP_ENGINE, "is_running", False)
+                    and getattr(LLAMACPP_ENGINE, "_server_started", True)):
+                LLAMACPP_ENGINE.erase_context()
+        except Exception:
+            pass
+
         # Initialize locals for all code paths (avoids UnboundLocalError
         # on older Python versions or edge-case control flow)
         messages = None
@@ -2493,6 +2504,13 @@ async def _llamacpp_stream_impl(request: ChatRequest):
                     kv_type=request.kv_type or "",
                     provider=_provider,
                 )
+
+                try:
+                    if (LLAMACPP_ENGINE is not None
+                            and getattr(LLAMACPP_ENGINE, "is_running", False)):
+                        LLAMACPP_ENGINE.erase_context()
+                except Exception:
+                    pass
 
                 # Build messages so the model's chat template is applied
                 # server-side (raw completion prompts produce garbled
@@ -2770,11 +2788,15 @@ def _record_hold(held: bool) -> None:
 
 
 def hold_llamacpp() -> bool:
-    """Pin the generation server for one node execution; False = refused."""
+    """Pin the generation server for one node execution; False = refused.
+
+    The AI Settings toggle (``LLAMA_CPP.keep_engines_loaded``) overrides the
+    RAM budget gate -- see ``AI/engine_residency.py``.
+    """
     global _LLAMACPP_HOLDS
     try:
-        from AI.engine_residency import residents_allowed
-        if not residents_allowed():
+        from AI.engine_residency import resident_allowed
+        if not resident_allowed():
             _api_logger.info("[llamacpp] hold refused: resident budget")
             _record_hold(False)
             return False

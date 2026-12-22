@@ -9,8 +9,10 @@ Two regression guards, both read from ``AI/engine_metrics.py``:
 Run:  python -m pytest LoOper/tests/test_form_field_cost_is_flat.py
 """
 
+# The scorer is the embedding evaluator since the CRAG migration, so the
+# hold gate that protects it between fields is the embedding server's.
+import AI.embedding_server as emb
 import AI.engine_metrics as metrics
-import AI.laya_client as laya
 from player.multi_sequence.worflow_interpreter_modules.executor_modules \
     .form_filler_modules.suite_crag import _cfg, _harness
 
@@ -44,7 +46,7 @@ def test_a_held_pass_never_releases_between_fields(monkeypatch):
     h = _harness({"benitezrodrigo169@gmail.com": 0.9})
     _no_embed(h)
     calls = _releases(h)
-    monkeypatch.setattr(laya, "held", lambda: True)
+    monkeypatch.setattr(emb, "held", lambda: True)
     cfg = _cfg(h)
 
     for index in range(10):
@@ -60,7 +62,7 @@ def test_an_unheld_call_still_releases_the_scorer(monkeypatch):
     h = _harness({"benitezrodrigo169@gmail.com": 0.9})
     _no_embed(h)
     calls = _releases(h)
-    monkeypatch.setattr(laya, "held", lambda: False)
+    monkeypatch.setattr(emb, "held", lambda: False)
     cfg = _cfg(h)
 
     for index in range(3):
@@ -73,7 +75,7 @@ def test_per_field_cost_is_flat(monkeypatch):
     _quiet_metrics(monkeypatch)
     h = _harness({"benitezrodrigo169@gmail.com": 0.9})
     _no_embed(h)
-    monkeypatch.setattr(laya, "held", lambda: True)
+    monkeypatch.setattr(emb, "held", lambda: True)
     cfg = _cfg(h)
 
     for index in range(10):

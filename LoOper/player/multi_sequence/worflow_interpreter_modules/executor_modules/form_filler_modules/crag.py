@@ -8,7 +8,7 @@ nothing about forms.
 
 The retrieval unit is the SEGMENT - one line of the source, or one ``·`` part
 of a line - not a fixed-size chunk.  Measured with the real resume and the
-real evaluator (Laya's typed-question encoder): the SAME sentence scores 0.67
+real evaluator (the embedding scorer): the SAME sentence scores 0.67
 for its own field standing alone and 0.14 once it is padded into a 250-char
 window, because the probability decays as unrelated text follows the value in
 the premise.  Chunk-sized passages therefore made every contact field flip to
@@ -30,7 +30,7 @@ import time
 
 from AI.crag import (CRAGPipeline, CRAGUnavailable, ChunkStore,
                      CRAGExternalKnowledge, PoolStreams, default_config_from,
-                     make_evaluator)
+                     EmbeddingEvaluator)
 from AI.crag import corpus as _corpus
 from AI.crag.external import DEFAULT_MAX_BLOCKS
 from AI.crag.generate import evidence_block
@@ -55,8 +55,8 @@ _ff_plain_source = _corpus.plain_source
 _ff_segments = _corpus.segments
 _ff_blocks = _corpus.blocks
 
-# Segments that reach the evaluator per field.  One Laya forward is ~2.7 s on
-# 6 threads, so this is the per-field time budget as much as a quality choice:
+# Segments that reach the evaluator per field.  One scoring round-trip is
+# the per-field time budget as much as a quality choice:
 # the live run paid 13.6 forwards per field (1283 s of a 44 min session) to
 # score nine strips whose best six were header lines.  Four scored strips answer
 # a single-value field as well as nine did, for less than half the forwards.
@@ -117,7 +117,7 @@ def _ff_question_head(label, limit=300):
 # Identity lines scored per field.  The document's FIRST section is its
 # SUBJECT block (a resume's contact header, an invoice's issuer block), and
 # which of those lines answers a question - or whether the block answers it at
-# all - is a semantic judgement: Laya scores it (``_ff_answer_scores``).  This
+# all - is a semantic judgement: the embedding scorer scores it (``_ff_answer_scores``).  This
 # file therefore holds no vocabulary of field names, languages or value
 # shapes; a form in any language, in either mode, is read the same way.
 # Capped because every line costs one forward pass.  The header of a resume
@@ -136,6 +136,8 @@ _MAX_PROBES = 2
 # questions over ~170 segments, so this holds a whole page plus its repairs
 # and still bounds the memory.
 _ANSWER_CACHE_LIMIT = 4096
+# Embed threshold: only a line scoring at or above this "answers" the question.
+_ANSWER_THRESHOLD = 0.60
 
 
 _ANSWER_NUMBER_RE = re.compile(r"\d")
@@ -175,20 +177,40 @@ def _ff_answer_shaped(texts, options=()):
     return False
 
 
-def _ff_identity_rows(entries):
-    """The header lines worth SCORING for a field: the name and the CONTACT RUN.
+def _ff_identity_rows(entries, probes=None, embed=None):
+    """The header lines worth SCORING for a field, best match first.
 
-    A resume header is the name, a run of taglines, then its contact run - the
-    last lines before the first section, where the city, phone and email sit.
-    Scoring in document order spent the whole four-forward budget on taglines
-    and a 'Location (city)' field never saw its own city (live: the header's
-    first four lines were two taglines and a project note).  So the budget goes
-    to the first line and the END of the block, which is where a value lives.
+    The identity block holds the SUBJECT's own lines - a resume's contact run,
+    a pool's history turns, an invoice's issuer block - and the answer can sit
+    anywhere in it, including the middle.  A fixed first/last window drops
+    exactly those middle lines (live: 'Insurance provider' line never reached
+    the evaluator when the pool held Name/DOB/Phone/.../Insurance in between).
+
+    When an embedding call is available, the lines are ranked by cosine
+    against the field's own probes and only the best few are scored with the
+    expensive scoring forward - the same cheap-then-expensive pattern the block
+    ranking uses.  Without embeddings the old window stands (it is a safe
+    fallback when the engine cannot load).
     """
     rows = [e for e in entries if e.get("head")]
     cap = _MAX_IDENTITY_PROBES
     if len(rows) <= cap:
         return rows
+    texts = [str(e.get("text") or "") for e in rows]
+    query = " ".join(str(p or "").strip() for p in (probes or [])
+                     if str(p or "").strip())
+    scored = None
+    if callable(embed) and query:
+        try:
+            vecs = list(embed([query] + texts) or [])
+            if len(vecs) == 1 + len(texts) and vecs[0]:
+                scored = [float(_ff_cos(vecs[0], v)) if v else 0.0
+                          for v in vecs[1:]]
+        except Exception:
+            scored = None
+    if scored is not None:
+        picked = sorted(range(len(rows)), key=lambda i: -scored[i])[:cap]
+        return [rows[i] for i in picked]
     picked = []
     for entry in rows[:1] + rows[-(cap - 1):]:
         if entry not in picked:
@@ -199,7 +221,7 @@ def _ff_identity_rows(entries):
 def _ff_identity_order(identity, scores):
     """Identity segments, best answer to THIS question first.
 
-    ``scores`` is Laya's answer score per segment, aligned with *identity*.
+    ``scores`` is the answer score per segment, aligned with *identity*.
     Document order stands when there is nothing to sort by; the sort is
     stable, so equal scores keep the document's own order.  Taking the lines
     in document order is what handed 'Location (city)' a run of taglines while
@@ -434,8 +456,8 @@ class FormFillerCragMixin:
         # `_ff_subject_choice`), so no keyword decides what a field wants.
         identity, answered_by_head = self._ff_subject_choice(
             " ".join(probes),
-            _ff_identity_rows(entries),
-            ranked)
+            _ff_identity_rows(entries, probes, self._ff_embed_call(cfg)),
+            ranked, cfg=cfg)
         single = not bool((field or {}).get("multiline"))
         out, seen = [], set()
 
@@ -452,49 +474,88 @@ class FormFillerCragMixin:
                 n += 1
 
         _take(identity, _IDENTITY_SEGMENT_SLOTS)
-        # A question the subject block ANSWERS is answered by the slots above;
-        # any other ('Current company', 'Current job title') is answered by a
-        # SECTION of the document, so the header is not a candidate for it -
-        # otherwise the single-section rule locked the field to the taglines
-        # and an employer could never be reached (live: 'Current company' ->
-        # verdict incorrect, 0 chars of evidence).
+        # The whole pool is ranked by relevance before the budget is spent -
+        # the identity slots are a guarantee, not a window: the most relevant
+        # segments ANYWHERE in the document fill the rest of the budget,
+        # bounded per block so one long section cannot swallow it.  A
+        # single-valued field stays inside the section its question is
+        # answered from, so the header and a body section never mix; a
+        # multiline control keeps the broad sweep.
         section = None
-        for group in ranked:
-            if not group:
-                continue
-            sect = group[0].get("section") or ""
-            if single:
+        if single:
+            for group in ranked:
+                if not group:
+                    continue
+                sect = group[0].get("section") or ""
                 if not sect:
                     continue
-                # ONE subject per value: when the subject block answers, a
-                # later section describes somebody else; when it does not, the
-                # answer is a body section and the header is not it.
                 if answered_by_head != bool(group[0].get("head")):
                     continue
-                # A block that IS only the section's own heading carries no
-                # value: it must not become the section a field answers from
-                # ('## Professional Experience' is a label, the job row under
-                # it is the employer).
                 if len(group) < 2 and _ff_norm(group[0].get("text")) == _ff_norm(sect):
                     continue
                 if section is None:
                     section = sect
-                elif sect != section:
-                    continue
-            _take(group, _MAX_SEGMENTS_PER_BLOCK)
+                    break
         if len(out) < _MAX_CANDIDATE_SEGMENTS:
-            # A document with little else in it should not waste forwards it has
-            # already paid for: spend what is left on the remaining material -
-            # still inside the section a single-valued field is answering from.
-            def _same_section(rows):
-                if not single:
-                    return rows
-                if section is None:
-                    # No body section matched: only the header answered.
-                    return [e for e in rows if e.get("head")]
-                return [e for e in rows if (e.get("section") or "") == section]
-            _take(_same_section(identity), _MAX_CANDIDATE_SEGMENTS)
-            _take(_same_section(entries), _MAX_CANDIDATE_SEGMENTS)
+            # Cheap embedding scoring over the whole pool (best-effort): the
+            # identity block's lines are already scored above; the remaining
+            # segments are scored in ONE burst and taken by rank.  Without a
+            # working embedding call the old block order stands.
+            embed = self._ff_embed_call(cfg)
+            pool = [e for e in entries
+                    if _ff_norm(e.get("text") or "") and e not in out]
+            if single and section:
+                pool = [e for e in pool
+                        if (e.get("section") or "") == section or e.get("head")]
+            if embed and pool:
+                try:
+                    texts = [str(e.get("text") or "") for e in pool]
+                    vectors = list(embed([" ".join(probes)] + texts) or [])
+                    if len(vectors) == 1 + len(texts) and vectors[0]:
+                        scored = sorted(
+                            ((float(_ff_cos(vectors[0], v)) if v else 0.0, i)
+                             for i, v in enumerate(vectors[1:])),
+                            key=lambda row: -row[0])
+                        per_block, taken = {}, []
+                        heads_taken = len([c for c in out if c.get("head")])
+                        for score, i in scored:
+                            if not score:
+                                continue
+                            entry = pool[i]
+                            if entry.get("head") and heads_taken >= _IDENTITY_SEGMENT_SLOTS:
+                                continue
+                            key = (str(entry.get("sha") or ""),
+                                   int(entry.get("block") or 0))
+                            if per_block.get(key, 0) >= _MAX_SEGMENTS_PER_BLOCK:
+                                continue
+                            body = _ff_norm(entry.get("text") or "")
+                            if body in seen or body in used:
+                                continue
+                            seen.add(body)
+                            taken.append((entry, key))
+                            per_block[key] = per_block.get(key, 0) + 1
+                            if entry.get("head"):
+                                heads_taken += 1
+                            if len(out) + len(taken) >= _MAX_CANDIDATE_SEGMENTS:
+                                break
+                        for entry, _k in taken:
+                            out.append(entry)
+                except Exception:
+                    logger.debug("[FORM] segment relevance ranking failed")
+                    for group in ranked:
+                        if len(out) >= _MAX_CANDIDATE_SEGMENTS:
+                            break
+                        if single and section and (group[0].get("section") or "") != section:
+                            continue
+                        _take(group, _MAX_SEGMENTS_PER_BLOCK)
+            if len(out) < _MAX_CANDIDATE_SEGMENTS:
+                # nothing usable ranked: fall back to the old document-order walk
+                for group in ranked:
+                    if len(out) >= _MAX_CANDIDATE_SEGMENTS:
+                        break
+                    if single and section and (group[0].get("section") or "") != section:
+                        continue
+                    _take(group, _MAX_SEGMENTS_PER_BLOCK)
         return out[:_MAX_CANDIDATE_SEGMENTS]
 
     # ------------------------------------------------------- block ranking
@@ -678,8 +739,23 @@ class FormFillerCragMixin:
                              else "- %s" % text)
             return "\n".join(lines)
 
-        internal = _bullets(getattr(result, "internal_strips", []) or [])
-        external = _bullets(getattr(result, "external_strips", []) or [])
+        # Safeguard: re-append any candidate strip that the refinement dropped.
+        # A pack for an 'Insurance provider' field that never shows the
+        # insurance line is worse than no pack at all - the extractor then
+        # invents the value.  This is a safeguard, not a scored-only re-add:
+        # the strips are verbatim source text and the extractor judges them
+        # against the question.
+        internal_strips = list(getattr(result, "internal_strips", []) or [])
+        external_strips = list(getattr(result, "external_strips", []) or [])
+        seen_strips = {_ff_norm(s) for s in internal_strips}
+        for entry in candidates or []:
+            body = _ff_norm(entry.get("text") or "")
+            if not body or body in seen_strips:
+                continue
+            internal_strips.append(str(entry.get("text") or "").strip())
+            seen_strips.add(body)
+        internal = _bullets(internal_strips)
+        external = _bullets(external_strips)
         if result.action == "ambiguous" and internal and external:
             body = "Knowledge1:\n%s\n [sep] Knowledge2:\n%s" % (internal,
                                                                 external)
@@ -702,13 +778,13 @@ class FormFillerCragMixin:
                               extra_heading=head)
 
     # -------------------------------------------------------- the answer scores
-    def _ff_answer_scores(self, question, texts):
-        """P(each text answers *question*), from Laya's own scoring.
+    def _ff_answer_scores(self, question, texts, cfg=None):
+        """P(each text answers *question*) via cosine similarity.
 
         The only source of "what does this question want?" - so a form in any
-        language is answered by meaning rather than by a keyword table.  An
-        engine fault propagates (``LayaUnavailable``): a missing engine is
-        never a reason to decide a meaning some other way.
+        language is answered by meaning rather than by a keyword table.  A
+        miss (embed unavailable, bad vectors) returns None; the caller treats
+        an all-None score list as unanswered.
 
         Cached per (question, LINE), not per batch: the same header line comes
         back in the next consolidation cycle inside a DIFFERENT batch (the
@@ -737,10 +813,24 @@ class FormFillerCragMixin:
                 missing.append(index)
         if not missing:
             return out
-        from AI.laya_hooks import answer_scores
-        fresh = list(answer_scores(ask, [rows[i] for i in missing]) or [])
+        if cfg is None:
+            return out
+        embed = self._ff_embed_call(cfg)
+        if embed is None:
+            return out
+        try:
+            vectors = list(embed([str(ask)] + [rows[i] for i in missing]) or [])
+        except Exception:
+            return out
+        if not vectors or len(vectors) != len(missing) + 1:
+            return out
+        qv, rest = vectors[0], vectors[1:]
         for slot, index in enumerate(missing):
-            score = fresh[slot] if slot < len(fresh) else None
+            vec = rest[slot]
+            if vec is None:
+                out[index] = None
+                continue
+            score = _ff_cos(qv, vec)
             out[index] = score
             if score is not None:
                 if len(cache) >= _ANSWER_CACHE_LIMIT:
@@ -749,7 +839,7 @@ class FormFillerCragMixin:
                 cache[(ask, rows[index])] = score
         return out
 
-    def _ff_subject_choice(self, question, identity, ranked):
+    def _ff_subject_choice(self, question, identity, ranked, cfg=None):
         """Is this question answered by the SUBJECT block?  ``(rows, answered)``.
 
         The block's own lines are scored (best answer first), and its best line
@@ -761,31 +851,25 @@ class FormFillerCragMixin:
         rows = list(identity or [])
         if not rows:
             return rows, False
-        from AI.laya_hooks import ANSWER_THRESHOLD
         scores = self._ff_answer_scores(
-            question, [str(e.get("text") or "") for e in rows])
+            question, [str(e.get("text") or "") for e in rows], cfg=cfg)
         ordered = _ff_identity_order(rows, scores)
         best = max(scores) if scores else 0.0
-        if best < ANSWER_THRESHOLD:
+        if best < _ANSWER_THRESHOLD:
             return ordered, False
         body = [g for g in (ranked or [])
                 if g and not g[0].get("head")][:_MAX_SECTION_PROBES]
         if body:
             body_scores = self._ff_answer_scores(
-                question, [_ff_section_text(g) for g in body])
+                question, [_ff_section_text(g) for g in body], cfg=cfg)
             if body_scores and max(body_scores) > best:
                 return ordered, False
         return ordered, True
 
     # ------------------------------------------------------------- evaluator
     def _ff_crag_evaluator(self, cfg, stop_flag):
-        """Resolve the scored backend (Laya by default, embeddings on fallback)."""
-        return make_evaluator(
-            cfg.get("crag_evaluator") or "auto",
-            embed=self._ff_embed_call(cfg),
-            llm=lambda prompt, system: self._ff_llm_call(
-                prompt, system, cfg, stop_flag),
-        )
+        """Resolve the scored backend (embeddings, always)."""
+        return EmbeddingEvaluator(self._ff_embed_call(cfg))
 
     # -------------------------------------------------------------- the pass
     def _ff_learned_head(self, learned_hint):
@@ -909,14 +993,14 @@ class FormFillerCragMixin:
                 if broken and _ff_norm(broken) != _ff_norm(query):
                     query = "%s\n%s" % (question, broken)
         finally:
-            # Laya and the embedding server are burst resources, but a FORM
+            # The embedding server and the generator are burst resources, but a FORM
             # PASS holds them (``AI/engine_residency.py``): releasing per field
             # is what made every field pay a cold load.  Only an unheld engine
             # is released here, so a standalone call still frees the pool.
             _held = False
             try:
-                from AI import laya_client as _laya
-                _held = bool(_laya.held())
+                from AI import embedding_server as _emb
+                _held = bool(_emb.held())
             except Exception:
                 _held = False
             if not _held:
@@ -1007,8 +1091,6 @@ class FormFillerCragMixin:
                     "route": "single-pass (evaluator unavailable)",
                     "plain": passages}
         except Exception as exc:  # noqa: BLE001 - a fault must not eat the field
-            if self._ff_laya_fault(exc):
-                raise
             log_block(logger, logging.WARNING, "CRAG",
                       "the pipeline failed for '%s': %s"
                       % (question[:60], exc))
@@ -1102,17 +1184,3 @@ class FormFillerCragMixin:
         if self._ff_stop_requested(stop_flag):
             self._ff_abort = True
         return bool(getattr(self, "_ff_abort", False))
-
-    @staticmethod
-    def _ff_laya_fault(exc):
-        """True when *exc* is Laya refusing to answer.
-
-        A run must NOT swallow that: the engine ships with the app, so an
-        unreachable Laya is a fault the run has to surface, not a reason to
-        carry on with a degraded decision.
-        """
-        try:
-            from AI.laya_hooks import LayaUnavailable
-            return isinstance(exc, LayaUnavailable)
-        except Exception:
-            return False

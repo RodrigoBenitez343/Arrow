@@ -361,6 +361,39 @@ def read_model_context_size(model_path: str, max_header_bytes: int = 16384) -> O
         return None
 
 
+def read_model_block_count(model_path: str, max_header_bytes: int = 16384) -> int:
+    """Transformer blocks (``<arch>.block_count``) in the GGUF, 0 when unknown.
+
+    Only the header is read, so it is cheap enough to call before every
+    ``llama-server`` start: the GPU placement plan needs it to split a model
+    that does not fit in VRAM into an offloaded and a CPU half.
+
+    Args:
+        model_path: Absolute path to the .gguf model file.
+        max_header_bytes: Max bytes to read from the file header.
+
+    Returns:
+        The block count, or 0 when it cannot be read.
+    """
+    if not os.path.isfile(model_path):
+        return 0
+    try:
+        with open(model_path, "rb") as f:
+            header = f.read(max_header_bytes)
+        _ver, _tc, _kc, _off, metadata = _read_gguf_header(header)
+        arch = str(metadata.get("general.architecture") or "").lower()
+        if arch:
+            value = metadata.get(f"{arch}.block_count")
+            if value is not None:
+                return int(value)
+        for key, val in metadata.items():
+            if key.endswith(".block_count") and val is not None:
+                return int(val)
+    except Exception as e:
+        _logger.warning("Failed to read block count from %s: %s", model_path, e)
+    return 0
+
+
 def read_model_kv_params(
     model_path: str, max_header_bytes: int = 262144
 ) -> Optional[ModelKVParams]:

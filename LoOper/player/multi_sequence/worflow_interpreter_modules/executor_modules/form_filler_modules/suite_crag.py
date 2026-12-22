@@ -143,7 +143,7 @@ def test_a_field_is_scored_once_per_pass():
 
 
 def test_a_field_scores_four_segments_and_no_more():
-    """The candidate budget IS the per-field time budget: one Laya forward per
+    """The candidate budget IS the per-field time budget: one scored forward per
     scored sentence, ~2.7 s each.  Live, nine candidates at 13.6 forwards per
     field burned 1283 s of a 44 min session, so the sweep is capped at four and
     the pass must not pay for a fourth-twice."""
@@ -170,26 +170,24 @@ def test_a_line_is_scored_once_per_question(monkeypatch):
     """
     from types import MethodType
 
-    import AI.laya_hooks as hooks
     from . import crag
 
     batches = []
 
-    def fake(question, texts):
-        batches.append(list(texts))
-        return [0.25 * (index + 1) for index in range(len(texts))]
-
-    monkeypatch.setattr(hooks, "answer_scores", fake)
     h = _harness({})
     h._ff_answer_scores = MethodType(crag.FormFillerCragMixin._ff_answer_scores, h)
 
-    first = h._ff_answer_scores("Q?", ["line a", "line b"])
-    second = h._ff_answer_scores("Q?", ["line b", "line c"])
+    def fake_embed(texts):
+        batches.append(list(texts))
+        return [[1.0, float(i), 0.0] for i, _ in enumerate(texts)]
 
-    assert batches == [["line a", "line b"], ["line c"]], \
-        "only the unseen line reaches the engine"
+    h._ff_embed_call = lambda cfg: fake_embed
+
+    first = h._ff_answer_scores("Q?", ["line a", "line b"], cfg=h._ff_cfg({}))
+    second = h._ff_answer_scores("Q?", ["line b", "line c"], cfg=h._ff_cfg({}))
+
+    assert batches == [["Q?", "line a", "line b"], ["Q?", "line c"]],         "only the unseen line reaches the engine"
     assert second[0] == first[1], "a cached line keeps its own score"
-    assert second[1] == fake("Q?", ["x"])[0]
 
 
 YEARS = ("Less than 4 years", "4-6 years", "6-8 years", "8+ years")
@@ -260,14 +258,11 @@ def test_an_esc_press_aborts_before_scoring():
     assert h.ev.forwards == 0
 
 
-def test_the_engine_falls_back_to_embeddings_when_laya_is_down(monkeypatch):
-    """No probe loop to fall back to: the scored pass survives on embeddings,
-    and only if those fail too does retrieval go plain single-pass."""
-    from AI import laya_client
+def test_the_engine_falls_back_to_embeddings_when_the_engine_is_down(monkeypatch):
+    """The scored pass survives on embeddings, and only if those fail too does
+    retrieval go plain single-pass."""
     from AI.crag import EmbeddingEvaluator, make_evaluator
 
-    monkeypatch.setattr(laya_client, "available", lambda: False)
-    monkeypatch.setattr(laya_client, "ensure_running", lambda: False)
     evaluator = make_evaluator("auto",
                                embed=lambda texts: [[1.0, 0.0]] * len(texts))
     assert isinstance(evaluator, EmbeddingEvaluator)
@@ -374,7 +369,7 @@ def test_the_subject_lines_follow_the_score_not_the_document_order(tmp_path):
     doc = tmp_path / "resume.md"
     doc.write_text(HEADER_DOC, encoding="utf-8")
     h = _harness({})
-    h._ff_answer_scores = lambda question, texts: [
+    h._ff_answer_scores = lambda question, texts, cfg=None: [
         0.9 if "Buenos Aires" in t else 0.05 for t in texts]
     cfg = _cfg(h)
     entries = h._ff_crag_corpus(cfg, "", [str(doc)])
@@ -407,7 +402,7 @@ def test_the_header_is_scored_from_both_ends(tmp_path):
     h = _harness({})
     scored = []
 
-    def flat(question, texts):
+    def flat(question, texts, cfg=None):
         scored.extend(texts)
         return [0.05 for _ in texts]
 
@@ -448,7 +443,7 @@ def test_a_company_question_reads_a_body_section_not_the_header(tmp_path):
     doc.write_text(HEADER_DOC, encoding="utf-8")
     h = _harness({"Homeland": 0.9})
     # No line of the header answers 'Current company' - the engine says so.
-    h._ff_answer_scores = lambda question, texts: [0.02] * len(texts)
+    h._ff_answer_scores = lambda question, texts, cfg=None: [0.02] * len(texts)
     cfg = _cfg(h)
     entries = h._ff_crag_corpus(cfg, "", [str(doc)])
     cand = h._ff_crag_candidates(
@@ -577,3 +572,30 @@ def test_the_best_sweep_wins_and_is_never_merged(tmp_path):
     assert "WINNER strip here" in pack
     assert "loser strip" not in pack, "the losing sweep is not merged"
     assert h._ff_last_action == "correct"
+
+def test_pack_readd_keeps_a_dropped_value_carrying_strip():
+    """The pack safeguard: a candidate strip the refinement dropped (e.g. an
+    insurance line the CRAG pipeline did not keep) is re-appended, so the
+    extractor can still see it."""
+    from types import SimpleNamespace
+    from . import crag
+
+    h = _harness({})
+    candidates = [
+        {"text": "Insurance provider: Meridian Health (sample)", "section": "Contact"},
+        {"text": "Phone: +54 11 5498-0148", "section": "Contact"},
+    ]
+    # Pipeline kept only the phone line (dropped the insurance line).
+    result = SimpleNamespace(
+        material="Insurance provider: Meridian Health (sample)\nPhone: +54 11 5498-0148",
+        internal_strips=["Phone: +54 11 5498-0148"],
+        external_strips=[],
+        strips=["Phone: +54 11 5498-0148"],
+        action="correct",
+        top_score=0.9,
+        internal="Phone: +54 11 5498-0148",
+        elapsed=0.01,
+    )
+    pack = h._ff_crag_pack(result, candidates)
+    assert "Meridian Health" in pack, "the dropped insurance line must re-appear"
+    assert "Phone" in pack

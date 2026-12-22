@@ -5,18 +5,13 @@ and `:process_flag()`): every retrieved passage is scored against the query,
 each score is bucketed into correct / ambiguous / incorrect by two
 thresholds, and the per-query bucket decides the corrective action.
 
-Upstream ships a fine-tuned T5-large sequence classifier whose ``logits``
-are the score.  That model is not in `utils/crag` (the weights are an
-external download), so the score comes from the app's own decision engine:
-Laya answers one ``noul`` question per (state=passage, instruction=<query>)
-in a single encoder pass and returns a CALIBRATED probability — the same
-"one number per (query, passage) pair" the classifier emitted, on a 0..1
-scale instead of a raw logit.  The threshold semantics are unchanged; only
-the scale moves (see ``DEFAULT_THRESHOLDS``).
+The upstream T5-large sequence classifier is not part of this app (weights
+are an external download), so the score comes from embeddings: the query and
+every passage are embedded in one call and the score is the cosine
+similarity.  The threshold semantics are unchanged; only the scale moves
+(see ``DEFAULT_THRESHOLDS``).
 
-``EmbeddingEvaluator`` and ``LLMEvaluator`` are the fallbacks used when the
-engine is unavailable (``LOOPER_LAYA=off``, missing binary/model) and when
-a caller explicitly asks for them.
+``LLMEvaluator`` is the fallback used when a caller explicitly asks for it.
 """
 
 import hashlib
@@ -46,16 +41,9 @@ _FLAG_TO_ACTION = {
 # placeholders for fine-tuning; these are the calibrated starting points for
 # each backend and are overridden by the node's own two sliders.
 DEFAULT_THRESHOLDS = {
-    "laya": (0.60, 0.40),      # calibrated probability
     "embed": (0.60, 0.40),     # cosine similarity
     "llm": (0.60, 0.40),       # verbalized 0-10 score, normalised to 0..1
 }
-
-# The statement Laya is asked about each passage.  Short and typed: the
-# encoder answers "does this passage answer this query", which is the same
-# question the T5 classifier was fine-tuned on.
-_LAYA_STATEMENT = "This passage contains the answer to: {query}"
-
 
 class CRAGUnavailable(RuntimeError):
     """No evaluator backend could score the passages."""
@@ -152,45 +140,6 @@ class RetrievalEvaluator:
         return self.score_many(query, [text])[0]
 
 
-class LayaEvaluator(RetrievalEvaluator):
-    """The calibrated ``noul`` probability from the embedded Laya engine."""
-
-    name = "laya"
-    namespace = "laya"
-
-    def available(self) -> bool:
-        """True once the engine is up; starts it on demand (one burst load).
-
-        ``laya_client.available()`` is only true AFTER the daemon loaded, so a
-        cold engine would otherwise look unavailable and every form run would
-        silently fall back to embeddings.  ``ensure_running`` is the client's
-        own lazy-start path: it loads the model, or disables the engine for the
-        session when the binary/model is missing.
-        """
-        try:
-            from AI.laya_client import available as _ready
-            from AI.laya_client import ensure_running
-            return bool(_ready() or ensure_running())
-        except Exception:
-            return False
-
-    def _score_one(self, query: str, text: str) -> Optional[float]:
-        try:
-            from AI.laya_client import noul
-        except Exception:
-            return None
-        statement = _LAYA_STATEMENT.format(query=str(query or "")[:400])
-        return noul(str(text or "")[:4000], statement)
-
-    def release(self) -> None:
-        """Stop the daemon: it shares one memory pool with llama-server."""
-        try:
-            from AI.laya_client import release as _release
-            _release(wait=1.0)
-        except Exception as exc:  # noqa: BLE001 - unload is best effort
-            logger.debug("Laya release failed: %s", exc)
-
-
 class EmbeddingEvaluator(RetrievalEvaluator):
     """Cosine fallback: no engine, no model prose, one embeddings round-trip."""
 
@@ -204,6 +153,14 @@ class EmbeddingEvaluator(RetrievalEvaluator):
 
     def available(self) -> bool:
         return callable(self._embed)
+
+    def release(self) -> None:
+        """Stop the embedding server (best effort, never raises)."""
+        try:
+            from AI.embedding_server import release as _release
+            _release(wait=1.0)
+        except Exception as exc:  # noqa: BLE001 - unload is best effort
+            logger.debug("Embedding release failed: %s", exc)
 
     def score_many(self, query: str,
                    texts: Sequence[str]) -> List[Optional[float]]:
@@ -240,7 +197,7 @@ class LLMEvaluator(RetrievalEvaluator):
     """Verbalized score (0-10) from the node's own engine, one batch call.
 
     Last resort: it costs a completion per batch, so the pipeline only uses it
-    when neither Laya nor embeddings are usable, or when a caller asks for it.
+    when a caller asks for it.
     """
 
     name = "llm"
@@ -409,24 +366,24 @@ def flags_per_score(scores: Sequence[float], upper_threshold: float,
 def make_evaluator(kind: str = "auto",
                    embed: Optional[Callable] = None,
                    llm: Optional[Callable] = None) -> RetrievalEvaluator:
-    """Resolve the configured backend; ``auto`` = Laya, else embeddings.
+    """Resolve the configured backend; ``auto``/``embed`` = embeddings.
 
-    Unknown kinds and unusable backends degrade the same way — never to the
-    old multi-cycle probe loop, which no longer exists.
+    Unknown kinds and unusable backends degrade the same way — ``llm`` is
+    only used when a model call is actually supplied; otherwise embeddings
+    are tried, and if they are not callable either, the returned evaluator
+    scores None everywhere (the pipeline raises ``CRAGUnavailable`` and the
+    caller degrades to single-pass).
     """
     want = str(kind or "auto").strip().lower()
-    if want == "laya" or want == "auto":
-        evaluator = LayaEvaluator()
-        if evaluator.available():
-            return evaluator
-        if want == "laya":
-            logger.info("CRAG: Laya requested but unavailable - using embeddings")
-    if want == "llm" and callable(llm):
-        evaluator = LLMEvaluator(llm)
-        if evaluator.available():
-            return evaluator
+    if want == "llm":
+        if callable(llm):
+            evaluator = LLMEvaluator(llm)
+            if evaluator.available():
+                return evaluator
         logger.info("CRAG: LLM evaluator requested but no model call given")
     if callable(embed):
         return EmbeddingEvaluator(embed)
+    if callable(llm):
+        return LLMEvaluator(llm)
     logger.warning("CRAG: no evaluator backend available")
-    return LayaEvaluator()  # every score returns None -> pipeline raises
+    return EmbeddingEvaluator(lambda texts: [])  # every score None -> raises

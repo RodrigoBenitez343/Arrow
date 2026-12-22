@@ -138,10 +138,19 @@ def shape(text, origin="documents"):
     first = identity_section(segs)
     sha = sha256_text(text)
     entries, meta = [], []
-    for ordinal, block in enumerate(blocks(segs)):
+    blocks_list = blocks(segs)
+    # A headless stream (no markdown headings, e.g. a Context-node pool served
+    # as raw text) has an empty identity section: `first` is "" and `head`
+    # never gets set, so every block is treated as a non-identity body block and
+    # the form filler drops the entire corpus.  Fall back to the FIRST block as
+    # the identity block - one block, one subject - which is the only sane
+    # notion of head for an unstructured stream.
+    first_block = blocks_list[0] if blocks_list else None
+    for ordinal, block in enumerate(blocks_list):
         body = " ".join(seg for _section, seg in block)
         section = block[0][0] if block else ""
-        head = bool(first) and section == first
+        head = (bool(first) and section == first) or (
+            not first and block is first_block)
         meta.append({"ordinal": ordinal, "section": section, "text": body,
                     "head": head,
                     "segments": [[s, t] for s, t in block]})

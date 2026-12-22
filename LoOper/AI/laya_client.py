@@ -232,12 +232,13 @@ def hold() -> bool:
     A form pass scores one burst per field; without a hold every field pays a
     cold load (~2 s) because the burst policy stops the daemon as soon as one
     sweep ends.  Holding is refused when the machine cannot afford it
-    (``AI.engine_residency``), so a small box keeps the burst policy.
+    (``AI.engine_residency``), so a small box keeps the burst policy. The
+    AI Settings toggle (``LLAMA_CPP.keep_engines_loaded``) overrides the gate.
     """
     global _HOLDS
     try:
-        from AI.engine_residency import residents_allowed
-        if not residents_allowed():
+        from AI.engine_residency import resident_allowed
+        if not resident_allowed():
             return False
     except Exception:
         return False

@@ -31,10 +31,10 @@ class _Harness(FormFillerMixin):
     def set_variable(self, key, value):
         self._vars[key] = value
 
-    # Laya seam: a unit run has no engine, so no line is scored as the answer.
+    # Embed seam: a unit run has no engine, so no line is scored as the answer.
     # The document's own order stands and a body section may answer - the
     # suites that test the ordering stub this with their own score table.
-    def _ff_answer_scores(self, question, texts):
+    def _ff_answer_scores(self, question, texts, cfg=None):
         return [0.0] * len(list(texts or []))
 
 

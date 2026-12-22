@@ -347,7 +347,9 @@ class LlamaCppEngine:
                 - llama_cpp_path: Path to llama.cpp directory
                 - model_path: Path to GGUF model file
                 - server_port: Port for llama.cpp server (default: 8081)
-                - gpu_layers: Number of layers to offload to GPU (default: 0 = CPU-only)
+                - gpu_layers: Layers to offload to the GPU. 0 = Auto (offload
+                  when the binary reports a usable device), >0 = that many
+                  layers, negative = CPU-only
                 - threads: Number of CPU threads (default: -1 = auto-detect)
                 - context_size: Context size in tokens (default: 0 = model's native
                   training context)
@@ -374,7 +376,14 @@ class LlamaCppEngine:
         self.model_path = self.config.get("model_path", "")
         self.mmproj_path = self.config.get("mmproj_path", "")
         self.server_port = int(self.config.get("server_port", 8081))
+        # 0 = Auto (a usable GPU device if the binary finds one), >0 = that many
+        # layers, <0 = CPU-only.  Resolved in _server_cmd through AI/gpu_probe.
         self.gpu_layers = int(self.config.get("gpu_layers", 0))
+        # Latched by the crash ladder: after a GPU crash this engine never
+        # retries the device, even though gpu_layers (0 = auto) still says it may.
+        self._force_cpu = False
+        # Layers the last _server_cmd really asked for (auto included).
+        self._eff_gpu = 0
         self.threads = int(self.config.get("threads", -1))
         self.context_size = int(self.config.get("context_size", 0))
         # KV cache quant type ("q8_0", "f16", "q4_0", ...).  Empty means
@@ -483,10 +492,15 @@ class LlamaCppEngine:
                 ]
             # Assembly order (highest priority first):
             #   frozen bundle (MSI/_MEIPASS)
+            #   -> fork rebuilt with CUDA (build-cuda, enables the NVIDIA path)
             #   -> fork rebuilt with Vulkan (build-vulkan, keeps fork features)
             #   -> WinGet official Vulkan release
             #   -> local CPU-only fork build
             #   -> exe_dir/llama-server.exe -> model directory
+            _cuda_fork = os.path.join(
+                self.llama_cpp_path, "build-cuda", "bin", "Release",
+                "llama-server.exe",
+            )
             _vulkan_fork = os.path.join(
                 self.llama_cpp_path, "build-vulkan", "bin", "Release",
                 "llama-server.exe",
@@ -523,6 +537,7 @@ class LlamaCppEngine:
                                     break
             except Exception:
                 pass
+            candidates.append(_cuda_fork)
             candidates.append(_vulkan_fork)
             candidates.extend(_winget_candidates)
             candidates.extend(_cpu_fork_candidates)
@@ -580,8 +595,15 @@ class LlamaCppEngine:
             candidates.extend(
                 [
                     os.path.join(_exe_dir_mtmd, "bin", "llama-mtmd-cli.exe") if _exe_dir_mtmd else "",
-                    # Fork rebuilt with Vulkan (build-vulkan, keeps fork features)
+                    # Fork rebuilt with CUDA (build-cuda), then Vulkan.
                     # - mirrors _find_server_executable's preference order.
+                    os.path.join(
+                        self.llama_cpp_path,
+                        "build-cuda",
+                        "bin",
+                        "Release",
+                        "llama-mtmd-cli.exe",
+                    ),
                     os.path.join(
                         self.llama_cpp_path,
                         "build-vulkan",
@@ -664,6 +686,24 @@ class LlamaCppEngine:
         if self.mmproj_path and os.path.exists(self.mmproj_path):
             cmd.append("--mmproj")
             cmd.append(self.mmproj_path)
+
+        # Placement: mtmd-cli is a one-shot child of its own, so it asks the
+        # same probe as the server (0 = auto, negative = CPU-only).  A vision
+        # forward is the most compute-heavy thing the app does, and it used to
+        # run on the CPU even on a machine with a free GPU.
+        _gpu, _dev = 0, ""
+        if int(self.gpu_layers or 0) >= 0 and not self._force_cpu:
+            try:
+                from AI.gpu_probe import plan as _gpu_plan
+                _gpu, _dev = _gpu_plan(self.model_path, mtmd_cli)
+            except Exception:  # noqa: BLE001 - CPU stays the safe default
+                _gpu = 0
+        if _gpu > 0:
+            cmd.extend(["--gpu-layers", str(_gpu)])
+            if _dev and _flag_supported(mtmd_cli, "--device"):
+                cmd.extend(["--device", _dev])
+            _eng_logger.info(
+                "mtmd-cli offloading %d layer(s) to GPU device %s", _gpu, _dev)
 
         # --jinja: enable jinja chat template engine so the model's
         # built-in Qwen2.5-VL template wraps the prompt with
@@ -1024,7 +1064,33 @@ class LlamaCppEngine:
                 is_moe = bool(is_moe_model(self.model_path))
             except Exception:
                 is_moe = False
+        # ── Placement: CPU-first, GPU when one is actually usable ──
+        # gpu 0 = auto: ask the BINARY what it can offload to (AI/gpu_probe), so
+        # a machine with no GPU backend, no driver or LOOPER_GPU=0 stays on the
+        # CPU exactly as before, while a usable device gets the layers.
         gpu = int(self.gpu_layers or 0)
+        device = ""
+        auto = False
+        if gpu < 0 or self._force_cpu:
+            gpu = 0
+        elif gpu == 0:
+            try:
+                from AI.gpu_probe import plan as _gpu_plan
+                gpu, device = _gpu_plan(self.model_path, server_exe)
+                auto = gpu > 0
+            except Exception as _e:  # noqa: BLE001 - never cost a start
+                _eng_logger.warning("GPU probe failed (%s) - CPU only", _e)
+                gpu = 0
+        if gpu > 0 and not device:
+            # Explicit layer count: still pick ONE device, else llama.cpp
+            # splits the model across every GPU (iGPU + dGPU measured) .
+            try:
+                from AI.gpu_probe import pick as _gpu_pick
+                _best = _gpu_pick(server_exe)
+                device = _best["name"] if _best else ""
+            except Exception:  # noqa: BLE001
+                device = ""
+        self._eff_gpu = gpu
 
         cmd.extend(["--gpu-layers", str(max(gpu, 0))])
         if gpu <= 0:
@@ -1033,15 +1099,22 @@ class LlamaCppEngine:
             # (startup is seconds faster and no VRAM is reserved).
             if _flag_supported(server_exe, "--device"):
                 cmd.extend(["--device", "none"])
-        elif is_moe:
-            # Experts dominate an MoE model (~85% of the file): keep them in
-            # CPU RAM so the device heap only holds attention + KV cache.
-            cmd.append("--cpu-moe")
-            _eng_logger.info(
-                "MoE on %d GPU layers - experts stay in CPU RAM (--cpu-moe)",
-                gpu)
-        if gpu <= 0 or is_moe:
-            # Never let the loader move tensors we did not ask for.
+        else:
+            if device and _flag_supported(server_exe, "--device"):
+                cmd.extend(["--device", device])
+                _eng_logger.info(
+                    "Offloading %d layer(s) to GPU device %s", gpu, device)
+            if is_moe:
+                # Experts dominate an MoE model (~85% of the file): keep them in
+                # CPU RAM so the device heap only holds attention + KV cache.
+                cmd.append("--cpu-moe")
+                _eng_logger.info(
+                    "MoE on %d GPU layers - experts stay in CPU RAM (--cpu-moe)",
+                    gpu)
+        if gpu <= 0 or is_moe or auto:
+            # Never let the loader move tensors we did not ask for.  Auto mode is
+            # included: the plan already spent the device's free VRAM (minus the
+            # KV/compute reserve), and llama.cpp's own fit would happily overfill it.
             cmd.extend(["-fit", "off"])
 
         # The projector loads into the server ONLY for a multimodal model that
@@ -1153,9 +1226,25 @@ class LlamaCppEngine:
         became an embed load -> Laya load ping-pong.  A HELD engine is still
         released (``force=True``): this server is the one whose KV cache must
         be sized with the pool to itself.
+
+        When the AI Settings toggle forces the resident set, the release is
+        skipped entirely - the operator asked for the burst engines to stay
+        loaded even though this server could not fit 3 engines in the pool.
+        A HELD engine under the forced toggle is still released unless the
+        caller passed ``force=True`` explicitly (low-RAM escape hatch), so
+        the generation server always owns its KV cache on a constrained box.
         """
         if self._embedding_mode:
             return
+        try:
+            from AI.engine_residency import resident_forced
+            if resident_forced():
+                from AI.engine_residency import resident_allowed
+                if resident_allowed():
+                    _eng_logger.info("engine residency forced on - sibling bursts left loaded")
+                    return
+        except Exception:
+            pass
         try:
             from AI import laya_client as _laya_client
             _release_burst_engine(_laya_client)
@@ -1573,17 +1662,19 @@ class LlamaCppEngine:
                                 self.context_size = max(
                                     512, self.context_size // 2
                                 )
-                            elif _crash_retry_count == 1 and self.gpu_layers > 0:
-                                # Attempt 1: disable GPU layers
+                            elif _crash_retry_count == 1 and self._eff_gpu > 0:
+                                # Attempt 1: disable GPU layers.  Latch _force_cpu -
+                                # gpu_layers 0 now means AUTO and would pick the
+                                # same device straight back.
                                 _eng_logger.warning(
-                                    f"GPU layers ({self.gpu_layers}) caused crash, "
-                                    "retrying with --gpu-layers 0"
+                                    f"GPU layers ({self._eff_gpu}) caused crash, "
+                                    "retrying on the CPU"
                                 )
                                 print(
                                     "[LLAMA.CPP] GPU crash \u2014 retrying without GPU layers",
                                     flush=True,
                                 )
-                                self.gpu_layers = 0
+                                self._force_cpu = True
                             elif _crash_retry_count == 2 and hasattr(self, 'mmproj_path') and self.mmproj_path:
                                 # Attempt 2: disable mmproj (projector weights may cause AV)
                                 _eng_logger.warning(
@@ -1799,6 +1890,54 @@ class LlamaCppEngine:
 
         except Exception as e:
             _eng_logger.error(f"Failed to start server: {e}")
+            return False
+
+    def erase_context(self, slot_id=None) -> bool:
+        """Erase the prompt cache of one slot (or all slots) via the server's
+        /slots endpoint. Best-effort: never raises.
+
+        This is the context-window reset used instead of a full engine
+        reinit, so a node runs against a fresh context while the engine
+        stays loaded.
+        """
+        import requests as _req
+        import json as _json
+        try:
+            import urllib.parse as _up
+            headers = {"Content-Type": "application/json"}
+            if slot_id is None:
+                # Query the slot list; erase each slot reported.
+                resp = _req.get(self.server_url + "/slots", timeout=5)
+                if resp.status_code != 200:
+                    return False
+                data = resp.json() if resp.text else {}
+                slots = []
+                if isinstance(data, dict):
+                    slots = data.get("slots") or []
+                elif isinstance(data, list):
+                    slots = data
+                if not slots:
+                    # Fallback: erase slot 0 explicitly.
+                    slots = [{"id": 0}]
+                for s in slots:
+                    sid = s.get("id", s.get("slot_id", 0)) if isinstance(s, dict) else s
+                    try:
+                        _req.post(
+                            f"{self.server_url}/slots/{sid}?action=erase",
+                            timeout=5,
+                        )
+                    except Exception:
+                        pass
+                return True
+            try:
+                resp = _req.post(
+                    f"{self.server_url}/slots/{slot_id}?action=erase",
+                    timeout=5,
+                )
+                return resp.status_code == 200
+            except Exception:
+                return False
+        except Exception:
             return False
 
     def stop_server(self, quick: bool = False):

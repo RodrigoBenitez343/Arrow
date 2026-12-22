@@ -556,6 +556,17 @@ def run_app():
     logger.info("Loading AI configuration...")
     config = load_ai_config()
 
+    # Apply the AI Settings engine-residency toggle before any chain runs.
+    try:
+        from AI.config_loader import get_keep_engines_loaded
+        from AI.engine_residency import set_resident_mode
+        _keep = get_keep_engines_loaded()
+        if _keep is not None:
+            set_resident_mode(_keep)
+            logger.info("Engine residency toggle: keep_engines_loaded=%s", _keep)
+    except Exception:
+        pass
+
     # ONE models folder that matches THIS build: fold any legacy
     # _internal/AI/models copy into <install>/AI/models, then drop .gguf files
     # the build does not ship - an update replaces the engine and its assets,

@@ -37,17 +37,18 @@ retrieve ──► evaluate ──► route ────────────
 
 ## The two deliberate substitutions
 
-1. **The evaluator is Laya, not a fine-tuned T5.**
+1. **The evaluator is embeddings, not a fine-tuned T5.**
    Upstream scores `query [SEP] passage` with a T5-large sequence classifier
    and thresholds the raw logit. That model's weights are an external
-   download, and torch is not part of the app runtime. Laya (`AI/laya_client`,
-   shipped in `AI/bin` + `AI/models/laya-GGUF`) answers one typed `noul`
-   question per passage — `"This passage contains the answer to: <query>"` —
-   and returns a **calibrated probability** in `[0, 1]`. Same shape (one number
-   per pair, one forward, no generation), different scale, so the thresholds
-   live in probability space: `crag_upper_threshold` 0.60 (correct) and
-   `crag_lower_threshold` 0.40 (ambiguous). The T5 path still exists for
-   dataset-level reproduction in `offline/`.
+   download, and torch is not part of the app runtime. The app scores each
+   passage with the offline embedding server (`AI/embedding_server`,
+   EmbeddingGemma): query and passages are embedded in one call and the score
+   is the cosine similarity in `[0, 1]`. Same shape (one number per pair,
+   one forward, no generation), different scale, so the thresholds live in
+   cosine space: `crag_upper_threshold` 0.60 (correct) and
+   `crag_lower_threshold` 0.40 (ambiguous). The `llm` backend (a chat-model
+   verbalized score) is an explicit opt-in, not the default. The T5 path
+   still exists for dataset-level reproduction in `offline/`.
 
 2. **The external store is the app's context pool, not the open web.**
    Upstream rewrites the query, searches Google (Serper), scrapes the result
@@ -60,11 +61,11 @@ retrieve ──► evaluate ──► route ────────────
 
 ## Budget
 
-One Laya forward is ~2 s on CPU, so two caps bound the work per field:
+One scoring round-trip is cheap on CPU, so two caps bound the work per field:
 `crag_top_k` passages scored and `crag_max_strips` strips scored (short strips
 cost nothing). The scoring runs as one contiguous burst and `release()` is
-called before the extraction completion — Laya shares one memory pool with
-llama-server.
+called before the extraction completion — the embedding server shares a
+memory pool with llama-server.
 
 ## Where the app wires it
 
