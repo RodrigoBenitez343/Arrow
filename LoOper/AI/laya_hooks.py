@@ -58,6 +58,20 @@ _MAX_CHOICE_OPTIONS = 12
 # The option-scores helper scores an arbitrary list; cap it high so a 250-entry
 # country select is not starved of the comparison the engine needs.
 _MAX_OPTION_SCORES = 250
+# How much of the material one option pass reads (the option rails share it).
+_MATERIAL_CHARS = 1200
+# First line of the CRAG evidence block: instructions to the EXTRACTOR, not
+# material.  At ~370 chars it filled the scorers' window on its own, so every
+# option was judged against the instructions and never against the document.
+_EVIDENCE_HEADING = "[Retrieved knowledge - CRAG verdict:"
+
+
+def material_body(text: str) -> str:
+    """*text* without the CRAG block's heading line (unchanged if it has none)."""
+    body = str(text or "").strip()
+    if body.startswith(_EVIDENCE_HEADING):
+        body = body.partition("\n")[2].strip()
+    return body
 
 
 def _noul(state: str, instructions: str) -> Optional[float]:
@@ -463,7 +477,8 @@ def choose_option(question: str, answer: str,
       evidence answered "no" was filled with "implementé y desplegué
       soluciones completas en la nube");
     * ``(None, False)`` - the engine could not be consulted (down / kill
-      switch), so the caller keeps its own non-semantic rail.
+      switch / more options than one pass can score), so the caller keeps its
+      own non-semantic rail.
 
     The model's approximate answer is the STATE; each option is scored with a
     noul question ("does this text answer <question> with <option>?") and the
@@ -475,10 +490,14 @@ def choose_option(question: str, answer: str,
         ans = str(answer or "").strip()
         if not ans or not opts:
             return None, False
+        if len(opts) > _MAX_CHOICE_OPTIONS:
+            # Scoring only the head of the list could crown a wrong option
+            # while the right one was never looked at: not consulted.
+            return None, False
         q = str(question or "")[:200]
         scores: List[Optional[float]] = [
             _noul(ans, _CHOICE_STATEMENT.format(question=q, option=o))
-            for o in opts[:_MAX_CHOICE_OPTIONS]
+            for o in opts
         ]
         if any(s is None for s in scores):
             return None, False
@@ -515,18 +534,19 @@ def choose_option_by_source(question: str, source: str,
     human picks the city over the province when the source spells out both.
 
     Returns ``(index, engine_answered)``: ``(i, True)`` a pick; ``(None, True)``
-    nothing cleared the threshold; ``(None, False)`` the engine was unavailable.
+    nothing cleared the threshold; ``(None, False)`` the engine was unavailable
+    or the list is longer than ``_MAX_CHOICE_OPTIONS``.
     Never raises.
     """
     try:
         opts = [str(o) for o in (options or []) if str(o).strip()]
         src = str(source or "").strip()
-        if not src or not opts:
+        if not src or not opts or len(opts) > _MAX_CHOICE_OPTIONS:
             return None, False
         q = str(question or "")[:200]
         scores: List[Optional[float]] = [
             _noul(src[:220], _CHOICE_STATEMENT.format(question=q, option=o))
-            for o in opts[:_MAX_CHOICE_OPTIONS]
+            for o in opts
         ]
         if any(s is None for s in scores):
             return None, False
@@ -615,10 +635,10 @@ def decide_choice(question: str, evidence: str,
     if len(opts) > _MAX_CHOICE_OPTIONS:
         return None, "toolarge"
     q = str(question or "")[:200]
-    src = str(evidence or "").strip()
+    src = material_body(evidence)
     if src and material_states is not False:
         support = [
-            _noul_required(src[:1200],
+            _noul_required(src[:_MATERIAL_CHARS],
                            _CHOICE_STATEMENT.format(question=q, option=o),
                            "option verdict")
             for o in opts
@@ -836,11 +856,11 @@ def option_scores(question: str, material: str,
     """Laya score of every option against the material, argmax + margin.
 
     Returns a list of ``(option, score)`` pairs aligned with *options* (up to
-    ``_MAX_CHOICE_OPTIONS``).  ``score`` is ``None`` when the engine is
+    ``_MAX_OPTION_SCORES``).  ``score`` is ``None`` when the engine is
     unavailable; the caller then keeps its own rail.  Never raises.
     """
     opts = [str(o).strip() for o in (options or []) if str(o).strip()]
-    src = str(material or "").strip()
+    src = material_body(material)
     if not src or not opts:
         return []
     q = str(question or "")[:200]
@@ -848,7 +868,7 @@ def option_scores(question: str, material: str,
     for o in opts[:_MAX_OPTION_SCORES]:
         try:
             scores.append(
-                _noul(src[:220],
+                _noul(src[:_MATERIAL_CHARS],
                       _CHOICE_STATEMENT.format(question=q, option=o)))
         except Exception as exc:  # noqa: BLE001 - never break a pipeline
             logger.warning("Laya option score failed: %s", exc)

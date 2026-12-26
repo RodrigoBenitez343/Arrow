@@ -214,3 +214,57 @@ def test_decide_choice_reads_the_material_and_falls_back_to_the_negative(monkeyp
     # 4. too many options for one scoring pass -> let the caller keep its rail.
     many = ["o%d" % i for i in range(hooks._MAX_CHOICE_OPTIONS + 1)]
     assert hooks.decide_choice("Pick one", "material", many) == (None, "toolarge")
+
+
+_CRAG_BLOCK = (
+    "[Retrieved knowledge - CRAG verdict: correct (top score 0.90). Each line "
+    "is a VERBATIM source segment; the bracket names the part of the document "
+    "it came from. Copy every exact value character-for-character, and answer "
+    "from ONE line - a line tagged with a DIFFERENT section describes another "
+    "subject, not this one.]\n"
+    "- [Intake] Has had the pain for about 3 years\n"
+)
+
+
+def _noul_that_reads(monkeypatch, fact, option):
+    """The option scores high only when the scorer was SHOWN the fact."""
+    def _noul(state, instruction):
+        right = instruction.endswith("with the option: " + option)
+        return 0.9 if right and fact in state else 0.1
+    monkeypatch.setattr(hooks, "_noul", _noul)
+
+
+def test_option_scores_read_the_material_not_the_block_heading(monkeypatch):
+    """The CRAG heading is ~370 chars of instructions.  With a 220-char window
+    the option pass judged every dropdown against those instructions and never
+    saw a word of the document."""
+    _noul_that_reads(monkeypatch, "about 3 years", "2-5 years")
+    options = ["Less than 1 year", "2-5 years", "More than 5 years"]
+    scores = dict(hooks.option_scores("Duration", _CRAG_BLOCK, options))
+    assert max(scores, key=scores.get) == "2-5 years"
+    assert scores["2-5 years"] == 0.9
+
+
+def test_option_scores_read_past_the_first_lines(monkeypatch):
+    _noul_that_reads(monkeypatch, "about 3 years", "2-5 years")
+    material = "- [Intake] " + "unrelated note " * 30 + "\n" + _CRAG_BLOCK.split("\n")[1]
+    assert dict(hooks.option_scores(
+        "Duration", material, ["Less than 1 year", "2-5 years"]))["2-5 years"] == 0.9
+
+
+def test_material_body_only_drops_the_heading():
+    assert hooks.material_body(_CRAG_BLOCK) == (
+        "- [Intake] Has had the pain for about 3 years")
+    assert hooks.material_body("[Intake] plain text") == "[Intake] plain text"
+    assert hooks.material_body(None) == ""
+
+
+def test_a_list_too_long_to_score_is_not_judged_on_its_head(monkeypatch):
+    """Option 13+ was never scored, so a wrong early option could win outright.
+    The caller must get "not consulted" and keep its own rail."""
+    monkeypatch.setattr(
+        hooks, "_noul", lambda s, i: 0.9 if i.endswith(": country 0") else 0.1)
+    options = ["country %d" % i for i in range(hooks._MAX_CHOICE_OPTIONS + 1)]
+    assert hooks.choose_option("Country", "country 12", options) == (None, False)
+    assert hooks.choose_option_by_source("Country", "country 12", options) == (
+        None, False)

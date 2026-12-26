@@ -1926,7 +1926,8 @@ class FormFillerExtractMixin:
 
 
 
-        txt = str(evidence or "")
+        from AI.laya_hooks import material_body
+        txt = material_body(evidence)
 
 
 

@@ -599,3 +599,28 @@ def test_pack_readd_keeps_a_dropped_value_carrying_strip():
     pack = h._ff_crag_pack(result, candidates)
     assert "Meridian Health" in pack, "the dropped insurance line must re-appear"
     assert "Phone" in pack
+
+
+def test_a_select_is_decided_by_the_retrieved_document(monkeypatch):
+    """Retrieval -> choice, on the block the pipeline really builds: the option
+    scorer must be shown the document, not the block's instruction heading."""
+    from AI import laya_hooks
+    h = _harness({"Buenos Aires": 0.9})
+    cfg = _cfg(h)
+    evidence = h._ff_retrieve("Location", cfg, h.pool, [])
+    assert "Buenos Aires" in evidence
+
+    def _noul(state, instruction):
+        right = instruction.endswith("with the option: AR - Capital region")
+        if "Buenos Aires" in state:
+            return 0.9 if right else 0.1
+        # Shown only the instructions, whatever clears 0.5 is noise - and the
+        # first rail returns it before decide_choice reads the document.
+        return 0.1 if right else 0.6
+
+    monkeypatch.setattr(laya_hooks, "_noul", _noul)
+    h._ff_llm_call = lambda *a, **k: "CL - Metropolitan region"
+    assert h._ff_extract(
+        "Location", evidence, cfg, None, kind="select",
+        options=["CL - Metropolitan region", "AR - Capital region"],
+    ) == "AR - Capital region"
