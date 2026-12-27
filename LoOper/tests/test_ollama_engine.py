@@ -242,11 +242,10 @@ async def test_initialize_neither_preloads_nor_pulls_models(monkeypatch):
     """Engine startup must NOT load models and must NOT pull them.  The lifecycle
     is strictly per node (load -> use -> unload), so a chain that never reaches
     an LLM node must not hold a model in memory/VRAM - nor kick off a multi-GB
-    download for models the run may never touch.  Covers the gateway's live
-    engine AND its twin."""
+    download for models the run may never touch."""
     import importlib
 
-    for module_name in ("AI.OverWatch.api.ollama_engine", "AI.ollama_engine"):
+    for module_name in ("AI.ollama_engine",):
         engine_mod = importlib.import_module(module_name)
         monkeypatch.setattr(engine_mod.aiohttp, "ClientSession",
                             lambda *a, **k: FakeSession())

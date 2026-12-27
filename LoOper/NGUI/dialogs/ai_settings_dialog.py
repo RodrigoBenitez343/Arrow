@@ -1217,10 +1217,27 @@ class AISettingsDialog(ModernDialog):
         self._machine_label.setText(chr(10).join(lines))
 
     def _apply_residency_toggle(self, state):
-        """Apply the toggle immediately, not on next app start."""
+        """Apply the toggle immediately, not on next app start.
+
+        The gateway (AI/api.py) is a SEPARATE process with its own
+        ``_FORCED_RESIDENT``, so the choice is pushed there too -- without
+        the push the gateway keeps falling back to the RAM budget gate and
+        refuses generation holds even when the operator forced them on.
+        Best effort: a gateway that is not running reads the toggle from
+        config at its own startup (api.py ``_apply_residency_toggle_from_config``).
+        """
+        keep = state == Qt.Checked
         try:
             from AI.engine_residency import set_resident_mode
-            set_resident_mode(state == Qt.Checked)
+            set_resident_mode(keep)
+        except Exception:
+            pass
+        try:
+            requests.post(
+                "http://127.0.0.1:%d/llamacpp/residency" % self.api_port_edit.value(),
+                json={"keep": keep},
+                timeout=2,
+            )
         except Exception:
             pass
 

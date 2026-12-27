@@ -9,12 +9,12 @@ every prompt stays a few hundred tokens:
    artifact and type, so every node already has its sentence.
 1b. **Artifacts** (one call each, more for a long program).  A step whose
    meaning lives inside what it carries — a sequence's ACTIONS, a code node's
-   SOURCE — otherwise gets only the mechanism as its sentence ("clicks New tab
-   ×3", "runs Python: import os").  The intent is asked for once per node and
-   kept in front of it.  A code node is stripped into its pieces first (order
-   and who calls whom, from the AST), each slice summarised, and the intent
-   composed from that strip — one call over raw source read its imports and
-   stopped.
+   SOURCE, an LLM node's PROMPT — otherwise gets only the mechanism as its
+   sentence ("clicks New tab ×3", "runs Python: import os").  The intent is
+   asked for once per node and kept in front of it.  A code node is stripped
+   into its pieces first (order and who calls whom, from the AST), each slice
+   summarised, and the intent composed from that strip — one call over raw
+   source read its imports and stopped.
 2. **Index** (no model).  Those sentences are clipped and attached to the node
    identity the model needs (id, type, name) plus the chain's execution order —
    the "what exists and in what order" the model reasons from.
@@ -54,6 +54,8 @@ MAX_CONNECTIONS = 200
 INTENT_ACTIONS_CHARS = 900
 #: Source a code node's intent call may read (the piece that runs, whole).
 INTENT_CODE_CHARS = 3000
+#: Text one LLM node's intent call may read (its prompt + system message).
+INTENT_LLM_CHARS = 1500
 
 #: A recording's ACTIONS are the mechanism ("clicks New tab ×3"); what they add
 #: up to ("opens one tab per job link") has no deterministic source, so it is
@@ -75,6 +77,25 @@ _INTENT_SYSTEM = (
     "ensuring the user has clear access to it in order to interact'. Never "
     "mention coordinates, keys, file names, node ids or window titles. No "
     "quotes, no lists, no headings, no preamble."
+)
+
+#: What an LLM node is FOR lives in its prompt: the mechanism sentence quotes
+#: the template's first words but never says the job, and the per-wire pass,
+#: given only that, invented purposes (measured: a summarisation step
+#: described as a classifier).  So the task is asked for once per node — the
+#: same shape as a recording's intent — and kept IN FRONT of the mechanism.
+_LLM_INTENT_SYSTEM = (
+    "You name what ONE LLM step of an automation is FOR. You are given the "
+    "prompt the step sends its model, and its system message when it has one. "
+    "Answer with the plain task, third person, present tense, STARTING WITH "
+    "THE VERB, in ONE clause: the job the prompt asks the model to do — 'turns "
+    "the intake notes into a verbatim list', 'classifies the job post as "
+    "relevant or not'. Name the OUTPUT the prompt asks for, never the persona "
+    "it assigns ('You are a precise text analyst' is a role, not the job) and "
+    "never the mechanics ('writes text', 'uses a model'). No paragraph, no "
+    "theory, no purpose clause ('in order to', 'so that', 'ensuring'). The "
+    "label already sits under the step, so never open with 'This step', 'The "
+    "step' or 'The model'. No quotes, no lists, no headings, no preamble."
 )
 
 _CODE_FACTS_SYSTEM = (
@@ -210,6 +231,23 @@ def intent_prompt(actions_text, actions=0):
                'Tell it in a phrase: what does the click do?' if actions <= 1
                else 'Name what the %d actions add up to, one clause.'
                % actions))
+
+
+def llm_intent_prompt(prompt, system_message=''):
+    """The prompt for ONE LLM node: what it tells its model, and the question.
+
+    The prompt is read as it is (whitespace collapsed, clipped): the job is
+    what the template ASKS for, which is why the mechanism sentence alone —
+    'writes text with the model X — from "<first words>"' — left the per-wire
+    pass nothing true to say about the step.
+    """
+    parts = []
+    if system_message:
+        parts.append('SYSTEM MESSAGE:\n%s'
+                     % _clip(system_message, INTENT_LLM_CHARS))
+    parts.append('PROMPT:\n%s' % _clip(prompt or '(none)', INTENT_LLM_CHARS))
+    parts.append('What does this step ask its model to do, plainly?')
+    return '\n\n'.join(parts)
 
 
 def code_prompt(code):
@@ -517,22 +555,41 @@ def code_intent(code, generate, settings=None):
 
 def meaning_jobs(snapshot, lines):
     """``[(node_id, ask)]`` — one per step whose MEANING is inside an artifact
-    it carries: a recording's actions, a code node's source.  ``ask(generate,
-    settings)`` returns the intent, so a code node can spend more than one call
-    on its program (``code_intent``).
+    it carries: a recording's actions, a code node's source, an LLM node's
+    prompt.  ``ask(generate, settings)`` returns the intent, so a code node can
+    spend more than one call on its program (``code_intent``).
 
     Skipped: a node whose sentence is the author's own wording.  A sentence the
     PASS produced is written into the same property by the panel
-    (``_write_descriptions``), so it is recognised (``split_description``) and
-    written again — otherwise re-describing a chain changed nothing at all.
-    An empty recording or code box is skipped too: nothing to read, and the
-    digest reports the defect.
+    (``_write_descriptions``), so it is recognised and written again —
+    ``split_description`` for a recording or code node, ``llm_description``
+    for an LLM node (whose stored deterministic line has no marker to be
+    recognised by) — otherwise re-describing a chain changed nothing at all.
+    An empty recording, code box or prompt is skipped too: nothing to read, and
+    the digest reports the defect.
     """
     jobs = []
     for node_id in lines:
         node = snapshot.node(node_id)
         kind = str(getattr(node, 'type', '') or '').lower()
         props = getattr(node, 'properties', None) or {}
+        if kind == 'llm':
+            # The orchestrator's purpose is its goal — deterministic — and its
+            # sentence never reads the description an intent call writes.
+            if str(props.get('orchestrator_mode') or '').strip().lower() in (
+                    'true', '1', 'yes', 'on'):
+                continue
+            _intent, author_wrote = _describe.llm_description(props)
+            if author_wrote:
+                continue
+            prompt = str(props.get('prompt') or '').strip()
+            system = str(props.get('system_message') or '').strip()
+            if not (prompt or system):
+                continue
+            jobs.append((node_id,
+                         lambda g, s, p=prompt, m=system:
+                         g(llm_intent_prompt(p, m), _LLM_INTENT_SYSTEM, s)))
+            continue
         authored, derived = _describe.split_description(props.get('description'))
         if authored and not derived:
             continue

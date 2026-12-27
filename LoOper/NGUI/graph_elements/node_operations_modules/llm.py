@@ -399,8 +399,20 @@ class LLMOperationsMixin:
                 # engine the dialog showed.
                 _engine = engine_id(dialog.engine_combo)
                 node.set_property("engine", _engine)
+                # A LOCAL engine HIDES the model combo (on_engine_changed):
+                # its text is the stale pick of a previous engine, and the
+                # runtime ignores ``model`` there anyway — ``execute_llm``
+                # routes a use_llamacpp node to ``_execute_llamacpp``, which
+                # sends ``llamacpp_model_path``, and the executor calls the
+                # GGUF the effective model ("stray Ollama model names … are
+                # ignored").  Storing the hidden combo's text put a model the
+                # node never runs on the node — and on every sentence derived
+                # from it.  Empty is the documented engine-driven state
+                # (LLMNode.llm_config: "llama.cpp nodes run their GGUF").
+                _local_engine = _engine == "llamacpp" or _engine == ARROW_NATIVE
                 node.set_property(
                     "model",
+                    "" if _local_engine else
                     store_model(_engine, dialog.model_combo.currentText().strip()),
                 )
                 node.set_property("api_url", dialog.api_url_entry.text())

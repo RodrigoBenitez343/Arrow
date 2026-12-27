@@ -18,6 +18,7 @@ the description is reproducible and the model's prose can be checked against
 it.
 """
 
+import ast
 import json
 import os
 import re
@@ -82,6 +83,49 @@ def _value(node, *names):
         if text:
             return name, text
     return '', ''
+
+
+def _choice_labels(raw, limit=8):
+    """The choice NAMES stored in ``choices``, read as tolerantly as the dialog.
+
+    Chains hold canonical JSON (``[{"label", "value"}, …]``), but the dialog
+    also accepts Python literals and the old comma/newline free text, so the
+    describer must not choke on those shapes either.  The DEFAULT ``"[]"`` is
+    a non-empty STRING that parses to an empty list: printing it raw said
+    "one of []" on every input node of every chain.
+    """
+    data = None
+    if isinstance(raw, (list, tuple)):
+        data = list(raw)
+    else:
+        text = str(raw or '').strip()
+        if text:
+            for loader in (json.loads, ast.literal_eval):
+                try:
+                    data = loader(text)
+                    break
+                except Exception:
+                    data = None
+            if isinstance(data, str):
+                data = [data]
+            if data is None:
+                # Split a newline/pipe block only on those separators (a comma
+                # inside a label survives); a single line is comma split.
+                sep = r"[\n|]+" if re.search(r"[\n|]", text) else r","
+                data = [p for p in re.split(sep, text) if p.strip()]
+    if isinstance(data, dict):
+        data = list(data.items())
+    names = []
+    for item in (data or []):
+        if isinstance(item, dict):
+            name = str(item.get('label') or item.get('value') or '').strip()
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            name = str(item[0]).strip()
+        else:
+            name = str(item).strip().strip('"\'').strip()
+        if name and name not in names:
+            names.append(name)
+    return names[:limit]
 
 
 def _code_head(code, limit=130, markers=('#')):
@@ -280,6 +324,43 @@ def split_description(description):
     return text, False
 
 
+#: The heads of the sentences ``acting`` itself derives for an LLM node.  A
+#: stored ``description`` beginning with one is a previous describe pass's OWN
+#: line (no purpose was derived — the intent call failed, or the chain was
+#: described before LLM nodes had intents): it is not author wording, must not
+#: block a purpose pass, and must never be quoted back as an intent — the
+#: sentence would then contain itself.
+LLM_MECHANISM_HEADS = ('writes text with the ',
+                       'routes the work as an orchestrator')
+
+#: The seam between a derived purpose clause and the mechanism in a stored LLM
+#: sentence: ``<purpose> — writes text with the model "…"``.  The seam never
+#: occurs in the deterministic sentence (it STARTS with the mechanism), so a
+#: clause before it is always a purpose a pass derived.
+_LLM_INTENT_SEAM = ' — writes text with'
+
+
+def llm_description(props):
+    """``(intent, author_wrote)`` out of an LLM node's ``description``.
+
+    Three kinds of text live in that property: the author's own wording (the
+    dialog edits it — it wins and is never rewritten), a purpose clause a pass
+    derived from the prompt followed by the mechanism seam, or a pass's own
+    deterministic sentence.  ``author_wrote`` is True only for the first: the
+    describe pass re-derives the other two (``staged.meaning_jobs``), and
+    quoting its own line back as an intent would print it twice.
+    """
+    text = ' '.join(str((props or {}).get('description') or '').split())
+    if not text:
+        return '', False
+    if text.startswith(LLM_MECHANISM_HEADS):
+        return '', False
+    seam = text.find(_LLM_INTENT_SEAM)
+    if seam > 0:
+        return text[:seam].rstrip(), False
+    return text, True
+
+
 def _branch_targets(node, snapshot):
     """Where a check's answers go: ``true → "x"; false → nothing (dead end)``.
 
@@ -357,6 +438,89 @@ def _carried_chain(props, limit=4, each=60):
     return trail
 
 
+#: The engines whose RUNTIME model is the GGUF file, not the ``model``
+#: property: ``LLMNode.execute_llm`` routes a ``use_llamacpp`` node to
+#: ``_execute_llamacpp``, which sends ``llamacpp_model_path`` to the gateway
+#: and never reads ``model``; arrow-native forces its bundled GGUF the same
+#: way.  The dialog HIDES the model combo for these engines, so ``model``
+#: keeps the stale text of the previous engine pick (or nothing at all) —
+#: reporting it named a model the run never used (NGUI
+#: nodes_resources/llm_node.py, graph_elements/node_operations_modules/llm.py).
+_LOCAL_ENGINES = ('llamacpp', 'arrow-native')
+
+
+def _runtime_model(props):
+    """The model string the RUN sends to its engine ('' when it decides).
+
+    Mirrors ``LLMNode.execute_llm``: a local engine sends its GGUF and the
+    ``model`` property is inert there; every other engine (Ollama, a BYOK
+    provider) runs ``model``.
+    """
+    engine = str(props.get('engine') or '').strip().lower()
+    if not (_truthy(props.get('use_llamacpp')) or engine in _LOCAL_ENGINES):
+        return str(props.get('model') or '').strip()
+    return str(props.get('llamacpp_model_path') or '').strip()
+
+
+#: What the node's external reader IS — the executor's own dispatch
+#: (llm_executor_resources/inputs.get_input_text): the radios the dialog
+#: offers plus the legacy values older chains still carry.  OCR reads the
+#: screen, or the browser element in web mode — hence the pair.
+_INPUT_READERS = {
+    'ocr': ('reads the page by OCR first', 'reads screen text by OCR first'),
+    'page_text': 'reads the page text first',
+    'clipboard': 'reads the clipboard first',
+    'previous': 'reads the upstream value first',
+    'previous_node': 'reads the upstream value first',
+    'input': 'reads the wired value first',
+    'input_node': 'reads the wired value first',
+    'context': 'reads the context pool first',
+}
+
+
+def _input_reader(props):
+    """The node's own input reader in the executor's words ('' when none)."""
+    source = str(props.get('input_source') or '').strip().lower()
+    if not source or source == 'none':
+        return ''
+    phrase = _INPUT_READERS.get(source)
+    if phrase is None:
+        return ''
+    if isinstance(phrase, tuple):
+        return phrase[0] if _truthy(props.get('web_mode')) else phrase[1]
+    return phrase
+
+
+def _llm_wires(snapshot, node):
+    """What the wires into prompt/context say about this node's task.
+
+    A value wired to the prompt port REPLACES the node's template, and the
+    context port carries the material the run reasons over — neither shows in
+    the node's own settings, so a sentence read from settings alone described
+    a node whose real instruction or source material lives on a wire.
+    """
+    wired = {}
+    for edge in snapshot.data_in_edges(node.id):
+        # The edge ENTERS this node, so the feed is its SOURCE, not the port
+        # this node owns.
+        peer = snapshot.node(edge.src_id)
+        if peer is not None:
+            wired.setdefault(str(edge.dst_port), []).append(peer)
+
+    def _names(peers):
+        return ', '.join('"%s"' % _clip_text(peer.name or peer.type or peer.id,
+                                             40) for peer in peers[:3])
+
+    bits = []
+    if wired.get('prompt'):
+        bits.append('the wired prompt from %s replaces its template'
+                    % _names(wired['prompt']))
+    if wired.get('context'):
+        bits.append('it reasons over the context from %s'
+                    % _names(wired['context']))
+    return bits
+
+
 def acting(node, snapshot=None):
     """What THIS node does, from its own config ('' when the type is unknown).
 
@@ -376,25 +540,76 @@ def acting(node, snapshot=None):
 
     if ntype == 'input':
         _n, label = _value(node, 'label', 'variable_name', 'name')
+        _n, default = _value(node, 'default_value')
         _n, asked = _value(node, 'user_prompt')
-        _n, choices = _value(node, 'choices')
+        choices = _choice_labels(props.get('choices'))
+        qmode = str(props.get('question_mode') or 'text').strip().lower()
+        decides = _truthy(props.get('decision_mode'))
+        routes = decides or _truthy(props.get('route_on_answer'))
+        passthrough = _truthy(props.get('passthrough'))
         bits = []
-        if _truthy(props.get('decision_mode')):
-            _n, criterion = _value(node, 'decision_criterion', 'web_llm_prompt')
-            bits.append('asks the user and routes on the answer%s'
-                        % ((': "%s"' % _clip_text(criterion, 90))
-                           if criterion else ''))
+        # How the value is RESOLVED — the executor's own cascade
+        # (``input_ops.InputMixin``): the agent fills it, the user is asked,
+        # the default is used as-is, or the input is carried.  Naming the
+        # strategy IS the description of an input node: one whose default is
+        # set never opens a dialog, and a bare one carries upstream.  The old
+        # line read "supplies the value \"input\"" for all of them.
+        if _truthy(props.get('agent_modifiable')):
+            bits.append('the agent fills it from the label and the chain '
+                        'context')
         elif asked:
-            bits.append('asks the user "%s"' % _clip_text(asked, 100))
-        if choices:
-            bits.append('one of %s' % _clip_text(choices, 120))
-        if _truthy(props.get('web_mode')):
-            bits.append('answered in the browser')
-        bits.append('passed straight through'
-                    if _truthy(props.get('passthrough'))
-                    else 'TYPED on the real desktop')
-        return ('supplies the value "%s" — %s'
-                % (_clip_text(label or 'input', 70), '; '.join(bits)))
+            if qmode == 'yes_no':
+                bits.append('asks the user the yes/no question %s'
+                            % _quoted(_clip_text(asked, 90)))
+            elif choices and qmode == 'choice':
+                bits.append('asks the user%s to pick one of %s'
+                            % ((' "%s"' % _clip_text(asked, 60)) if asked
+                               else '',
+                               ', '.join('"%s"' % _clip_text(c, 30)
+                                         for c in choices)))
+            else:
+                bits.append('asks the user %s'
+                            % _quoted(_clip_text(asked, 100)))
+            if default:
+                bits.append('falling back to "%s" on an empty answer'
+                            % _clip_text(default, 60))
+        elif default:
+            bits.append('takes "%s" as-is' % _clip_text(default, 70))
+        else:
+            bits.append('carries the upstream value or the chain context, '
+                        'and fails when neither exists')
+        if routes:
+            if decides:
+                _n, criterion = _value(node, 'decision_criterion',
+                                       'web_llm_prompt')
+                bits.append(('judges the value against %s and routes '
+                             'true/false' % _quoted(_clip_text(criterion, 90)))
+                            if criterion else
+                            'judges the value itself and routes true/false')
+                if _truthy(props.get('decision_default')):
+                    bits.append('falling back to the false branch when the '
+                                'judgement fails')
+            else:
+                bits.append('routes true/false on the answer')
+        media = [kind for kind, flag in (('images', 'accept_images'),
+                                         ('documents', 'accept_documents'))
+                 if _truthy(props.get(flag))]
+        if media:
+            bits.append('also accepts %s' % ' and '.join(media))
+        if asked and _truthy(props.get('tts_enabled')):
+            bits.append('speaks the question aloud')
+        if passthrough:
+            bits.append('passed straight through')
+        elif _truthy(props.get('web_mode')):
+            # ``web_mode`` types into the browser's editable instead of the
+            # desktop — and is ignored while passthrough types nothing.
+            bits.append('typed into the browser instead of the desktop')
+        else:
+            bits.append('TYPED on the real desktop')
+        head = ('supplies the value "%s"' % _clip_text(label, 70)) if label \
+            else ''
+        return _clip_text(' — '.join(
+            part for part in (head, '; '.join(bits)) if part), 1500)
     if ntype == 'output':
         _n, label = _value(node, 'label', 'variable_name')
         _n, spoken = _value(node, 'tts_text')
@@ -409,15 +624,28 @@ def acting(node, snapshot=None):
                     % ((' towards "%s"' % _clip_text(goal, 120)) if goal
                        else ', with a trace'))
         _n, described = _value(node, 'semantic_description')
-        _n, model = _value(node, 'model')
+        intent, _author = llm_description(props)
+        model = _runtime_model(props)
         _n, instruction = _value(node, 'prompt', 'system_message')
         _n, out_var = _value(node, 'output_variable')
         head = _clip_text(described or instruction, 130)
-        bits = ['writes text with the %s'
-                % (('model "%s"' % _clip_text(model, 60)) if model
-                   else 'default model')]
+        bits = []
+        if intent:
+            # What the node was built to do LEADS — the purpose clause a pass
+            # derived from its prompt, or the author's own wording — with the
+            # mechanism (model, instruction, reader) after it, exactly as a
+            # recording's actions follow its intent.
+            bits.append(_clip_text(intent, 600))
+        bits.append('writes text with the %s'
+                    % (('model "%s"' % _clip_text(model, 60)) if model
+                       else 'default model'))
         if head:
             bits.append('from "%s"' % head)
+        reader = _input_reader(props)
+        if reader:
+            bits.append(reader)
+        if snapshot is not None:
+            bits.extend(_llm_wires(snapshot, node))
         if _truthy(props.get('write_text')):
             bits.append('and types it into the active window')
         elif _truthy(props.get('use_vision')):
@@ -971,7 +1199,7 @@ def phases(snapshot, order):
     return lines
 
 
-def node_content(snapshot):
+def node_content(snapshot, budget=None):
     """What EVERY node does: its own action, then how it is wired.
 
     A chain can be one node and nothing else — an atomic tool.  Its topology is
@@ -980,18 +1208,41 @@ def node_content(snapshot):
     (llm, conditional, input, code, mcp, handle …) with nothing but its type
     name, which is why a lone node of those types came back as "a stub".
     Every node is described here, from its own settings.
+
+    ``budget`` is the character share this block may take in the digest.  With
+    it, the block ADAPTS instead of dropping nodes: richness gives way (the
+    wiring summary first, then the action's detail) so every node keeps a
+    line.  Losing the last nodes of a long chain to a fixed budget would
+    describe the topology and not the chain — the very defect the budgeted
+    blocks were built to end.
     """
-    rows = []
-    for node in sorted(snapshot.nodes.values(), key=lambda n: n.position):
-        does = does_of(snapshot, node)
-        wires = wiring_brief(snapshot, node)
-        rows.append('  %s [%s] — %s%s'
-                    % (_label(node), node.role or '?', _clip_text(does, 320),
-                       ('  | ' + _clip_text(wires, 260)) if wires else ''))
-    if not rows:
+    nodes = sorted(snapshot.nodes.values(), key=lambda n: n.position)
+    if not nodes:
         return []
-    return ['NODE CONTENT (what each node does — its own settings, then how it '
-            'is wired):'] + rows
+    header = ('NODE CONTENT (what each node does — its own settings, then how '
+              'it is wired):')
+
+    def _rows(does_budget, wires_budget):
+        rows = []
+        for node in nodes:
+            does = does_of(snapshot, node)
+            wires = wiring_brief(snapshot, node) if wires_budget else ''
+            rows.append('  %s [%s] — %s%s'
+                        % (_label(node), node.role or '?',
+                           _clip_text(does, does_budget),
+                           ('  | ' + _clip_text(wires, wires_budget))
+                           if wires else ''))
+        return rows
+
+    if budget is None:
+        return [header] + _rows(320, 260)
+    for does_budget, wires_budget in ((320, 260), (160, 0), (80, 0), (40, 0)):
+        rows = _rows(does_budget, wires_budget)
+        if len(header) + sum(len(r) + 1 for r in rows) <= budget:
+            return [header] + rows
+    # A chain far too long for even the thinnest line: the thinnest block is
+    # returned and the digest clips it, saying how many lines it cut.
+    return [header] + _rows(40, 0)
 
 
 def data_flows(snapshot):
@@ -1132,7 +1383,8 @@ def overview(snapshot, limit=DIGEST_LIMIT):
             # Which value reaches which port — without it a description guesses
             # that an unwired REPORT is "fed" by the step before it.
             (data_flows(snapshot), DATA_SHARE),
-            (node_content(snapshot), CONTENT_SHARE)):
+            (node_content(snapshot, int(limit * CONTENT_SHARE)),
+             CONTENT_SHARE)):
         clipped = _block(block, int(limit * share))
         if clipped:
             lines.append('')

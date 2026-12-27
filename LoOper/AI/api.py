@@ -77,14 +77,14 @@ def _subprocess_no_window_kwargs():
 
 
 # Use absolute package imports instead of path hacking
-# OllamaEngine from OverWatch (optional — depends on aiohttp, psutil)
+# OllamaEngine (optional — depends on aiohttp, psutil)
 try:
-    from AI.OverWatch.api.ollama_engine import OllamaEngine
+    from AI.ollama_engine import OllamaEngine
 except ImportError:
     try:
-        from OverWatch.api.ollama_engine import OllamaEngine
+        from ollama_engine import OllamaEngine
     except ImportError:
-        print("[WARNING] OverWatch OllamaEngine not available (missing deps)")
+        print("[WARNING] OllamaEngine not available (missing deps)")
         OllamaEngine = None
 
 # Import llama.cpp engine (optional, graceful fallback)
@@ -2453,6 +2453,29 @@ async def llamacpp_unhold():
     return {"held": llamacpp_held(), "depth": _LLAMACPP_HOLDS}
 
 
+@app.post("/llamacpp/residency")
+async def llamacpp_residency(request: Request):
+    """Force or restore the engine-residency policy at runtime.
+
+    The AI Settings toggle lives in the APP process, but holds are decided
+    HERE -- the gateway is a separate subprocess with its own
+    ``_FORCED_RESIDENT``.  The dialog pushes the checkbox state to this
+    endpoint; ``{"keep": null}`` hands the decision back to the RAM budget
+    gate.  A gateway that is not running picks the toggle up from config at
+    its own startup instead.
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    keep = body.get("keep", None) if isinstance(body, dict) else None
+    from AI.engine_residency import (
+        resident_allowed, resident_forced, set_resident_mode,
+    )
+    set_resident_mode(None if keep is None else bool(keep))
+    return {"forced": resident_forced(), "allowed": resident_allowed()}
+
+
 @app.post("/llamacpp/release")
 async def llamacpp_release():
     """Burst-end release: unload the current model as soon as it is no longer
@@ -2922,9 +2945,32 @@ async def shutdown_event():
         pass
 
 
+def _apply_residency_toggle_from_config() -> None:
+    """Apply the AI Settings toggle in THIS process (the gateway).
+
+    The gateway is a subprocess of the app, so main.py's ``set_resident_mode``
+    never reaches it; without this the generation holds fall back to the RAM
+    budget gate even when the operator forced the resident set on.
+    """
+    try:
+        from AI.config_loader import get_keep_engines_loaded
+        from AI.engine_residency import set_resident_mode
+        _keep = get_keep_engines_loaded()
+        if _keep is not None:
+            set_resident_mode(_keep)
+            _api_logger.info(
+                "[residency] gateway toggle applied: keep_engines_loaded=%s",
+                _keep,
+            )
+    except Exception as exc:  # noqa: BLE001 - never breaks gateway startup
+        _api_logger.debug("residency toggle from config skipped: %s", exc)
+
+
 @app.on_event("startup")
 async def startup_event():
     global OLLAMA_ENGINE, LLAMACPP_ENGINE, SETTINGS
+
+    _apply_residency_toggle_from_config()
 
     # Initialize Ollama Engine (using settings from LoOper config or defaults)
     try:

@@ -15,10 +15,20 @@ Run:  python -m pytest LoOper/tests/test_engine_residency.py
 
 import io
 
+import pytest
+
 import AI.embedding_server as es
 import AI.engine_residency as residency
 import AI.laya_client as lc
 from AI.llama_cpp_engine import LlamaCppEngine
+
+
+@pytest.fixture(autouse=True)
+def _reset_residency():
+    """Keep this module hermetic: another module's gateway startup may have
+    forced ``_FORCED_RESIDENT`` from the real config before these tests run."""
+    yield
+    residency.set_resident_mode(None)
 
 
 class _FakeProc:

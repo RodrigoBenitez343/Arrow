@@ -8,7 +8,7 @@
     "context_size": 0,
     "batch_size": 2048,
     "llama_cpp_path": "D:/llama.cpp",
-    "keep_engines_loaded": false
+    "keep_engines_loaded": true
   },
   "LOOPER_LLAMACPP_KV_TYPE": "q8_0",
   "API_PORT": "8000",

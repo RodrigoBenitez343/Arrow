@@ -77,7 +77,6 @@ def get_config_path() -> Path:
         exe_dir = os.path.dirname(sys.executable)
         for prefix in ["", "_internal", "arrow", "_internal/arrow"]:
             candidates.append(Path(exe_dir) / prefix / "AI" / "config.json")
-            candidates.append(Path(exe_dir) / prefix / "AI" / "OverWatch" / "config" / "config.json")
         # One-file builds: files are inside sys._MEIPASS
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:

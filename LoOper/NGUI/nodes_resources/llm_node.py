@@ -236,15 +236,21 @@ class LLMNode(BaseNode):
         """Set the LLM configuration for this node"""
         self.llm_config.update(config)
 
-        # Update the node name to reflect the model (GGUF name for llama.cpp
-        # nodes when no Ollama model is set).
-        model_name = config.get("model") or ""
-        if not model_name and str(config.get("use_llamacpp", False)).lower() in (
+        # Update the node name to reflect the model the RUN uses: a LOCAL
+        # engine runs its GGUF whatever ``model`` holds (the dialog kept a
+        # stale pick of a previous engine there, and the executor ignores
+        # ``model`` for these nodes), so the GGUF names the node first and
+        # ``model`` only fills a gap.
+        if str(config.get("use_llamacpp", False)).lower() in (
             "true", "1", "yes", "on",
         ):
             model_name = (
-                os.path.basename(config.get("llamacpp_model_path") or "") or "llama.cpp"
+                os.path.basename(config.get("llamacpp_model_path") or "")
+                or config.get("model") or ""
+                or "llama.cpp"
             )
+        else:
+            model_name = config.get("model") or ""
         self.set_name(f"LLM: {model_name}")
 
         # Update the text inputs to reflect the new configuration

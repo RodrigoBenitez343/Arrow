@@ -144,6 +144,107 @@ def test_the_intent_is_not_trimmed_and_follows_the_step_size():
     assert 'as many words as the step itself needs' in staged._INTENT_SYSTEM
 
 
+def _llm_snapshot(prompt='Summarise the intake notes verbatim',
+                  system='', description='', orchestrator=False):
+    """One LLM node, nothing else: the smallest chain an intent call can run
+    over."""
+    from player.builder import ports
+    from player.builder.snapshot import NodeView, PortView, Snapshot
+
+    node = NodeView(
+        id='0x20', type='llm', name='LLM', role='THINK', position=(0.0, 0.0),
+        properties={'prompt': prompt, 'system_message': system,
+                    'model': 'qwen3.8:2b', 'description': description,
+                    'orchestrator_mode': orchestrator},
+        inputs=[PortView('input', 'in', ports.EXEC_IN, 'run', [])],
+        outputs=[PortView('output', 'out', ports.EXEC_OUT, 'hand on', [])])
+    return Snapshot(nodes={'0x20': node}, edges=[], order=['0x20'])
+
+
+class _PurposeModel:
+    """Answers the LLM intent call with a purpose clause; everything else
+    plainly.  Records every prompt so a call that must NOT happen is visible."""
+
+    def __init__(self):
+        self.prompts = []
+
+    def __call__(self, prompt, system, settings=None):
+        self.prompts.append(prompt)
+        if 'PROMPT:' in prompt:
+            return 'turns the intake notes into a verbatim list'
+        return 'The chain summarises the intake notes.'
+
+
+def test_an_llm_node_is_asked_what_its_prompt_asks_for():
+    """'writes text with the model X — from "<first words>"' is the mechanism;
+    what the step is FOR has no deterministic source, so it is asked for once
+    per node — over the node's OWN prompt — and kept in front of the mechanism.
+    Without it the per-wire pass, given only the mechanism, invented purposes
+    (measured: a summarisation step described as a classifier)."""
+    from player.builder import staged
+
+    model = _PurposeModel()
+    result = staged.describe(_llm_snapshot(), model)
+
+    intent_prompts = [p for p in model.prompts if 'PROMPT:' in p]
+    assert len(intent_prompts) == 1, model.prompts
+    assert 'Summarise the intake notes verbatim' in intent_prompts[0], \
+        intent_prompts[0]
+    line = result['flow']['nodes'][0]['does']
+    assert line.startswith('turns the intake notes into a verbatim list —'), line
+    assert 'qwen3.8:2b' in line, line
+    assert result['failed'] == []
+
+
+def test_an_orchestrator_llm_node_gets_no_intent_call():
+    """Its purpose is the wired goal — deterministic — and its sentence never
+    reads the description an intent call would write."""
+    from player.builder import staged
+
+    model = _PurposeModel()
+    staged.describe(_llm_snapshot(orchestrator=True), model)
+    assert not [p for p in model.prompts if 'PROMPT:' in p], model.prompts
+
+
+def test_an_llm_node_with_no_prompt_gets_no_intent_call():
+    """Nothing to read: the digest reports the gap, a purpose is not invented."""
+    from player.builder import staged
+
+    model = _PurposeModel()
+    staged.describe(_llm_snapshot(prompt='', system=''), model)
+    assert not [p for p in model.prompts if 'PROMPT:' in p], model.prompts
+
+
+def test_an_authored_llm_description_blocks_the_intent_call():
+    """The author's own wording wins, exactly as for a recording or a code
+    node: a description the user typed is never overwritten by a pass."""
+    from player.builder import staged
+
+    model = _PurposeModel()
+    staged.describe(_llm_snapshot(description='Greet the patient politely'),
+                    model)
+    assert not [p for p in model.prompts if 'PROMPT:' in p], model.prompts
+
+
+def test_a_derived_llm_purpose_is_refreshed_not_treated_as_authorship():
+    """The panel copies the rendered line into ``description``; the next pass
+    must read it as its OWN output (purpose clause + mechanism seam) and ask
+    again — otherwise a prompt edited after the first describe keeps the old
+    purpose forever."""
+    from player.builder import staged
+
+    stored = ('turns the intake notes into a verbatim list — writes text with '
+              'the model "qwen3.8:2b" — from "Summarise the intake notes"')
+    model = _PurposeModel()
+    result = staged.describe(_llm_snapshot(description=stored), model)
+
+    assert len([p for p in model.prompts if 'PROMPT:' in p]) == 1, model.prompts
+    line = result['flow']['nodes'][0]['does']
+    # The sentence appears once: the stored purpose is not quoted into itself.
+    assert line.count('writes text with') == 1, line
+    assert line.startswith('turns the intake notes into a verbatim list —'), line
+
+
 def test_a_code_node_is_asked_what_its_code_does():
     """A code node's line used to be the first non-comment line — `runs Python:
     import os, json` — so the custom code inside it was never described."""

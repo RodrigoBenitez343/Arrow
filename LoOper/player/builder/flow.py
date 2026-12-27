@@ -75,7 +75,20 @@ HUES = ('#22D3EE', '#4A90E2', '#A78BFA', '#F59E0B', '#34D399', '#F472B6')
 #: 6: a live import node keeps its chain path (``chain_file``, the canvas
 #:    spelling) and a chain that says nothing about itself is described by what
 #:    its own steps do, instead of "imports nothing" / a node count.
-DERIVATION = 6
+#: 7: an LLM node names the model its ENGINE runs (a local engine's GGUF — the
+#:    ``model`` property is the hidden dialog combo's stale text there), its
+#:    external reader (OCR/clipboard/…) and the prompt/context wires that feed
+#:    it; the snapshot also stops dropping the node's own settings (engine,
+#:    RAG, consolidation) from every digest; and a purpose clause derived from
+#:    the node's own prompt LEADS its sentence instead of the per-wire pass
+#:    inventing one from the mechanism alone.
+#: 8: an input node names the value it actually RESOLVES — the executor's own
+#:    cascade (agent-filled, asked, default as-is, carried) instead of the
+#:    headless "supplies the value \"input\"" — with the parsed choice names
+#:    instead of the raw ``"[]"`` default that printed "one of []" on every
+#:    input node of every chain, and answer routing (``route_on_answer``)
+#:    plus the accepted media the old line ignored.
+DERIVATION = 8
 
 #: A chain file's node lists -> the builder's short TYPE name.  ``acting`` keys
 #: on the type, so a chain can be described WITHOUT a canvas (an agent reload,
