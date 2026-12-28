@@ -191,6 +191,7 @@ class _LoopWorker(QThread):
         model: str,
         api_url: str,
         use_llamacpp: bool,
+        kv_type: str = "",
         initial_code: str = "",
         max_iterations: int = 5,
         test_args: Optional[List[Dict[str, Any]]] = None,
@@ -201,6 +202,7 @@ class _LoopWorker(QThread):
         self._model = model
         self._api_url = api_url.rstrip("/")
         self._use_llamacpp = use_llamacpp
+        self._kv_type = str(kv_type or "")
         self._initial_code = initial_code
         self._max_iterations = max_iterations
         self._test_args = test_args or []
@@ -540,6 +542,7 @@ class _LoopWorker(QThread):
             }
 
             if self._use_llamacpp:
+                payload["kv_type"] = self._kv_type
                 resp = requests.post(
                     f"{self._api_url}/llamacpp/chat",
                     json=payload,
@@ -647,6 +650,7 @@ class AgenticLoopController(QObject):
         model: str,
         api_url: str,
         use_llamacpp: bool = True,
+        kv_type: str = "",
         initial_code: str = "",
         max_iterations: int = 5,
         test_args: Optional[List[Dict[str, Any]]] = None,
@@ -659,6 +663,7 @@ class AgenticLoopController(QObject):
             model=model,
             api_url=api_url,
             use_llamacpp=use_llamacpp,
+            kv_type=kv_type,
             initial_code=initial_code,
             max_iterations=max_iterations,
             test_args=test_args,

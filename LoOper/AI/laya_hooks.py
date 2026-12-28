@@ -55,6 +55,9 @@ _CHOICE_MARGIN = 0.15
 # One noul forward pass per option: cap the list so a 250-entry country select
 # cannot cost minutes.  Beyond the cap the caller falls back to its own rail.
 _MAX_CHOICE_OPTIONS = 12
+# The option-scores helper scores an arbitrary list; cap it high so a 250-entry
+# country select is not starved of the comparison the engine needs.
+_MAX_OPTION_SCORES = 250
 
 
 def _noul(state: str, instructions: str) -> Optional[float]:
@@ -751,3 +754,106 @@ def absence_required(text: str) -> bool:
         "LOOPER_LAYA is not set to 0/off."
         % (_ABSENCE_ATTEMPTS, body[:80])
     )
+
+
+# ---------------------------------------------------------------------------
+# Code node agent: runtime decisions for the tool loop.
+#
+# The agent's local model chooses WHICH tool to call and writes the arguments;
+# these two verdicts answer the questions it answers badly, in one encoder
+# pass each, with no prose to parse:
+#
+# * ``work_done``   - is the user's request already answered by what the tools
+#   returned?  (continue the loop, or make it finish instead of spending its
+#   remaining turns investigating),
+# * ``tool_route``  - which tool does a plain-language request ask for?  (the
+#   model talked instead of calling a tool; the sentence is still actionable).
+#
+# Both return ``None`` when the engine is unavailable: the caller then keeps
+# its own loop budget, so nothing is silently decided by a keyword list.
+# ---------------------------------------------------------------------------
+
+# The STATE is the accumulated tool transcript, the instruction names the
+# goal - the module's sufficiency wording, reused so one calibration covers
+# both callers.
+_MAX_WORK_DONE_STATE = 1800
+
+
+def work_done(goal: str, transcript: str) -> Optional[bool]:
+    """Is *goal* already answerable from the tool *transcript*?
+
+    ``None`` when the engine is unavailable or there is nothing to judge.
+    """
+    body = str(transcript or '').strip()
+    task = str(goal or '').strip()
+    if not body or not task:
+        return None
+    p = _noul(body[:_MAX_WORK_DONE_STATE],
+              _SUFFICIENCY_STATEMENT.format(task=task[:400]))
+    if p is None:
+        return None
+    logger.info('Laya work-done verdict: p=%.3f', p)
+    return bool(p > _NOUL_THRESHOLD)
+
+
+# The STATE is the request; the criteria are the tools (name -> one-line
+# meaning) plus the caller's own "no tool" option, so "this is an answer, not
+# a request" is expressible instead of being forced into some tool.
+_TOOL_ROUTE_INSTRUCTION = 'The next step this text asks for is:'
+_MAX_ROUTE_STATE = 600
+
+
+def tool_route(text: str, tools: Sequence[str]) -> Optional[str]:
+    """Which tool a plain-language request asks for (a key of *tools*).
+
+    *tools* is either the criteria mapping (``{name: meaning}``) or the plain
+    list of names the caller wants to offer.  Returns the picked key or
+    ``None`` (engine unavailable, or nothing fits - the caller then treats
+    the text as an answer).
+    """
+    body = str(text or '').strip()
+    if isinstance(tools, dict):
+        criteria = {str(k): str(v) for k, v in tools.items() if str(k).strip()}
+    else:
+        criteria = {str(name): str(name).replace('_', ' ')
+                    for name in (tools or []) if str(name).strip()}
+    if not body or not criteria:
+        return None
+    try:
+        from AI.laya_client import choice
+        picked = choice(body[:_MAX_ROUTE_STATE], _TOOL_ROUTE_INSTRUCTION,
+                        criteria)
+    except Exception as exc:  # noqa: BLE001 - a route is never fatal
+        logger.warning('Laya tool-route verdict failed: %s', exc)
+        return None
+    if picked:
+        logger.info('Laya tool route: %s (%s)', picked, body[:60])
+    return picked
+
+
+def option_scores(question: str, material: str,
+                  options: Sequence[str]) -> List[Tuple[str, Optional[float]]]:
+    """Laya score of every option against the material, argmax + margin.
+
+    Returns a list of ``(option, score)`` pairs aligned with *options* (up to
+    ``_MAX_CHOICE_OPTIONS``).  ``score`` is ``None`` when the engine is
+    unavailable; the caller then keeps its own rail.  Never raises.
+    """
+    opts = [str(o).strip() for o in (options or []) if str(o).strip()]
+    src = str(material or "").strip()
+    if not src or not opts:
+        return []
+    q = str(question or "")[:200]
+    scores: List[Optional[float]] = []
+    for o in opts[:_MAX_OPTION_SCORES]:
+        try:
+            scores.append(
+                _noul(src[:220],
+                      _CHOICE_STATEMENT.format(question=q, option=o)))
+        except Exception as exc:  # noqa: BLE001 - never break a pipeline
+            logger.warning("Laya option score failed: %s", exc)
+            scores.append(None)
+    out: List[Tuple[str, Optional[float]]] = []
+    for o, s in zip(opts[:_MAX_OPTION_SCORES], scores):
+        out.append((o, s))
+    return out

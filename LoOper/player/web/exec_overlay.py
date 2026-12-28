@@ -1,16 +1,20 @@
 """In-page orange execution overlay for web replay (JS twin of the desktop
 execution overlay).
 
-The recorder's overlay is driven by ``pointermove``; web REPLAY dispatches DOM
-events without moving the OS cursor, so this overlay is driven by explicit
-calls: for each action the engine asks the page to box the element the action
-is ABOUT to hit and to WALK its own virtual cursor onto it.
+The overlay is driven by explicit calls: for each action the engine asks the
+page to box the element the action is ABOUT to hit and to WALK its own cursor
+onto it.
 
-That walk is the reason web playback never touches the real pointer: the browser
-owns a pointer of its own here, so a web sequence cannot drag the user's mouse
-(and the desktop player's animated cursor) across the screen the way a desktop
-sequence does.  The glide keeps the desktop's human read - curved, eased,
-distance-timed - it just happens inside the page.
+Who OWNS the visible cursor is the caller's call (``enable(os_cursor=...)``).
+A visible run glides the REAL pointer with the app's own arrow on it, so a web
+sequence shows the one cursor the user knows from desktop sequences; the page
+then draws only the box and the trail, and its arrow is skipped.  Only a run
+that cannot use the OS pointer (headless, or parked by ``LOOPER_OS_CURSOR``)
+draws the in-page arrow instead.
+
+The browser's own pointer travels as trusted CDP mouse moves either way
+(``human_pointer``), paced by the walk reported here, so the page sees the
+movement the overlay is drawing.
 
 Gated on a sessionStorage flag (per-origin, survives same-origin navigation -
 exactly like the recording overlay) and re-injected into every new document
@@ -79,8 +83,14 @@ def _caption(event) -> str:
         return ""
 
 
-def enable(driver) -> None:
-    """Turn the overlay ON for this document and every future one."""
+def enable(driver, os_cursor: bool = True) -> None:
+    """Turn the overlay ON for this document and every future one.
+
+    ``os_cursor`` says WHO owns the cursor: True (default) means the real
+    pointer carries the app's arrow and the page must only draw the trail and
+    the boxes; False draws the in-page arrow as a fallback (headless, or an OS
+    pointer that must stay parked).
+    """
     payload = _payload()
     if not payload:
         return
@@ -100,8 +110,12 @@ def enable(driver) -> None:
     try:
         driver.execute_script(
             payload + "\ntry { window.__wvpExecOn && window.__wvpExecOn(); } catch (e) {}"
+            "\ntry { window.__wvpExecOs && window.__wvpExecOs(arguments[0]); } "
+            "catch (e) {}",
+            bool(os_cursor),
         )
     except Exception:
+        # The flag is a drawing choice; the overlay itself still came up above.
         pass
 
 

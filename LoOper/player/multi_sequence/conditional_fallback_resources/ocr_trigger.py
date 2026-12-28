@@ -98,10 +98,10 @@ class OCRTrigger:
                     return False
                 
                 # Capture screen
-                screen_cv = self.template_matcher.capture_screen()
+                screen_cv, origin_x, origin_y = self.template_matcher.capture_screen_full()
                 
                 # Perform OCR
-                found_text = self._perform_ocr_detection(screen_cv, language, region)
+                found_text = self._perform_ocr_detection(screen_cv, language, region, origin=(origin_x, origin_y))
                 
                 if found_text:
                     # Check if target text is in found text
@@ -133,14 +133,17 @@ class OCRTrigger:
             logger.error(f"Error checking OCR trigger: {e}")
             return False
     
-    def _perform_ocr_detection(self, screen_cv, language='eng', region=None):
+    def _perform_ocr_detection(self, screen_cv, language='eng', region=None, origin=(0, 0)):
         """
         Perform OCR text detection on screen image.
         
         Args:
-            screen_cv (numpy.ndarray): Screen image
+            screen_cv (numpy.ndarray): Screen image (whole virtual desktop)
             language (str): OCR language code
-            region (tuple): Optional region (x, y, width, height) to limit OCR
+            region (tuple): Optional region (x, y, width, height) to limit OCR,
+                in SCREEN coordinates
+            origin (tuple): Screen position of the image's top-left pixel, so a
+                screen-space region can be mapped onto the image
             
         Returns:
             str: Detected text or empty string
@@ -151,10 +154,12 @@ class OCRTrigger:
 
             import cv2
             
-            # Crop to region if specified
+            # Crop to region if specified (screen coords -> image coords)
             if region and len(region) == 4:
                 x, y, w, h = region
-                screen_cv = screen_cv[y:y+h, x:x+w]
+                x -= int(origin[0])
+                y -= int(origin[1])
+                screen_cv = screen_cv[max(0, y):max(0, y) + h, max(0, x):max(0, x) + w]
             
             # Convert to grayscale for better OCR
             if len(screen_cv.shape) == 3:
@@ -221,8 +226,12 @@ class OCRTrigger:
                 return cached_result
             
             if screen_cv is None:
-                screen_cv = self.template_matcher.capture_screen()
-            found_text = self._perform_ocr_detection(screen_cv, language, region)
+                screen_cv, origin_x, origin_y = self.template_matcher.capture_screen_full()
+            else:
+                origin_x, origin_y = 0, 0
+            found_text = self._perform_ocr_detection(
+                screen_cv, language, region, origin=(origin_x, origin_y)
+            )
             
             if found_text:
                 # Check if target text is in found text
@@ -276,10 +285,10 @@ class OCRTrigger:
                 return ""
             
             # Capture screen
-            screen_cv = self.template_matcher.capture_screen()
+            screen_cv, origin_x, origin_y = self.template_matcher.capture_screen_full()
             
             # Perform OCR on the region
-            text = self._perform_ocr_detection(screen_cv, language, region)
+            text = self._perform_ocr_detection(screen_cv, language, region, origin=(origin_x, origin_y))
             
             logger.info(f"Extracted text from region {region}: '{text[:50]}...' (truncated)")
             return text

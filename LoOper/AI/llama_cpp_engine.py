@@ -62,6 +62,27 @@ def _dump_reasoning(reasoning: str) -> str:
         return ''
 
 
+def _release_burst_engine(module, wait: float = 5.0) -> None:
+    """Force a sibling burst engine down, whatever its ``release`` signature.
+
+    The real modules take ``force=``; a test double (or an older caller) may
+    not.  A swallowed TypeError here would leave the memory pool occupied -
+    the exact condition this call exists to prevent - so a narrower signature
+    gets the plain call instead of nothing.
+    """
+    try:
+        module.release(wait=wait, force=True)
+        return
+    except TypeError:
+        pass
+    except Exception:  # noqa: BLE001 - a release never breaks a start
+        return
+    try:
+        module.release(wait=wait)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _flag_supported(exe: str, flag: str) -> bool:
     """True when *exe* lists *flag* in --help (cached per binary).
 
@@ -279,6 +300,25 @@ def _strip_reasoning_blocks(text: str) -> str:
 # TOP of the caller's budget.  A non-reasoning model is unaffected: the cap is
 # a ceiling, not a target, so it still answers in one pass and stops at EOS.
 _REASONING_HEADROOM = 1024
+_NATIVE_MAX_TOKENS = 256  # single-step ceiling for the bundled BitNet base model
+
+
+def _server_truncated(result: Dict[str, Any]) -> bool:
+    """True when llama-server stopped because the token/context budget ran out.
+
+    llama-server's /completion replies with ``stopped_limit`` (and
+    ``stopped_eos`` / ``stopped_word`` / ``stop_type``); it has no
+    ``truncated`` field.  Reading a nonexistent key made every generation look
+    complete, so continuation never ran and a base model's 256-token cut was
+    returned as if it were the whole answer.
+    """
+    if not isinstance(result, dict):
+        return False
+    if result.get("truncated") is not None:
+        return bool(result.get("truncated"))
+    if result.get("stop_type") in ("limit", "limit_reached"):
+        return True
+    return bool(result.get("stopped_limit")) and not result.get("stopped_eos")
 
 
 def _budget_for_final_answer(max_tokens: Any) -> Any:
@@ -307,28 +347,50 @@ class LlamaCppEngine:
                 - llama_cpp_path: Path to llama.cpp directory
                 - model_path: Path to GGUF model file
                 - server_port: Port for llama.cpp server (default: 8081)
-                - gpu_layers: Number of layers to offload to GPU (default: 0 = CPU-only)
+                - gpu_layers: Layers to offload to the GPU. 0 = Auto (offload
+                  when the binary reports a usable device), >0 = that many
+                  layers, negative = CPU-only
                 - threads: Number of CPU threads (default: -1 = auto-detect)
                 - context_size: Context size in tokens (default: 0 = model's native
                   training context)
         """
         self.config = config or {}
+        # LoOper/AI/llama_cpp_engine.py -> LoOper/, beside utils/llama.cpp.
         self.llama_cpp_path = self.config.get(
             "llama_cpp_path",
             os.path.join(
                 os.path.dirname(
-                    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                    os.path.dirname(os.path.abspath(__file__))
                 ),
                 "utils",
                 "llama.cpp",
             ),
         )
+        # Explicit llama-server binary override (the bitnet fork ships a second
+        # llama-server.exe with I2_S/TL kernels; the stock bundled one is not
+        # able to decode those quants).
+        self.server_exe = self.config.get("server_exe", "")
+        # Native (BitNet) engine: the bundled base model rambles/repeats at the
+        # shared sampling defaults, so its sampling is clamped to single-step.
+        self._native = bool(self.server_exe)
         self.model_path = self.config.get("model_path", "")
         self.mmproj_path = self.config.get("mmproj_path", "")
         self.server_port = int(self.config.get("server_port", 8081))
+        # 0 = Auto (a usable GPU device if the binary finds one), >0 = that many
+        # layers, <0 = CPU-only.  Resolved in _server_cmd through AI/gpu_probe.
         self.gpu_layers = int(self.config.get("gpu_layers", 0))
+        # Latched by the crash ladder: after a GPU crash this engine never
+        # retries the device, even though gpu_layers (0 = auto) still says it may.
+        self._force_cpu = False
+        # Layers the last _server_cmd really asked for (auto included).
+        self._eff_gpu = 0
         self.threads = int(self.config.get("threads", -1))
         self.context_size = int(self.config.get("context_size", 0))
+        # KV cache quant type ("q8_0", "f16", "q4_0", ...).  Empty means
+        # "engine default": the env-var/global value, resolved in _server_cmd.
+        # A per-node value flows here through the API request so every node
+        # can pick its own cache footprint.
+        self.kv_type = str(self.config.get("kv_type") or "").strip()
         self.batch_size = int(self.config.get("batch_size", 2048))
         # Physical batch (--ubatch-size).  Embedding inputs cannot be split
         # across ubatches, so the embedding server must set this >= the
@@ -355,9 +417,65 @@ class LlamaCppEngine:
 
         # Model capability descriptor (optional, set by caller)
         self.capability = None
+        # What the last command actually applied (KV type, keep, shift,
+        # cache-reuse).  Filled by ``_server_cmd``; reported by
+        # ``_record_engine_start`` so the metrics log says what the process was
+        # really started with, never what was merely requested.
+        self._kv_flags = {}
+
+    def _native_sampling(self, temperature, repeat_penalty):
+        """Clamp sampling for the bundled BitNet (native) model.
+
+        The native model is a BASE model.  Very low temperatures make it loop
+        verbatim (observed: 0.2 repeated the same block until the budget died),
+        and a disabled repeat penalty makes it ramble.  Keep it in a sane
+        band instead of trusting per-caller values.
+        """
+        if not self._native:
+            return temperature, repeat_penalty
+        try:
+            temp = float(temperature if temperature is not None else 0.7)
+        except (TypeError, ValueError):
+            temp = 0.7
+        try:
+            rp = float(repeat_penalty if repeat_penalty not in (None, 0) else 1.1)
+        except (TypeError, ValueError):
+            rp = 1.1
+        return min(max(temp, 0.5), 0.8), min(max(rp, 1.25), 1.35)
+
+    def _fbudget(self, max_tokens):
+        """Final-answer token budget, capped for the native (BitNet) model.
+
+        The bundled BitNet is a BASE model with no chat/EOS discipline: an
+        uncapped (or reasoning-widened) budget lets it generate forever, so the
+        request hangs for minutes.  Cap it to a single-step ceiling and skip the
+        reasoning headroom (there is no chain of thought to protect).
+        """
+        if not self._native:
+            return _budget_for_final_answer(max_tokens)
+        try:
+            budget = int(max_tokens)
+        except (TypeError, ValueError):
+            budget = -1
+        if budget <= 0:
+            budget = _NATIVE_MAX_TOKENS
+        return min(budget, _NATIVE_MAX_TOKENS)
+
+    def _native_rounds(self, max_rounds):
+        """Continuation rounds, clamped to one for the native (BitNet) model.
+
+        A base model never emits EOS, so every round is truncated and the loop
+        would otherwise re-generate forever.  One shot only.
+        """
+        if not self._native:
+            return max_rounds
+        return 1
 
     def _find_server_executable(self) -> Optional[str]:
         """Find the llama-server executable"""
+        if self.server_exe and os.path.exists(self.server_exe):
+            _eng_logger.info("Using configured llama-server at: %s", self.server_exe)
+            return self.server_exe
         candidates = []
 
         if os.name == "nt":  # Windows
@@ -374,10 +492,15 @@ class LlamaCppEngine:
                 ]
             # Assembly order (highest priority first):
             #   frozen bundle (MSI/_MEIPASS)
+            #   -> fork rebuilt with CUDA (build-cuda, enables the NVIDIA path)
             #   -> fork rebuilt with Vulkan (build-vulkan, keeps fork features)
             #   -> WinGet official Vulkan release
             #   -> local CPU-only fork build
             #   -> exe_dir/llama-server.exe -> model directory
+            _cuda_fork = os.path.join(
+                self.llama_cpp_path, "build-cuda", "bin", "Release",
+                "llama-server.exe",
+            )
             _vulkan_fork = os.path.join(
                 self.llama_cpp_path, "build-vulkan", "bin", "Release",
                 "llama-server.exe",
@@ -414,6 +537,7 @@ class LlamaCppEngine:
                                     break
             except Exception:
                 pass
+            candidates.append(_cuda_fork)
             candidates.append(_vulkan_fork)
             candidates.extend(_winget_candidates)
             candidates.extend(_cpu_fork_candidates)
@@ -471,8 +595,15 @@ class LlamaCppEngine:
             candidates.extend(
                 [
                     os.path.join(_exe_dir_mtmd, "bin", "llama-mtmd-cli.exe") if _exe_dir_mtmd else "",
-                    # Fork rebuilt with Vulkan (build-vulkan, keeps fork features)
+                    # Fork rebuilt with CUDA (build-cuda), then Vulkan.
                     # - mirrors _find_server_executable's preference order.
+                    os.path.join(
+                        self.llama_cpp_path,
+                        "build-cuda",
+                        "bin",
+                        "Release",
+                        "llama-mtmd-cli.exe",
+                    ),
                     os.path.join(
                         self.llama_cpp_path,
                         "build-vulkan",
@@ -555,6 +686,24 @@ class LlamaCppEngine:
         if self.mmproj_path and os.path.exists(self.mmproj_path):
             cmd.append("--mmproj")
             cmd.append(self.mmproj_path)
+
+        # Placement: mtmd-cli is a one-shot child of its own, so it asks the
+        # same probe as the server (0 = auto, negative = CPU-only).  A vision
+        # forward is the most compute-heavy thing the app does, and it used to
+        # run on the CPU even on a machine with a free GPU.
+        _gpu, _dev = 0, ""
+        if int(self.gpu_layers or 0) >= 0 and not self._force_cpu:
+            try:
+                from AI.gpu_probe import plan as _gpu_plan
+                _gpu, _dev = _gpu_plan(self.model_path, mtmd_cli)
+            except Exception:  # noqa: BLE001 - CPU stays the safe default
+                _gpu = 0
+        if _gpu > 0:
+            cmd.extend(["--gpu-layers", str(_gpu)])
+            if _dev and _flag_supported(mtmd_cli, "--device"):
+                cmd.extend(["--device", _dev])
+            _eng_logger.info(
+                "mtmd-cli offloading %d layer(s) to GPU device %s", _gpu, _dev)
 
         # --jinja: enable jinja chat template engine so the model's
         # built-in Qwen2.5-VL template wraps the prompt with
@@ -915,7 +1064,33 @@ class LlamaCppEngine:
                 is_moe = bool(is_moe_model(self.model_path))
             except Exception:
                 is_moe = False
+        # ── Placement: CPU-first, GPU when one is actually usable ──
+        # gpu 0 = auto: ask the BINARY what it can offload to (AI/gpu_probe), so
+        # a machine with no GPU backend, no driver or LOOPER_GPU=0 stays on the
+        # CPU exactly as before, while a usable device gets the layers.
         gpu = int(self.gpu_layers or 0)
+        device = ""
+        auto = False
+        if gpu < 0 or self._force_cpu:
+            gpu = 0
+        elif gpu == 0:
+            try:
+                from AI.gpu_probe import plan as _gpu_plan
+                gpu, device = _gpu_plan(self.model_path, server_exe)
+                auto = gpu > 0
+            except Exception as _e:  # noqa: BLE001 - never cost a start
+                _eng_logger.warning("GPU probe failed (%s) - CPU only", _e)
+                gpu = 0
+        if gpu > 0 and not device:
+            # Explicit layer count: still pick ONE device, else llama.cpp
+            # splits the model across every GPU (iGPU + dGPU measured) .
+            try:
+                from AI.gpu_probe import pick as _gpu_pick
+                _best = _gpu_pick(server_exe)
+                device = _best["name"] if _best else ""
+            except Exception:  # noqa: BLE001
+                device = ""
+        self._eff_gpu = gpu
 
         cmd.extend(["--gpu-layers", str(max(gpu, 0))])
         if gpu <= 0:
@@ -924,15 +1099,22 @@ class LlamaCppEngine:
             # (startup is seconds faster and no VRAM is reserved).
             if _flag_supported(server_exe, "--device"):
                 cmd.extend(["--device", "none"])
-        elif is_moe:
-            # Experts dominate an MoE model (~85% of the file): keep them in
-            # CPU RAM so the device heap only holds attention + KV cache.
-            cmd.append("--cpu-moe")
-            _eng_logger.info(
-                "MoE on %d GPU layers - experts stay in CPU RAM (--cpu-moe)",
-                gpu)
-        if gpu <= 0 or is_moe:
-            # Never let the loader move tensors we did not ask for.
+        else:
+            if device and _flag_supported(server_exe, "--device"):
+                cmd.extend(["--device", device])
+                _eng_logger.info(
+                    "Offloading %d layer(s) to GPU device %s", gpu, device)
+            if is_moe:
+                # Experts dominate an MoE model (~85% of the file): keep them in
+                # CPU RAM so the device heap only holds attention + KV cache.
+                cmd.append("--cpu-moe")
+                _eng_logger.info(
+                    "MoE on %d GPU layers - experts stay in CPU RAM (--cpu-moe)",
+                    gpu)
+        if gpu <= 0 or is_moe or auto:
+            # Never let the loader move tensors we did not ask for.  Auto mode is
+            # included: the plan already spent the device's free VRAM (minus the
+            # KV/compute reserve), and llama.cpp's own fit would happily overfill it.
             cmd.extend(["-fit", "off"])
 
         # The projector loads into the server ONLY for a multimodal model that
@@ -957,6 +1139,65 @@ class LlamaCppEngine:
                 "Enabled --embeddings (embedding server mode, port %d)",
                 self.server_port,
             )
+        # ── KV-cache footprint and window reuse ────────────────────
+        # The cache is allocated ONCE at --ctx-size, so a wide window is a
+        # permanent RAM cost.  
+        #   q8 KV         halves that cost (2 bytes -> 1 per element)
+        #   --keep N      the instructions survive a context shift
+        #   --context-shift  when the window fills, the OLDEST tokens go
+        #                 instead of the request failing outright
+        #   --cache-reuse   re-use the prefix KV between turns
+        # Every flag is probed first: an unknown argument makes the server
+        # exit at startup, and an older WinGet build may predate them.
+        if not self._embedding_mode:
+            _kv_type = (self.kv_type
+                        or os.getenv("LOOPER_LLAMACPP_KV_TYPE", "q8_0")
+                        or "").strip()
+            _kv_applied = ""
+            if _kv_type and _flag_supported(server_exe, "--cache-type-k"):
+                cmd.extend(["-ctk", _kv_type])
+                _kv_applied = _kv_type
+                if _flag_supported(server_exe, "--cache-type-v"):
+                    cmd.extend(["-ctv", _kv_type])
+                _eng_logger.info("KV cache type: %s", _kv_type)
+            _ctx = int(self.context_size or 0)
+            _keep_raw = (os.getenv("LOOPER_LLAMACPP_CONTEXT_KEEP") or "").strip()
+            if _keep_raw:
+                try:
+                    _keep = max(0, int(_keep_raw))
+                except ValueError:
+                    _keep = 0
+            else:
+                _keep = min(512, max(64, _ctx // 8)) if _ctx > 0 else 256
+            _keep_applied = 0
+            if _keep and _flag_supported(server_exe, "--keep"):
+                cmd.extend(["--keep", str(_keep)])
+                _keep_applied = _keep
+            _shift_off = (os.getenv("LOOPER_LLAMACPP_CONTEXT_SHIFT", "1")
+                          or "").strip().lower() in ("0", "off", "false", "no")
+            _shift_applied = 0
+            if _shift_off:
+                if _flag_supported(server_exe, "--no-context-shift"):
+                    cmd.append("--no-context-shift")
+            elif _flag_supported(server_exe, "--context-shift"):
+                cmd.append("--context-shift")
+                _shift_applied = 1
+            _reuse_raw = (os.getenv("LOOPER_LLAMACPP_CACHE_REUSE", "256")
+                          or "").strip()
+            try:
+                _reuse = max(0, int(_reuse_raw))
+            except ValueError:
+                _reuse = 0
+            _reuse_applied = 0
+            if _reuse and _flag_supported(server_exe, "--cache-reuse"):
+                cmd.extend(["--cache-reuse", str(_reuse)])
+                _reuse_applied = _reuse
+            # What ACTUALLY went into the command, for the engine_start sample
+            # (a flag the binary does not know is not reported as applied).
+            self._kv_flags = {"kv_type": _kv_applied, "keep": _keep_applied,
+                             "context_shift": _shift_applied,
+                             "cache_reuse": _reuse_applied}
+
         if getattr(self, '_no_mmap', False):
             cmd.append("--no-mmap")
 
@@ -971,6 +1212,81 @@ class LlamaCppEngine:
             cmd.extend(['--reasoning-budget', _rb])
         _eng_logger.info("llama-server cmd: %s", " ".join(cmd[1:]))
         return cmd
+
+    def _release_sibling_bursts(self) -> None:
+        """Free the other burst engines before this server sizes its KV cache.
+
+        ONE model per memory pool: measured 2026-09-23, a resident Laya
+        starved this startup (native context collapsed 262144 -> 1024 tokens)
+        and OOM'd the Vulkan KV-cache allocation.  The release happens BEFORE
+        the RAM-aware cap reads available memory.
+
+        SKIPPED for the embedding server (which is a LlamaCppEngine too): its
+        own cold start used to kill Laya and its sibling, so every form field
+        became an embed load -> Laya load ping-pong.  A HELD engine is still
+        released (``force=True``): this server is the one whose KV cache must
+        be sized with the pool to itself.
+
+        When the AI Settings toggle forces the resident set, the release is
+        skipped entirely - the operator asked for the burst engines to stay
+        loaded even though this server could not fit 3 engines in the pool.
+        A HELD engine under the forced toggle is still released unless the
+        caller passed ``force=True`` explicitly (low-RAM escape hatch), so
+        the generation server always owns its KV cache on a constrained box.
+        """
+        if self._embedding_mode:
+            return
+        try:
+            from AI.engine_residency import resident_forced
+            if resident_forced():
+                from AI.engine_residency import resident_allowed
+                if resident_allowed():
+                    _eng_logger.info("engine residency forced on - sibling bursts left loaded")
+                    return
+        except Exception:
+            pass
+        try:
+            from AI import laya_client as _laya_client
+            _release_burst_engine(_laya_client)
+        except Exception:
+            pass
+        try:
+            from AI import embedding_server as _embed_srv
+            _release_burst_engine(_embed_srv)
+        except Exception:
+            pass
+
+    def _record_engine_start(self, started: float) -> None:
+        """One ``engine_start`` sample: wall time, window, KV bytes, flags.
+
+        A cold start is the most expensive thing this engine does (seconds to
+        minutes), and its RAM cost is the KV cache the window implies.  Both
+        belong in the metrics log next to the knobs that produced them.
+        """
+        try:
+            from AI import engine_metrics as metrics
+        except Exception:
+            return
+        flags = getattr(self, "_kv_flags", None) or {}
+        elapsed = round((time.perf_counter() - started) * 1000.0, 1)
+        ctx = int(self.context_size or 0)
+        kv_type = str(flags.get("kv_type") or "f16") or "f16"
+        try:
+            metrics.record(
+                "engine_start",
+                engine_code=metrics.engine_code("embed" if self._embedding_mode
+                                                else "llama"),
+                ms=elapsed, load_ms=elapsed,
+                ctx=ctx,
+                kv_bytes=metrics.kv_bytes(self.model_path, ctx, kv_type),
+                keep=int(flags.get("keep") or 0),
+                context_shift=int(flags.get("context_shift") or 0),
+                cache_reuse=int(flags.get("cache_reuse") or 0),
+                embedding=int(bool(self._embedding_mode)),
+                rss_mb=metrics.rss_mb("llama-server"),
+            )
+        except Exception:  # noqa: BLE001 - measurement never breaks a start
+            pass
 
     def start_server(self, blocking: bool = False) -> bool:
         """
@@ -1007,26 +1323,10 @@ class LlamaCppEngine:
             return False
 
         # ── ONE model per memory pool (load -> use -> unload) ────────────
-        # The Laya scorer is a burst resource too; measured 2026-09-23: a
-        # resident Laya starved this startup (native context collapsed
-        # 262144 -> 1024 tokens) and OOM'd the Vulkan KV-cache allocation.
-        # Release it BEFORE the RAM-aware cap below reads available memory —
-        # Laya relaunches (~2 s) on its next use.
-        try:
-            from AI import laya_client as _laya_client
-            _laya_client.release(wait=5.0)
-        except Exception:
-            pass
-
-        # The RAG embedding server is a sibling burst resource on its own port;
-        # release it too so only ONE llama.cpp model is resident while this
-        # server's KV cache is sized (one instance per turn on low-RAM devices).
-        # It relaunches lazily on the next embed, mirroring Laya.
-        try:
-            from AI import embedding_server as _embed_srv
-            _embed_srv.release(wait=5.0)
-        except Exception:
-            pass
+        # Free the sibling burst engines first; see the method for why the
+        # embedding server itself skips this.
+        self._release_sibling_bursts()
+        _load_started = time.perf_counter()
 
         # ── RAM-aware native-context resolution ──────────────────────────
         # context_size <= 0 means "model's native training context".  For
@@ -1362,17 +1662,19 @@ class LlamaCppEngine:
                                 self.context_size = max(
                                     512, self.context_size // 2
                                 )
-                            elif _crash_retry_count == 1 and self.gpu_layers > 0:
-                                # Attempt 1: disable GPU layers
+                            elif _crash_retry_count == 1 and self._eff_gpu > 0:
+                                # Attempt 1: disable GPU layers.  Latch _force_cpu -
+                                # gpu_layers 0 now means AUTO and would pick the
+                                # same device straight back.
                                 _eng_logger.warning(
-                                    f"GPU layers ({self.gpu_layers}) caused crash, "
-                                    "retrying with --gpu-layers 0"
+                                    f"GPU layers ({self._eff_gpu}) caused crash, "
+                                    "retrying on the CPU"
                                 )
                                 print(
                                     "[LLAMA.CPP] GPU crash \u2014 retrying without GPU layers",
                                     flush=True,
                                 )
-                                self.gpu_layers = 0
+                                self._force_cpu = True
                             elif _crash_retry_count == 2 and hasattr(self, 'mmproj_path') and self.mmproj_path:
                                 # Attempt 2: disable mmproj (projector weights may cause AV)
                                 _eng_logger.warning(
@@ -1507,6 +1809,7 @@ class LlamaCppEngine:
                             # /completion is ready, which on Windows can manifest
                             # as [Errno 22] Invalid argument.
                             time.sleep(0.5)
+                            self._record_engine_start(_load_started)
                             return True
                     except requests.exceptions.ConnectionError:
                         # Connection refused \u2014 server hasn't started listening yet
@@ -1582,10 +1885,59 @@ class LlamaCppEngine:
             else:
                 # Non-blocking - assume it will start
                 self.is_running = True
+                self._record_engine_start(_load_started)
                 return True
 
         except Exception as e:
             _eng_logger.error(f"Failed to start server: {e}")
+            return False
+
+    def erase_context(self, slot_id=None) -> bool:
+        """Erase the prompt cache of one slot (or all slots) via the server's
+        /slots endpoint. Best-effort: never raises.
+
+        This is the context-window reset used instead of a full engine
+        reinit, so a node runs against a fresh context while the engine
+        stays loaded.
+        """
+        import requests as _req
+        import json as _json
+        try:
+            import urllib.parse as _up
+            headers = {"Content-Type": "application/json"}
+            if slot_id is None:
+                # Query the slot list; erase each slot reported.
+                resp = _req.get(self.server_url + "/slots", timeout=5)
+                if resp.status_code != 200:
+                    return False
+                data = resp.json() if resp.text else {}
+                slots = []
+                if isinstance(data, dict):
+                    slots = data.get("slots") or []
+                elif isinstance(data, list):
+                    slots = data
+                if not slots:
+                    # Fallback: erase slot 0 explicitly.
+                    slots = [{"id": 0}]
+                for s in slots:
+                    sid = s.get("id", s.get("slot_id", 0)) if isinstance(s, dict) else s
+                    try:
+                        _req.post(
+                            f"{self.server_url}/slots/{sid}?action=erase",
+                            timeout=5,
+                        )
+                    except Exception:
+                        pass
+                return True
+            try:
+                resp = _req.post(
+                    f"{self.server_url}/slots/{slot_id}?action=erase",
+                    timeout=5,
+                )
+                return resp.status_code == 200
+            except Exception:
+                return False
+        except Exception:
             return False
 
     def stop_server(self, quick: bool = False):
@@ -1689,7 +2041,95 @@ class LlamaCppEngine:
             f"Server stopped (port {self.server_port} released)"
         )
 
+    # ------------------------------------------------------------------
+    # Arrow Native (BitNet) stepped build
+    # ------------------------------------------------------------------
+    def native_task(self, prompt: str = "",
+                    messages: Optional[List[Dict[str, Any]]] = None) -> str:
+        """The user-facing request text of a call (system hint + prompt)."""
+        if prompt:
+            return prompt.strip()
+        parts = []
+        for m in messages or []:
+            content = m.get("content")
+            if isinstance(content, list):
+                content = " ".join(
+                    p.get("text", "") for p in content
+                    if isinstance(p, dict) and p.get("type") == "text")
+            text = str(content or "").strip()
+            if text:
+                parts.append(text)
+        return "\n".join(parts).strip()
+
+    def _native_build_wanted(self, task: str, kwargs: Dict[str, Any]) -> bool:
+        """Whether this call should be built in steps instead of one pass.
+
+        ``native_build`` is the caller's verdict: None/absent = autodetect
+        (short or non-artifact requests stay single-pass), False = never,
+        True = always.  Multimodal and streaming passes never build here.
+        """
+        if not self._native:
+            return False
+        flag = kwargs.get("native_build")
+        if flag is False:
+            return False
+        if kwargs.get("images") or kwargs.get("stream"):
+            return False
+        from AI import arrow_native
+        if flag is True:
+            return bool((task or "").strip())
+        return arrow_native.needs_build(task, kwargs.get("max_tokens", -1))
+
+    def native_build(self, task: str, kind: str = "", **kwargs) -> Dict[str, Any]:
+        """Run the stepped build and wrap it in the engine's reply shape."""
+        from AI import arrow_native
+        _eng_logger.info("Arrow Native stepped build: task %d chars",
+                         len(task or ""))
+        text = arrow_native.stepped_generate(self, task, kind=kind)
+        if not text:
+            return {"error": "Arrow Native build produced nothing",
+                    "response": ""}
+        return {
+            "response": text,
+            "model": self.model_path,
+            "usage": {},
+            "done": True,
+            "truncated": False,
+            "stepped": True,
+        }
+
+    def native_build_stream(self, task: str, kind: str = "", **kwargs):
+        """Yield the stepped build piece by piece (one item per chunk)."""
+        from AI import arrow_native
+        _eng_logger.info("Arrow Native stepped build (stream): task %d chars",
+                         len(task or ""))
+        yield from arrow_native.iter_sections(self, task, kind=kind)
+
     def generate(self, prompt: str, **kwargs) -> Dict[str, Any]:
+        """Raw completion; stepped build for long Arrow Native requests.
+
+        The native (BitNet) engine cannot finish a long or artifact-shaped
+        request in one pass — it spends its ~256 coherent tokens and stops
+        mid-file.  Such requests are routed to
+        :meth:`native_build` before the raw path runs, so every caller
+        (LLM node, Code Studio, API routes) gets a finished artifact without
+        having to know the stepped protocol exists.
+
+        Args:
+            prompt: Input prompt
+            **kwargs: max_tokens, temperature, top_p, stop, stream,
+                native_build (None=auto, False=never, True=always)
+
+        Returns:
+            Dict with 'response', 'model', 'usage' keys
+        """
+        if self._native and kwargs.get("native_build") is not False:
+            # One general agent: pass / sweep / build, decided internally.
+            from AI import arrow_native
+            return arrow_native.ArrowNativeAgent(self).generate(prompt, **kwargs)
+        return self._generate_raw(prompt, **kwargs)
+
+    def _generate_raw(self, prompt: str, **kwargs) -> Dict[str, Any]:
         """
         Generate text using llama.cpp server
 
@@ -1731,24 +2171,29 @@ class LlamaCppEngine:
         # Ollama's (top_p 0.95, repeat_penalty 1.0 = disabled) and the
         # difference shows up as repetition/hallucination on small quantized
         # models.  Always send the explicit set below.
+        _temp, _rp = self._native_sampling(
+            kwargs.get("temperature", 0.7), kwargs.get("repeat_penalty", 1.1))
         payload = {
             "prompt": prompt,
             # The caller's max_tokens budgets the ANSWER; the cap is widened so
             # the chain of thought cannot spend the answer's allowance.
-            "n_predict": _budget_for_final_answer(kwargs.get("max_tokens", -1)),
-            "temperature": kwargs.get("temperature", 0.7),
+            "n_predict": self._fbudget(kwargs.get("max_tokens", -1)),
+            "temperature": _temp,
             "top_k": kwargs.get("top_k", 40),
             "top_p": kwargs.get("top_p", 0.9),
             "min_p": kwargs.get("min_p", 0.05),
-            "repeat_penalty": kwargs.get("repeat_penalty", 1.1),
+            "repeat_penalty": _rp,
             "stream": kwargs.get("stream", False),
         }
 
-        # Add stop sequences if provided
-        if "stop" in kwargs and kwargs["stop"]:
-            payload["stop"] = (
-                kwargs["stop"] if isinstance(kwargs["stop"], list) else [kwargs["stop"]]
-            )
+        # Add stop sequences if provided.  The native base model continues
+        # straight into the prompt scaffolding it was given, so cut at every
+        # scaffold label to stop it re-emitting the template.
+        _stop = kwargs.get("stop")
+        if _stop is None and self._native:
+            _stop = ["\nTask:", "\nOutline:", "\nTitles:"]
+        if _stop:
+            payload["stop"] = _stop if isinstance(_stop, list) else [_stop]
 
         # Connection retry: the server may have just finished starting
         # and its socket is not yet fully accepting POST requests.
@@ -1856,24 +2301,26 @@ class LlamaCppEngine:
         # continued below until they finish naturally (see the continuation
         # helper) — never return a half-written response.
         _resp_text = _result.get("content", "") or ""
-        _truncated = bool(_result.get("truncated"))
+        _truncated = _server_truncated(_result)
         _usage = {
             "prompt_tokens": _result.get("tokens_evaluated", 0),
             "completion_tokens": _result.get("tokens_predicted", 0),
         }
         if _truncated and _resp_text:
+            _temp2, _rp2 = self._native_sampling(
+                kwargs.get("temperature", 0.7), kwargs.get("repeat_penalty", 1.1))
             _cont_text, _cont_usage, _still_truncated = (
                 self._completion_with_continuation(
                     payload["prompt"] + "\n" + _resp_text,
                     None,
                     kwargs.get("max_tokens", -1),
-                    kwargs.get("temperature", 0.7),
+                    _temp2,
                     kwargs.get("top_p", 0.9),
-                    repeat_penalty=kwargs.get("repeat_penalty", 1.1),
+                    repeat_penalty=_rp2,
                     # Short structured callers (consolidation hooks) cap this
                     # to 1 so a rambling small model is never continued for
                     # minutes; narrative callers keep the default.
-                    max_rounds=int(kwargs.get("max_rounds") or 8),
+                    max_rounds=self._native_rounds(int(kwargs.get("max_rounds") or 8)),
                 )
             )
             _resp_text += _cont_text
@@ -1933,7 +2380,7 @@ class LlamaCppEngine:
                 "prompt": prompt,
                 # ``max_tokens`` is the FINAL-ANSWER budget; n_predict counts
                 # the chain of thought too, so the cap is widened to match.
-                "n_predict": _budget_for_final_answer(max_tokens),
+                "n_predict": self._fbudget(max_tokens),
                 "temperature": temperature,
                 "top_k": 40,
                 "top_p": top_p,
@@ -1987,7 +2434,7 @@ class LlamaCppEngine:
                 except Exception:
                     pass
             acc += _chunk
-            truncated = bool(_res.get("truncated"))
+            truncated = _server_truncated(_res)
             if not truncated:
                 break
             if not _chunk:
@@ -2019,7 +2466,7 @@ class LlamaCppEngine:
             "messages": messages,
             # ``max_tokens`` is the FINAL-ANSWER budget; the server counts the
             # chain of thought too, so the cap is widened to match.
-            "max_tokens": _budget_for_final_answer(max_tokens),
+            "max_tokens": self._fbudget(max_tokens),
             "temperature": temperature,
             "top_k": 40,
             "top_p": top_p,
@@ -2289,16 +2736,18 @@ class LlamaCppEngine:
             yield "[Error: Server not running]"
             return
 
+        _temp, _rp = self._native_sampling(
+            kwargs.get("temperature", 0.7), kwargs.get("repeat_penalty", 1.1))
         payload = {
             "prompt": prompt,
             # Same final-answer rule as generate(): reasoning is not charged to
             # the caller's budget.
-            "n_predict": _budget_for_final_answer(kwargs.get("max_tokens", -1)),
-            "temperature": kwargs.get("temperature", 0.7),
+            "n_predict": self._fbudget(kwargs.get("max_tokens", -1)),
+            "temperature": _temp,
             "top_k": kwargs.get("top_k", 40),
             "top_p": kwargs.get("top_p", 0.9),
             "min_p": kwargs.get("min_p", 0.05),
-            "repeat_penalty": kwargs.get("repeat_penalty") or 1.1,
+            "repeat_penalty": _rp,
             "stream": True,
         }
 
@@ -2342,10 +2791,18 @@ class LlamaCppEngine:
             yield "[Error: Server not running]"
             return
 
+        if self._native:
+            # Base model with no chat template: the agent owns the whole
+            # request (raw pass, probing sweep, or stepped build).
+            from AI import arrow_native
+            yield from arrow_native.ArrowNativeAgent(self).chat_stream(
+                messages, **kwargs)
+            return
+
         _payload = {
             "messages": messages,
             # Same final-answer rule as the non-streaming chat path.
-            "max_tokens": _budget_for_final_answer(kwargs.get("max_tokens", -1)),
+            "max_tokens": self._fbudget(kwargs.get("max_tokens", -1)),
             "temperature": kwargs.get("temperature", 0.7),
             "top_k": kwargs.get("top_k", 40),
             "top_p": kwargs.get("top_p", 0.9),
@@ -2523,7 +2980,7 @@ class LlamaCppEngine:
                 try:
                     _chat_payload = {
                         "messages": messages,
-                        "max_tokens": _budget_for_final_answer(
+                        "max_tokens": self._fbudget(
                             kwargs.get("max_tokens", -1)
                         ),
                         "temperature": kwargs.get("temperature", 0.7),
@@ -2690,6 +3147,13 @@ class LlamaCppEngine:
 
         # Text-only path: try /chat/completions, fall back to /completion
         prompt = prompt_text or self._messages_to_prompt(messages)
+        if self._native:
+            # The bundled BitNet is a BASE model with no chat template in its
+            # GGUF (GPT-2 tokenizer), so /chat/completions token-explodes the
+            # prompt.  The agent keeps every call on raw /completion and owns
+            # the routing: plain pass, probing sweep, or stepped build.
+            from AI import arrow_native
+            return arrow_native.ArrowNativeAgent(self).chat(messages, **kwargs)
         try:
             _ok, _resp_text, _reasoning, _usage, _truncated = (
                 self._chat_with_continuation(
@@ -2701,7 +3165,7 @@ class LlamaCppEngine:
                     # Short structured callers (consolidation hooks) cap this
                     # to 1 so a rambling small model is never continued for
                     # minutes; narrative callers keep the default.
-                    max_rounds=int(kwargs.get("max_rounds") or 8),
+                    max_rounds=self._native_rounds(int(kwargs.get("max_rounds") or 8)),
                     chat_template_kwargs=kwargs.get("chat_template_kwargs"),
                 )
             )

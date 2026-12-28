@@ -27,6 +27,19 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def _reset_residency():
+    """startup_event reads the real config and forces ``_FORCED_RESIDENT``;
+    reset it after every test so the gateway policy never leaks into other
+    test modules (they run in the same process)."""
+    yield
+    try:
+        from AI.engine_residency import set_resident_mode
+        set_resident_mode(None)
+    except Exception:
+        pass
+
+
 @pytest.fixture(scope="module")
 def client():
     from fastapi.testclient import TestClient
@@ -175,3 +188,64 @@ def test_cleanup_endpoint(client, monkeypatch):
     assert resp.status_code == 200
     assert resp.json() == {"ok": True}
     assert calls == [(5, 0.1)]
+
+
+def test_residency_endpoint_pushes_to_gateway_policy(client, monkeypatch):
+    """The dialog pushes the toggle here; the gateway must honour it.
+
+    Without this push the gateway subprocess keeps its own (empty)
+    ``_FORCED_RESIDENT`` and falls back to the RAM budget gate, refusing
+    generation holds even when the operator forced the resident set on.
+    """
+    import AI.config_loader as cl
+    import AI.engine_residency as residency
+    monkeypatch.setattr(residency, "_FORCED_RESIDENT", None)
+    # Pin the consumption profile to the legacy gate: the real config.json on
+    # a dev machine forces ``free``, which would short-circuit the keep=False
+    # assertion below (free accepts holds regardless of the toggle).
+    monkeypatch.setattr(residency, "_PROFILE_OVERRIDE", "mid")
+    monkeypatch.setattr(cl, "get_consumption_profile", lambda: None)
+    monkeypatch.setattr(cl, "get_keep_engines_loaded", lambda: None)
+
+    resp = client.post("/llamacpp/residency", json={"keep": True})
+    assert resp.status_code == 200
+    assert resp.json() == {"forced": True, "allowed": True, "profile": "mid"}
+    assert residency.resident_allowed() is True
+
+    resp = client.post("/llamacpp/residency", json={"keep": False})
+    assert resp.json() == {"forced": True, "allowed": False, "profile": "mid"}
+    assert residency.resident_allowed() is False
+
+    # null hands the decision back to the RAM budget gate
+    resp = client.post("/llamacpp/residency", json={"keep": None})
+    assert resp.json()["forced"] is False
+    assert residency._FORCED_RESIDENT is None
+
+    # a profile push reaches the gateway policy too
+    resp = client.post("/llamacpp/residency", json={"profile": "low"})
+    assert resp.json()["profile"] == "low"
+    assert residency.consumption_profile() == "low"
+    resp = client.post("/llamacpp/residency", json={"profile": "bogus"})
+    assert resp.json()["profile"] == "mid"  # invalid clears, default decides
+
+
+def test_gateway_startup_applies_config_toggle(monkeypatch):
+    """startup_event must apply the toggle in the gateway process too."""
+    import AI.config_loader as cl
+    import AI.engine_residency as residency
+    monkeypatch.setattr(residency, "_FORCED_RESIDENT", None)
+
+    monkeypatch.setattr(cl, "get_keep_engines_loaded", lambda: True)
+    api_mod._apply_residency_toggle_from_config()
+    assert residency.resident_allowed() is True
+
+    monkeypatch.setattr(cl, "get_keep_engines_loaded", lambda: False)
+    api_mod._apply_residency_toggle_from_config()
+    assert residency.resident_allowed() is False
+
+    # Absent setting: the helper leaves the mode untouched (the RAM budget
+    # gate stays in charge), exactly like main.py's startup block.
+    monkeypatch.setattr(residency, "_FORCED_RESIDENT", None)
+    monkeypatch.setattr(cl, "get_keep_engines_loaded", lambda: None)
+    api_mod._apply_residency_toggle_from_config()
+    assert residency.resident_forced() is False, "unset leaves the gate in charge"

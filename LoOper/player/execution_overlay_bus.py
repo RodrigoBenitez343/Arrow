@@ -25,6 +25,15 @@ class _ExecutionBus:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._action = ""
+        self._thinking = False   # runtime is reasoning, no screen action in flight
+        # A web replay walks the REAL pointer but owns no execution overlay, so
+        # it announces itself here instead: the app arrow must ride that pointer
+        # for the run's duration, or the browser shows the bare OS cursor.
+        self._web_cursor = False
+        # A web RECORDING shows no desktop recording overlay either, so it says so
+        # here too: the app arrow must ride the pointer while the user drives the
+        # browser, exactly as it does for a desktop recording.
+        self._web_recording = False
         self._target = None  # (x, y, t) point the replay is moving to
         self._trail: deque = deque(maxlen=_TRAIL_MAX)
         self._clicks: deque = deque(maxlen=_CLICK_MAX)
@@ -101,6 +110,44 @@ class _ExecutionBus:
         with self._lock:
             self._action = str(text or "")
 
+    def set_thinking(self, thinking: bool) -> None:
+        """True while the runtime reasons (an LLM/code/web node) rather than
+        acting on the screen.
+
+        The overlay's ONE status row says so while it has no step to report,
+        so the bubble keeps speaking between actions without a second widget.
+        """
+        with self._lock:
+            self._thinking = bool(thinking)
+
+    def set_web_cursor(self, active: bool) -> None:
+        """True while a web replay is driving the real pointer.
+
+        Read by the GUI's cursor poll: the arrow is shown for as long as this is
+        set, even when no desktop execution overlay exists - the web engine
+        has no overlay of its own to keep it alive.
+        """
+        with self._lock:
+            self._web_cursor = bool(active)
+
+    def web_cursor_active(self) -> bool:
+        with self._lock:
+            return self._web_cursor
+
+    def set_web_recording(self, active: bool) -> None:
+        """True while a WEB sequence is being recorded.
+
+        Recording runs in a worker thread and owns no desktop recording overlay,
+        so the GUI's cursor poll had nothing to go on and the browser showed the
+        bare OS pointer while a desktop recording shows the app's arrow.
+        """
+        with self._lock:
+            self._web_recording = bool(active)
+
+    def web_recording_active(self) -> bool:
+        with self._lock:
+            return self._web_recording
+
     def set_target(self, x, y) -> None:
         """Name the point the replay is moving to - the NEXT click target.
 
@@ -125,6 +172,7 @@ class _ExecutionBus:
         with self._lock:
             return {
                 "action": self._action,
+                "thinking": self._thinking,
                 "target": self._target,
                 "trail": list(self._trail),
                 "clicks": list(self._clicks),
@@ -133,6 +181,9 @@ class _ExecutionBus:
     def reset(self) -> None:
         with self._lock:
             self._action = ""
+            self._thinking = False
+            self._web_cursor = False
+            self._web_recording = False
             self._target = None
             self._trail.clear()
             self._clicks.clear()

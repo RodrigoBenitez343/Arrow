@@ -83,26 +83,37 @@ class WebSequencePropertiesDialog(ModernDialog):
         self.layout.addWidget(self.description_label)
         self.layout.addWidget(self.description_input)
 
-        # Extract from page (ctx_out) toggles: only the checked items are
-        # captured after replay and published on the data-only ctx_out port.
+        # Each toggle puts ITS OWN output port on the node (see
+        # WebSequenceNode.update_output_ports).  Untoggled = no port, and the
+        # node just continues on its base 'output' edge.
         self.layout = _el
-        self.extract_label = QLabel(_("Extract from page (ctx_out):"))
+        self.extract_label = QLabel(_("Output ports (each toggle adds a port):"))
         self.layout.addWidget(self.extract_label)
         self.extract_checks = {}
         for key, label in (
-            ('page_text', _("Page text (visible text)")),
-            ('page_html', _("Page HTML")),
-            ('title', _("Page title")),
-            ('url', _("Page URL")),
-            # Replay fact, not a page item: "true" once every matching
-            # repeating element has been clicked.  A conditional downstream
-            # branches on it when the element set runs out.
-            ('entity_exhausted', _("Repeating elements exhausted (no more elements to click)")),
+            ('page_text', _("page_text — visible page text")),
+            ('page_html', _("page_html — page HTML")),
+            ('title', _("title — page title")),
+            ('url', _("url — page URL")),
+            # Branch port, not a data item: execution follows 'entity_exhausted'
+            # instead of the base 'output' once every matching repeating
+            # element has been clicked.  Untoggled = no branch, the node always
+            # takes its base exec edge.
+            ('entity_exhausted', _(
+                "entity_exhausted — branch port taken when no repeating "
+                "element is left to click (untoggled: the node always "
+                "continues on 'output')")),
         ):
             cb = QCheckBox(label)
             cb.setChecked(key in (web_sequence_config.get('extract_items') or []))
             self.layout.addWidget(cb)
             self.extract_checks[key] = cb
+        _note = QLabel(_(
+            "Page items are captured after replay and published under the "
+            "port's own name. The branch port replaces the base exec edge "
+            "on that pass; when it is off, 'output' always runs."))
+        _note.setWordWrap(True)
+        self.layout.addWidget(_note)
 
         _tabs.addTab(_session_tab, _("Session"))
         _tabs.addTab(_extract_tab, _("Extraction"))

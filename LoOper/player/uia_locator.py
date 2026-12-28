@@ -481,10 +481,15 @@ def _rid(entry):
 def sibling_kind_from_pair(desc_a, desc_b):
     """Two marked sibling elements -> the verified repeating ROW SET, or None.
 
-    The rows are the two elements just below their shared container (lowest
-    common ancestor); they must sit at the same depth and agree on control type
-    and class.  A stable, shared class is REQUIRED - refusing to guess beats
-    clicking the wrong set.
+    The rows are the elements just below the marks' shared container (lowest
+    common ancestor); they must agree on control type and class.  A stable,
+    shared class is REQUIRED - refusing to guess beats clicking the wrong set.
+
+    The marks may sit at DIFFERENT depths inside their rows: one click lands on
+    a nested link/span, the other on the row box itself.  Both rows are still
+    the direct children of the shared container, so depth equality is not
+    required - demanding it refused the pair in Chrome and the two marks were
+    then replayed as two separate clicks instead of one iterating set.
 
     Returns ``{"container": <descriptor>, "kind": {"control_type",
     "class_name"}}`` (the recorder adds the click offset and mode), or None.
@@ -503,8 +508,8 @@ def sibling_kind_from_pair(desc_a, desc_b):
                   if _rid(e) == _rid(chain_a[idx_a])), None)
     if idx_b is None or idx_a == 0 or idx_b == 0:
         return None  # the mark itself is the shared container, not a row
-    if idx_a != idx_b or idx_a > _PAIR_MAX_DEPTH:
-        return None  # rows at different depths (or too far below the container)
+    if idx_a > _PAIR_MAX_DEPTH or idx_b > _PAIR_MAX_DEPTH:
+        return None  # container too far above a mark - refuse to guess
     row_a = chain_a[idx_a - 1]
     row_b = chain_b[idx_b - 1]
     if _rid(row_a) == _rid(row_b):
@@ -512,13 +517,15 @@ def sibling_kind_from_pair(desc_a, desc_b):
     if row_a.get("control_type") != row_b.get("control_type"):
         return None
     # The shared control type IS the row identity; a shared class REFINES it.
-    # Two DIFFERENT non-empty classes are not the same row kind (refuse), but an
+    # Two different non-empty classes are not the same row kind (refuse), but an
     # empty class is common (SysListView32 rows, some Electron proxy elements) -
     # then the control type alone, scoped to the verified shared container,
-    # mirrors the web recorder's tag-only fallback.
+    # mirrors the web recorder's tag-only fallback.  STATE tokens are ignored
+    # (see _class_matches): the hovered row's class carries an extra token that
+    # its identical siblings do not.
     class_a = str(row_a.get("class_name") or "")
     class_b = str(row_b.get("class_name") or "")
-    if class_a != class_b:
+    if not _class_matches(class_a, class_b):
         return None
     container = dict(chain_a[idx_a])
     container.setdefault("process_id", desc_a.get("process_id") or 0)
@@ -589,6 +596,26 @@ def _row_keyer(matches):
     return key_of
 
 
+def _class_matches(recorded, live):
+    """True when two UIA class names describe the same element CLASS.
+
+    Chrome composes a class from space-separated tokens and APPENDS a state
+    token (hover / focus / unread) to the one row the pointer is on, so the
+    marked row recorded ``"zA zE s00Hgd aqw"`` while its identical siblings
+    report ``"zA zE s00Hgd"``.  Exact equality therefore matched the marked row
+    ONLY: the repeating set announced itself as a set of one and the replay had
+    nothing to click.  Token-prefix equality (either direction) keeps the
+    identity and ignores the state token.
+    """
+    recorded_tokens = str(recorded or "").split()
+    live_tokens = str(live or "").split()
+    if not recorded_tokens or not live_tokens:
+        return recorded_tokens == live_tokens
+    if len(recorded_tokens) > len(live_tokens):
+        recorded_tokens, live_tokens = live_tokens, recorded_tokens
+    return live_tokens[:len(recorded_tokens)] == recorded_tokens
+
+
 def _rect_distance(a, b):
     """Coarse mismatch between two rects: centre distance + size difference.
 
@@ -602,6 +629,67 @@ def _rect_distance(a, b):
     size = (abs((a[2] - a[0]) - (b[2] - b[0]))
             + abs((a[3] - a[1]) - (b[3] - b[1])))
     return centre + size
+
+
+def _container_at_point(uia, desc):
+    """Container re-found by hit-testing its recorded box, or None.
+
+    The cheap way to re-find a recorded container: one ``ElementFromPoint`` at
+    its recorded box, then walk UP the control view to the first ancestor of
+    the recorded type/class, closest box wins.  The whole-tree
+    ``FindAll(Descendants)`` in ``_find_container`` takes seconds on a
+    Chrome/Gmail tree - longer than ``resolve_repeat``'s timeout - which made
+    every replay pass die as "set exhausted" without ever clicking.  A hit
+    test is ~100x cheaper and lands on the same element.
+    """
+    rect = desc.get("rect")
+    control_type = desc.get("control_type") or 0
+    if not rect or not control_type:
+        return None
+    try:
+        from platform_gate import point
+    except ImportError:  # imported as LoOper.*
+        from LoOper.platform_gate import point
+    left, top, right, bottom = (int(v) for v in rect)
+    bounds = _desktop_bounds(uia)
+    if bounds:
+        # A recorded box can extend past the visible screen (a tall page);
+        # the hit test must aim INSIDE the actual desktop.
+        left = max(left, bounds[0])
+        top = max(top, bounds[1])
+        right = min(right, bounds[2])
+        bottom = min(bottom, bounds[3])
+    if right - left < 2 or bottom - top < 2:
+        return None
+    want_class = str(desc.get("class_name") or "")
+    try:
+        element = uia.ElementFromPoint(point((left + right) // 2,
+                                            (top + bottom) // 2))
+        walker = uia.ControlViewWalker
+    except Exception:
+        return None
+    best = None
+    best_score = None
+    for _depth in range(30):
+        if element is None:
+            break
+        try:
+            same = (int(element.CurrentControlType) == int(control_type)
+                    and (not want_class
+                         or str(element.CurrentClassName or "") == want_class))
+        except Exception:
+            same = False
+        if same:
+            live = _element_rect(element)
+            if live is not None:
+                score = _rect_distance(rect, live)
+                if best_score is None or score < best_score:
+                    best_score, best = score, element
+        try:
+            element = walker.GetParentElement(element)
+        except Exception:
+            break
+    return best
 
 
 def _find_container(uia, desc):
@@ -667,9 +755,13 @@ def _find_container_by_kind(uia, desc_repeat, condition):
     if matches is None or not matches.Length:
         return None
     recorded_rect = desc.get("rect")
+    kind_class = str((desc_repeat.get("kind") or {}).get("class_name") or "")
     groups = {}
     for index in range(matches.Length):
         element = matches.GetElement(index)
+        if kind_class and not _class_matches(
+                kind_class, _prop(element, "CurrentClassName")):
+            continue
         try:
             parent = walker.GetParentElement(element)
         except Exception:
@@ -858,49 +950,110 @@ def _shell_folder_extensions(container):
     return _ext_map_for(folders)
 
 
-def enumerate_repeat(desc_repeat, processed):
-    """Next unprocessed sibling row of a recorded set.
+def _row_is_clickable(uia, element, rect, xy, container):
+    """Visibility gate for ONE repeating row.
 
-    Returns ``{"point", "key", "total", "rect"}`` for the next row, ``None``
-    when nothing is clickable this pass (every row processed, or the rest are
-    scrolled off-screen), or ``{"missing": True}`` when the container/kind no
-    longer matches anything - the caller must NOT then fall back to the
-    single-element locator, because that is the ONE row the marks were made on
-    and it would be clicked again on every pass.  ``processed`` is keyed by row
-    identity and must persist ACROSS passes (it lives in ``selection_memory``
-    and survives loop boundaries).
+    A scrolling list keeps reporting rows outside its viewport (Chrome's
+    virtualised boxes stay inside the desktop), so the set looked bigger than
+    what is on screen and the click aimed at an invisible row landed on
+    whatever actually sits at those coordinates.  A row is clickable only when
+    UIA says it is on screen, its box intersects the container's viewport, and
+    the click point hit-tests back INTO that row (nothing covers it).
     """
+    try:
+        if bool(element.CurrentIsOffscreen):
+            return False
+    except Exception:
+        pass  # provider without the property: fall through to the box checks
+    container_rect = _element_rect(container)
+    if container_rect:
+        if (rect[2] <= container_rect[0] or rect[0] >= container_rect[2]
+                or rect[3] <= container_rect[1] or rect[1] >= container_rect[3]):
+            return False  # scrolled out of the list's own viewport
+    if not hasattr(uia, "ElementFromPoint"):
+        return True  # no hit test available (fake/non-Windows provider)
+    try:
+        from platform_gate import point as make_point
+    except ImportError:  # imported as LoOper.*
+        from LoOper.platform_gate import point as make_point
+    try:
+        hit = uia.ElementFromPoint(make_point(int(xy[0]), int(xy[1])))
+    except Exception:
+        return True  # hit test failed: never block the set on a provider quirk
+    row_id = _runtime_of(element)
+    if not row_id:
+        return hit is not None
+    try:
+        walker = uia.ControlViewWalker
+    except Exception:
+        return True
+    node = hit
+    for _ in range(16):
+        if node is None:
+            return False  # the point is empty / another window is on top
+        if _runtime_of(node) == row_id:
+            return True
+        try:
+            node = walker.GetParentElement(node)
+        except Exception:
+            node = None
+            break
+    # Some providers' control view skips the row between the clicked child and
+    # the container.  Then the BOX relation decides: something fully inside the
+    # row's box is on top of the row (a text span), which is clickable; a
+    # different subtree with its own extent is not.
+    hit_rect = _element_rect(hit)
+    if hit_rect:
+        return (hit_rect[0] >= rect[0] - 2 and hit_rect[1] >= rect[1] - 2
+                and hit_rect[2] <= rect[2] + 2 and hit_rect[3] <= rect[3] + 2)
+    return False
+
+
+def _repeat_context(desc_repeat):
+    """``(uia, container, rows)`` for a recorded set, or None.
+
+    ``rows`` are ``(key, rect, element)`` AFTER the set's static filters - kind
+    class (state-token tolerant), extent parity, file-type parity and a
+    non-degenerate box.  Shared by the cursor (``enumerate_repeat``) and the
+    auto-scroll gate so both always see the SAME set.
+    """
+    if not isinstance(desc_repeat, dict):
+        return None
     kind = desc_repeat.get("kind") or {}
     control_type = kind.get("control_type") or 0
     class_name = str(kind.get("class_name") or "")
     if not control_type:
-        return {"missing": True}
+        return None
     uia = _get_uia()
     if uia is None:
-        return {"missing": True}
+        return None
+    # The class is NOT part of the reusable condition: Chrome's class name is a
+    # token soup whose state token differs per row, so it is compared in Python
+    # (``_class_matches``) instead of as an exact UIA property match.
     pairs = [(_CONTROL_TYPE, control_type)]
-    if class_name:
-        pairs.append((_CLASS_NAME, class_name))
     framework_id = str(kind.get("framework_id") or "")
     if framework_id:
         pairs.append((_FRAMEWORK_ID, framework_id))
     try:
         condition = _and_condition(uia, pairs)
     except Exception:
-        return {"missing": True}
+        return None
     # The container's identity tiers are the page-specific part and are tried
     # first; when every one of them misses, the rows' shared kind re-derives the
     # container, so resolution stays SET-based instead of degrading to the
     # recorded single row.
-    container = _find_container(uia, desc_repeat.get("container") or {})
+    container_desc = desc_repeat.get("container") or {}
+    container = _container_at_point(uia, container_desc)
+    if container is None:
+        container = _find_container(uia, container_desc)
     if container is None:
         container = _find_container_by_kind(uia, desc_repeat, condition)
     if container is None:
-        return {"missing": True}
+        return None
     # SIBLINGS ONLY: never cousins (nested same-kind elements) or uncles.
     matches = _siblings_of(uia, container, condition)
     if not matches:
-        return {"missing": True}
+        return None
     # FILE-TYPE parity: on a shell file list every icon is the same control type
     # with no class, so only the marked row's extension separates a PDF set from
     # folders and shortcuts.  Absent (non-shell list, or the marked file is
@@ -909,20 +1062,20 @@ def enumerate_repeat(desc_repeat, processed):
     want_ext = None
     if ext_by_name:
         want_ext = ext_by_name.get(str(kind.get("row_name") or ""))
-    rel_x = desc_repeat.get("rel_x", 0.5)
-    rel_y = desc_repeat.get("rel_y", 0.5)
     row_rect = kind.get("row_rect")
-    bounds = _desktop_bounds(uia)
     key_of = _row_keyer(matches)
-    # Keep only clickable rows FIRST, so ``total`` reports the set that is
-    # actually clickable (a 1/56 line in the log was how the too-wide set
-    # announced itself) instead of every same-kind element in the container.
     rows = []
     for ordinal, element in enumerate(matches):
         rect = _element_rect(element)
         # A degenerate box (a hidden/collapsed toolbar item reports (0,0,0,0)) is
         # not a clickable row - leave it unprocessed rather than click (0, 0).
         if rect is None or rect[2] - rect[0] < 2 or rect[3] - rect[1] < 2:
+            continue
+        if class_name and not _class_matches(
+                class_name, _prop(element, "CurrentClassName")):
+            logger.debug("Repeating set: skip %s - class %r is not %r",
+                         key_of(ordinal, element),
+                         _prop(element, "CurrentClassName"), class_name)
             continue
         # EXTENT parity: only elements shaped like the marked ROW.  A container
         # that resolved too high exposes title-bar / toolbar children of the
@@ -938,11 +1091,36 @@ def enumerate_repeat(desc_repeat, processed):
                              key_of(ordinal, element), name,
                              want_ext or "no-extension")
                 continue
-        rows.append((key_of(ordinal, element), rect))
+        rows.append((key_of(ordinal, element), rect, element))
     if not rows:
         return None
+    return uia, container, rows
+
+
+def enumerate_repeat(desc_repeat, processed):
+    """Next unprocessed sibling row of a recorded set.
+
+    Returns ``{"point", "key", "total", "rect"}`` for the next row, ``None``
+    when nothing clickable is left this pass (every row processed, or the rest
+    are scrolled off-screen / covered / invisible - see ``_row_is_clickable``),
+    or ``{"missing": True}`` when the container/kind no
+    longer matches anything - the caller must NOT then fall back to the
+    single-element locator, because that is the ONE row the marks were made on
+    and it would be clicked again on every pass.  ``processed`` is keyed by row
+    identity and must persist ACROSS passes (it lives in ``selection_memory``
+    and survives loop boundaries).
+    """
+    context = _repeat_context(desc_repeat)
+    if context is None:
+        return {"missing": True}
+    uia, container, rows = context
+    rel_x = desc_repeat.get("rel_x", 0.5)
+    rel_y = desc_repeat.get("rel_y", 0.5)
+    bounds = _desktop_bounds(uia)
+    # ``total`` reports the set as the static filters see it (a 1/56 line in the
+    # log was how a too-wide set announced itself).
     total = len(rows)
-    for key, rect in rows:
+    for key, rect, element in rows:
         if key in processed:
             continue
         point = click_point_from_rect(rect, rel_x, rel_y)
@@ -951,7 +1129,51 @@ def enumerate_repeat(desc_repeat, processed):
         if bounds and not (bounds[0] <= point[0] <= bounds[2]
                            and bounds[1] <= point[1] <= bounds[3]):
             continue
+        # VISIBILITY gate: an invisible / covered / scrolled-out row is left
+        # unprocessed this pass instead of being clicked at coordinates where
+        # something else sits - once only invisible rows are left the cursor
+        # reports "nothing clickable" and the caller may scroll or route.
+        if not _row_is_clickable(uia, element, rect, point, container):
+            logger.debug("Repeating set: skip %s - not clickable at %s",
+                         key, point)
+            continue
         return {"point": point, "key": key, "total": total, "rect": rect}
+    return None
+
+
+def repeat_scroll_direction(desc_repeat, processed):
+    """``(direction, point)`` when EVERY unprocessed row sits outside the view.
+
+    Auto-scroll for a repeating set: once the rows in sight are clicked, the
+    remaining ones are usually scrolled out of the list's viewport (the set
+    still lists them).  ``point`` is the container's centre - where the wheel
+    goes.  Returns None when there is nothing to scroll towards - a row is
+    already inside the viewport (the cursor decides), or every row is processed
+    (the set is exhausted).
+    """
+    context = _repeat_context(desc_repeat)
+    if context is None:
+        return None
+    _uia, container, rows = context
+    container_rect = _element_rect(container)
+    if not container_rect:
+        return None
+    below = above = False
+    for key, rect, _element in rows:
+        if key in processed:
+            continue
+        if rect[3] <= container_rect[1]:
+            above = True
+        elif rect[1] >= container_rect[3]:
+            below = True
+        else:
+            return None  # a row is in view: scrolling would not help
+    center = ((int(container_rect[0]) + int(container_rect[2])) // 2,
+              (int(container_rect[1]) + int(container_rect[3])) // 2)
+    if below:
+        return 'down', center
+    if above:
+        return 'up', center
     return None
 
 
@@ -959,7 +1181,8 @@ def resolve_repeat(desc_repeat, processed, timeout=_RESOLVE_TIMEOUT_S):
     """Cursor over a recorded sibling set; see ``enumerate_repeat``.
 
     Same hang-proofing as ``resolve_element``: a short-lived daemon thread with
-    a timeout, and a timeout behaves exactly like "nothing clickable".
+    a timeout.  A timeout returns ``{"timeout": True}`` - NOT ``None`` - so the
+    caller can tell "the walk did not finish" from "every row was clicked".
     """
     if not isinstance(desc_repeat, dict) or not desc_repeat.get("container"):
         return {"missing": True}
@@ -981,5 +1204,5 @@ def resolve_repeat(desc_repeat, processed, timeout=_RESOLVE_TIMEOUT_S):
     worker.join(timeout)
     if worker.is_alive():
         logger.warning("UIA repeat cursor timed out (%.1fs); skipping pass", timeout)
-        return None
+        return {"timeout": True}
     return result.get("info")

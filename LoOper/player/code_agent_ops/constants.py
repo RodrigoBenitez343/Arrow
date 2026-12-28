@@ -38,6 +38,25 @@ RESERVED_OUTPUT_PORTS = {'output', 'error'}
 
 MAIN_FILE = 'script.py'        # executed entry file of the node workspace
 
+# --- code language -------------------------------------------------------
+# A code node runs PYTHON by default.  In WEB mode its main script is
+# JavaScript that the runtime executes inside the app's shared browser page
+# (the same Chrome every web sequence node drives), so the node can read and
+# drive the live page instead of running Python in the app process.  The
+# value lives in the node property 'code_language'; a node without it (every
+# pre-existing chain) is Python.
+JS_LANGUAGES = ('js', 'javascript', 'web')
+
+
+def code_language(config):
+    """'python' (default) or 'js' for a code node config / property dict."""
+    try:
+        val = str((config or {}).get('code_language') or 'python').strip().lower()
+    except Exception:
+        return 'python'
+    return 'js' if val in JS_LANGUAGES else 'python'
+
+
 # --- project files carried inside the node/chain (text only) ---
 # A code node is a small project: script.py is the entry script, every other
 # file lives beside it (importable modules, data, assets-as-text).  Files are
@@ -55,6 +74,7 @@ PROJECT_SKIP_EXTS = {'.pyc', '.pyo', '.pyd', '.exe', '.dll', '.so', '.dylib',
 MAX_CHAT_TURNS = 6             # aider-style ring memory (last exchanges only)
 MAX_WORK_ROUNDS = 5            # applied main-code passes per request
 MAX_TOOL_TURNS = 6             # investigation turns (GREP / NEED FILE / re-asks)
+MAX_AGENT_ACTIONS = 8          # tool calls honoured in ONE model turn
 MAX_CHAT_STREAM_CHARS = 16000  # hard cap per reply (degenerate-repetition guard)
 MAX_FILES_PER_REPLY = 8        # sane max of ### FILE: blocks in one reply
 

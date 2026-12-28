@@ -218,6 +218,26 @@ def test_typing_buffers_string():
     assert kh.flush_current_string() is None  # empty buffer
 
 
+def test_typing_reports_live_activity_without_replay_actions():
+    seen = []
+    kh = KeyboardHandler(on_activity=seen.append)
+    assert kh.handle_keypress(FakeKey(char="h")) is None
+    assert kh.handle_keypress(FakeKey(char="i")) is None
+    assert seen == [{"type": "typing", "count": 1}, {"type": "typing", "count": 2}]
+    assert kh.current_string == "hi"
+
+
+def test_element_recorder_wires_live_keyboard_feedback(tmp_path):
+    from LoOper.recorder.element_recorder import ElementRecorder
+
+    seen = []
+    recorder = ElementRecorder("test", screenshots_dir=str(tmp_path),
+                               action_callback=seen.append)
+    recorder.handle_keypress(FakeKey(char="a"))
+    recorder.handle_keypress(FakeKey(char="b"))
+    assert seen == [{"type": "typing", "count": 1}, {"type": "typing", "count": 2}]
+
+
 def test_ctrl_c_detected_via_char_code():
     kh = KeyboardHandler()
     kh.handle_keypress(pynput_keyboard.Key.ctrl_l)
@@ -373,6 +393,26 @@ def test_add_action_single_and_list():
     sm.add_action([{"type": "wait"}, {"type": "scroll"}])
     sm.add_action(None)
     assert sm.get_action_count() == 3
+
+
+def test_action_callback_receives_each_stored_action(monkeypatch):
+    seen = []
+    sm = SequenceManager(on_action=seen.append)
+    monkeypatch.setattr(sm, "_get_active_app_context", lambda: None)
+    sm.add_action({"type": "click"})
+    sm.add_action([{"type": "wait"}, {"type": "scroll"}])
+    sm.add_action(None)
+    assert seen == [{"type": "click"}, {"type": "wait"}, {"type": "scroll"}]
+    assert sm.recorded_actions == seen
+
+
+def test_action_callback_failure_does_not_drop_recorded_action():
+    def broken_callback(action):
+        raise RuntimeError("display unavailable")
+
+    sm = SequenceManager(on_action=broken_callback)
+    sm.add_action({"type": "click"})
+    assert sm.get_action_count() == 1
 
 
 def test_attach_app_context_skips_existing(monkeypatch):

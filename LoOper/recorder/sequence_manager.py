@@ -19,9 +19,10 @@ except ImportError:
 class SequenceManager:
     """Manages the recording and saving of action sequences"""
     
-    def __init__(self):
+    def __init__(self, on_action=None):
         self.recorded_actions = []
         self.start_time = time.time()
+        self._on_action = on_action
 
     def _get_active_app_context(self):
         try:
@@ -95,11 +96,15 @@ class SequenceManager:
         Args:
             action (dict or list): Action dictionary or list of actions to add
         """
-        if isinstance(action, list):
-            for a in action:
-                self.recorded_actions.append(self._attach_app_context(a))
-        elif action is not None:
-            self.recorded_actions.append(self._attach_app_context(action))
+        items = action if isinstance(action, list) else ([] if action is None else [action])
+        for item in items:
+            stored = self._attach_app_context(item)
+            self.recorded_actions.append(stored)
+            if self._on_action is not None:
+                try:
+                    self._on_action(stored)
+                except Exception:
+                    pass  # live feedback must never break recording
     
     def save_sequence(self, filename='sequence.json'):
         """

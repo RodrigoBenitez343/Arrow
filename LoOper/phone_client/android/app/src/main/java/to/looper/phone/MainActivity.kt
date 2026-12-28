@@ -34,6 +34,7 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -43,6 +44,7 @@ import to.holepunch.bare.kit.IPC
 import to.holepunch.bare.kit.Worklet
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.io.File
 
 /**
  * Android shell for the cross-platform LoOper phone client.
@@ -318,8 +320,11 @@ class MainActivity : Activity() {
 
     // Start BEFORE creating the IPC: the Android channel comes from the
     // running worklet (creating it first throws / yields a dead channel).
+    // The second arg hands the worklet a writable absolute path (filesDir) for
+    // its update store, since bare-fs does not resolve relative paths.
     try {
-      w.start("/app.bundle", assets.open("app.bundle"), arrayOf(pubkey))
+      w.start("/app.bundle", assets.open("app.bundle"),
+        arrayOf(pubkey, "--update-root=" + filesDir.absolutePath))
     } catch (e: Exception) {
       showStatus("Failed to start client: ${e.message}")
       return
@@ -355,11 +360,63 @@ class MainActivity : Activity() {
           webView.loadUrl(ASSET_URL)
         }
       }
+      line.contains("\"type\":\"install\"") -> {
+        // The worklet downloaded a newer APK and is asking the shell to install
+        // it (the shell owns the package-installer path; the worklet cannot).
+        val path = PATH_RE.find(line)?.groupValues?.get(1) ?: return
+        installApk(path)
+      }
+      line.contains("\"type\":\"update\"") -> {
+        // Auto-update status from the worklet (disabled/current/available/
+        // error).  Logged so a field device shows the update path in logcat.
+        Log.i("LoOperWeb", "[update] $line")
+      }
       line.contains("\"type\":\"error\"") -> {
         val msg = MSG_RE.find(line)?.groupValues?.get(1) ?: line
         runOnUiThread { showStatus("Client error:\n$msg", retry = true) }
       }
     }
+  }
+
+  /**
+   * Install the APK the worklet downloaded.  The worklet writes the APK with
+   * bare-fs (its filesystem maps to the app's data dir), so resolve the path
+   * against filesDir/cacheDir and hand the package installer a FileProvider
+   * content URI.
+   */
+  private fun installApk(relPath: String) {
+    runOnUiThread {
+      val file = resolveUpdateFile(relPath)
+      if (file == null || !file.exists()) {
+        Log.w("LoOperWeb", "[update] APK not found at $relPath")
+        showStatus("Update downloaded but not found on disk:\n$relPath")
+        return@runOnUiThread
+      }
+      Log.i("LoOperWeb", "[update] installing ${file.absolutePath}")
+      val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+      val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, "application/vnd.android.package-archive")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      try {
+        startActivity(intent)
+      } catch (e: Exception) {
+        Log.w("LoOperWeb", "[update] install intent failed: ${e.message}")
+        showStatus("Could not open the installer:\n${e.message}")
+      }
+    }
+  }
+
+  private fun resolveUpdateFile(relPath: String): File? {
+    if (relPath.isBlank()) return null
+    val candidates = mutableListOf<File>()
+    val raw = File(relPath)
+    if (raw.isAbsolute) candidates.add(raw)
+    candidates.add(File(filesDir, relPath))
+    candidates.add(File(cacheDir, relPath))
+    for (c in candidates) if (c.exists()) return c
+    return candidates.firstOrNull()
   }
 
   private fun bytesOf(buf: ByteBuffer): ByteArray {
@@ -559,5 +616,6 @@ class MainActivity : Activity() {
     val KEY_RE = Regex("^[0-9a-fA-F]{64}$")
     val PORT_RE = Regex("\"port\"\\s*:\\s*(\\d+)")
     val MSG_RE = Regex("\"msg\"\\s*:\\s*\"([^\"]*)\"")
+    val PATH_RE = Regex("\"path\"\\s*:\\s*\"([^\"]*)\"")
   }
 }

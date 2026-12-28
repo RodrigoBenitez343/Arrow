@@ -1,4 +1,4 @@
-"""Integration test: the agent overlay's memory knowledge-graph panel.
+﻿"""Integration test: the agent overlay's memory knowledge-graph panel.
 
 Locks the header-"G" button -> panel swap (same column-swap contract as the
 Scheduler panel: explicit hidden flags, one view at a time) and that a

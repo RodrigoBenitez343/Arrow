@@ -82,6 +82,9 @@ def main():
         with open(args.file, 'r') as f:
             data = json.load(f)
 
+        # Set by the chain paths below; a False result must not print SUCCESS.
+        _result = True
+        player = None
         # Determine if it's a sequence file or chain config
         if "actions" in data:
             # It's a sequence file
@@ -114,6 +117,21 @@ def main():
             
         if stop_requested.is_set():
             logger.info("\n[STOP] Playback cancelled by user")
+        elif _result is False:
+            # Loud failure: the chain did not finish (stalled, node error,
+            # failed import).  Printing SUCCESS here hid every such run.
+            _reason = ""
+            try:
+                _we = getattr(player, "workflow_executor", None)
+                _le = getattr(_we, "llm_executor", None) if _we else None
+                if _le is not None:
+                    _reason = str(_le.get_variable(
+                        "_chain_failure_reason") or "").strip()
+            except Exception:
+                pass
+            logger.error("\n[FAILED] %s",
+                         _reason or "chain stopped without finishing")
+            sys.exit(1)
         else:
             logger.info("\n[SUCCESS] Playback completed successfully")
 

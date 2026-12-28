@@ -127,6 +127,8 @@ class FormFillerNode(BaseNode):
         # which is RAM-aware and can cap HARD on a low-RAM box - and then every
         # prompt is rejected with exceed_context_size_error).
         self.create_property('context_size', '0')
+        # KV cache quantisation level for the llama.cpp engine ('' = auto).
+        self.create_property('llamacpp_kv_type', '')
         # Typing pacing (desktop write path reuses these).
         self.create_property('typing_batch_size', '20')
         self.create_property('typing_batch_delay', '0.05')
@@ -172,6 +174,7 @@ class FormFillerNode(BaseNode):
             'temperature': float(self.get_property('temperature') or 0.1),
             'max_tokens': int(self.get_property('max_tokens') or 1024),
             'context_size': int(self.get_property('context_size') or 0),
+            'llamacpp_kv_type': self.get_property('llamacpp_kv_type') or '',
             'typing_batch_size': int(self.get_property('typing_batch_size') or 20),
             'typing_batch_delay': float(self.get_property('typing_batch_delay') or 0.05),
             'web_scope': self.get_property('web_scope') or '',

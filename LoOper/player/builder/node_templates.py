@@ -103,27 +103,59 @@ NODE_FIELDS = {
         "tts_enabled", "tts_text", "description",
     ),
     "llm": (
-        "prompt", "system_message", "model", "temperature", "max_tokens",
-        "api_url", "write_text", "use_vision", "vision_model",
+        "prompt", "system_message", "model", "engine", "temperature",
+        "max_tokens", "api_url", "write_text", "use_vision", "vision_model",
         "screenshot_enabled", "input_source", "orchestrator_mode",
         "orch_max_steps", "orch_goal", "orch_synthesize",
         "orch_synthesis_system", "orch_use_goal_ledger", "orch_headless",
-        "use_llamacpp", "llamacpp_model_path", "web_mode",
-        "semantic_description", "output_variable", "use_async", "ocr_region",
-        "ocr_confidence", "rag_top_k", "description",
+        "use_llamacpp", "llamacpp_model_path", "llamacpp_gpu_layers",
+        "llamacpp_threads", "llamacpp_context_size", "llamacpp_kv_type",
+        "web_mode", "semantic_description", "output_variable", "use_async",
+        "typing_batch_size", "typing_batch_delay", "ocr_region",
+        "ocr_confidence", "ocr_preprocessing", "web_ocr_locator",
+        # The retrieval settings ARE behaviour: which model retrieves, how
+        # much of the pool it reads.  Leaving them out made every digest and
+        # the assistant blind to what feeds the node beyond its wires.
+        "use_direct_rag", "rag_embedding_model", "rag_chunk_size",
+        "rag_overlap", "rag_include_raw_input", "rag_max_chars", "rag_top_k",
+        "tool_descriptions", "use_context_consolidation",
+        "consolidation_chunk_size", "consolidation_overlap",
+        "consolidation_top_k", "consolidation_max_tokens", "description",
     ),
     "code": ("code", "gen_model", "input_vars", "output_vars",
              "description"),
+    # A check is its CRITERION: the file it looks for, the text it reads, the
+    # snippet it runs, the sentence it asks.  Leaving those out of this list
+    # made every live check describe itself as "a condition it was picked for"
+    # — the mechanism, never the thing being evaluated.
     "conditional": (
         "condition_type", "decision_criterion", "decision_evaluator",
+        # desktop visual / OCR / wait payload: WHAT the check looks at
+        "image_path", "image_caption", "image_data", "threshold",
+        "confidence", "timeout",
+        "wait_time", "max_attempts", "target_text", "ocr_text", "region",
+        "case_sensitive", "target_x", "target_y", "target_w", "target_h",
+        # a small model classifies what the prompt asks about
         "llm_model", "llm_engine", "llm_prompt", "llm_timeout",
-        "llm_use_vision", "code", "description", "web_mode",
-        "web_condition_type", "loop_type", "loop_position", "sequence_file",
+        "llm_use_vision",
+        # a Python snippet decides the branch
+        "code", "description",
+        # web mode reads the live page instead of the desktop screen
+        "web_mode", "web_condition_type", "web_timeout",
+        "web_element_locator", "web_layout_locator", "web_text_source",
+        "web_text_locator", "web_target_text", "web_js", "web_llm_prompt",
+        "web_llm_model", "web_llm_engine", "web_case_sensitive",
+        # a file loop replays a chain while its own criterion holds
+        "loop_type", "loop_position", "sequence_file", "loop_condition",
         "max_loops",
     ),
     "chain_import": (
-        "chain_file_path", "import_mode", "loop_count", "prefix", "enabled",
-        "description",
+        # The path has TWO spellings: a live node stores ``chain_file``, the
+        # chain FILE writes ``chain_file_path``.  Listing only the file one
+        # dropped the path from every live snapshot, so the canvas described
+        # every import as "imports nothing: no chain file is set".
+        "chain_file_path", "chain_file", "import_mode", "loop_count",
+        "prefix", "enabled", "description",
     ),
     "sequence": (
         "sequence_file", "description", "loop_count", "extra_delay",
@@ -142,8 +174,8 @@ NODE_FIELDS = {
     "handle": ("action_type", "goal_description", "target_description",
                "description"),
     "context": (
-        "label", "persistent", "clear_on_finish", "max_history", "scope",
-        "documents", "skills", "description",
+        "label", "persistent", "clear_on_finish", "index_ephemeral",
+        "max_history", "scope", "documents", "skills", "description",
     ),
     "action": ("label", "action_type", "description"),
     "mcp": ("label", "description"),
@@ -153,8 +185,8 @@ NODE_FIELDS = {
 #: Fields whose value is a free-text document body; the digest never prints
 #: them in full (they belong to ``read_node``, which prints a clipped copy).
 LONG_FIELDS = ("prompt", "system_message", "code", "llm_prompt",
-               "instruction", "orch_goal", "orch_synthesis_system", "skills",
-               "documents")
+               "web_js", "instruction", "orch_goal", "orch_synthesis_system",
+               "skills", "documents")
 
 
 def short_type(node_type):

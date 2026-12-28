@@ -19,6 +19,7 @@ from datetime import datetime
 from .action_handlers import ActionHandlers
 from .screenshot_cleanup import get_cleanup_manager, register_temporal_screenshot
 from .execution_overlay_bus import bus as _exec_bus
+from . import human_cursor as _human_cursor
 
 
 class SeleniumBot:
@@ -156,9 +157,12 @@ class SeleniumBot:
         distance = math.hypot(x - start_x, y - start_y)
         ctrl_x = (start_x + x) / 2 + np_random.uniform(-distance/3, distance/3)
         ctrl_y = (start_y + y) / 2 + np_random.uniform(-distance/3, distance/3)
+        # Enough waypoints that the curve reads as a curve once it is WALKED
+        # (below): ten points over 500 px was a polyline, not a path.
+        count = int(max(10, min(60, round(distance / 12.0))))
         points = []
-        for i in range(1, 11):
-            t = i / 10.0
+        for i in range(1, count + 1):
+            t = i / float(count)
             bx = (1 - t) ** 2 * start_x + 2 * (1 - t) * t * ctrl_x + t ** 2 * x
             by = (1 - t) ** 2 * start_y + 2 * (1 - t) * t * ctrl_y + t ** 2 * y
             amp = min(self.noise_amplitude_px, max(1.0, distance * 0.03))
@@ -182,14 +186,22 @@ class SeleniumBot:
         logger.debug(f"Moving mouse to ({x}, {y})")
         start_x, start_y = pyautogui.position()
         points = self._build_human_path(x, y, start=(start_x, start_y))
-        # Feed the execution overlay's cursor trail.  The waypoints are a ~1 ms
-        # burst, so an overlay that only polls pyautogui.position() would keep
-        # the endpoints and lose the path.
+        # Walk the path over the travel time instead of bursting it: a burst
+        # delivers the whole curve in a few milliseconds, so the app arrow (a
+        # 60 Hz pointer poll) only ever saw two arbitrary samples and turned in
+        # jerks.  Same travel time the web glide uses.
+        duration = _human_cursor.duration_for(math.hypot(x - start_x, y - start_y))
+        slot = duration / max(1, len(points))
+        # Feed the execution overlay's cursor trail.  A poller only sees the
+        # pointer between waypoints, so the path is fed here as it is walked.
         _exec_bus.add_trail(start_x, start_y)
         for point in points:
-            pyautogui.moveTo(point[0], point[1], duration=0.0001)
+            # _pause=False: pyautogui sleeps 0.1 s after EVERY call by default,
+            # which stacked into 6.4 s per move (measured) on top of the slots.
+            pyautogui.moveTo(point[0], point[1], _pause=False)
             _exec_bus.add_trail(point[0], point[1])
-        pyautogui.moveTo(x, y, duration=0.001)
+            time.sleep(slot)
+        pyautogui.moveTo(x, y, _pause=False)
         _exec_bus.add_trail(x, y)
         # The destination is where the next click lands: name it so the overlay
         # boxes the element about to be acted on (it does not follow the cursor).

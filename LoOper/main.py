@@ -187,6 +187,7 @@ from AI.model_cache import get_model_cache, load_models_at_startup
 from NGUI.app import main
 import logging
 from logging_setup import setup_logging, uvicorn_log_config
+from version import APP_VERSION
 
 logger = logging.getLogger("looper.main")
 
@@ -403,77 +404,6 @@ def start_api_server():
         return None
 
 
-def _show_license_error(title: str, message: str):
-    """Show the platform's error dialog for license errors (frozen builds)."""
-    error_box(title, message)
-
-
-def _check_license() -> bool:
-    """Check that a valid hardware-bound license exists.
-
-    In frozen (compiled) builds the license.bin is expected next to the
-    executable.  In development mode we skip the check for convenience.
-    """
-    # Skip in development mode
-    if not getattr(sys, "frozen", False):
-        return True
-
-    exe_dir = os.path.dirname(sys.executable)
-    license_path = os.path.join(exe_dir, "license.bin")
-
-    if not os.path.exists(license_path):
-        _show_license_error(
-            "License Not Found",
-            "arrow license not found.\n\n"
-            "Please install arrow using the official installer, or contact\n"
-            "support to obtain a valid license.",
-        )
-        return False
-
-    # Try to run the validator to check the license
-    try:  # LoOper/ on sys.path: the app and the test suite both run that way
-        from platform_gate import exe_name
-    except ImportError:  # imported as LoOper.*
-        from .platform_gate import exe_name
-    validator_path = os.path.join(exe_dir, exe_name("license_validator"))
-    if os.path.exists(validator_path):
-        try:
-            result = subprocess.run(
-                [validator_path, "--check", exe_dir],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-            )
-            if result.returncode == 0:
-                return True
-            logger.error(f"License validation failed (exit code {result.returncode}).")
-            _show_license_error(
-                "License Invalid",
-                "The arrow license on this machine is invalid or has been tampered with.\n\n"
-                "Please reinstall arrow or contact support.",
-            )
-        except Exception as e:
-            logger.error(f"License validator error: {e}")
-    else:
-        logger.warning("license_validator.exe not found, checking license.bin header...")
-        try:
-            with open(license_path, "rb") as f:
-                data = f.read()
-            if data.startswith(b"ARWLIC\x00\x01"):
-                return True
-        except Exception:
-            pass
-        _show_license_error(
-            "License Invalid",
-            "The arrow license file is corrupted or missing.\n\n"
-            "Please reinstall arrow or contact support.",
-        )
-        return False
-
-    return False
-
-
 def _log_native_deps() -> None:
     """Log a health report for the native modules a fresh PC can lack.
 
@@ -593,6 +523,14 @@ def run_install_deps() -> int:
     _log_native_deps()
     print("arrow: verifying runtime assets (models, engine utilities)...")
     try:
+        from AI.config_loader import sync_models_dir
+        moved, removed = sync_models_dir()
+        if moved:
+            print(f"arrow: moved {len(moved)} model file(s) out of _internal "
+                  "into AI/models")
+        if removed:
+            print(f"arrow: removed {len(removed)} model(s) this build does not "
+                  f"ship: {', '.join(removed)}")
         from AI.model_downloads import ModelDownloadTracker, run_provisioning
         ok = run_provisioning(block=True)
         tracker = ModelDownloadTracker.get_instance()
@@ -612,15 +550,41 @@ def run_app():
     setup_logging()
     _log_privilege_mode()
     _log_vendored_patch_state()
-    # Validate license before starting (skip in dev mode)
-    if not _check_license():
-        logger.error("Exiting due to invalid license.")
-        sys.exit(1)
 
     # Load AI configuration
-    logger.info("LocalOperator starting up...")
+    logger.info("LocalOperator starting up... v%s", APP_VERSION)
     logger.info("Loading AI configuration...")
     config = load_ai_config()
+
+    # Apply the AI Settings engine-residency toggle before any chain runs.
+    try:
+        from AI.config_loader import get_keep_engines_loaded
+        from AI.engine_residency import consumption_profile, set_resident_mode
+        _keep = get_keep_engines_loaded()
+        if _keep is not None:
+            set_resident_mode(_keep)
+            logger.info("Engine residency toggle: keep_engines_loaded=%s", _keep)
+        logger.info("Consumption profile: %s", consumption_profile())
+    except Exception:
+        pass
+
+    # ONE models folder that matches THIS build: fold any legacy
+    # _internal/AI/models copy into <install>/AI/models, then drop .gguf files
+    # the build does not ship - an update replaces the engine and its assets,
+    # only chains and workspaces carry over (AI/config_loader.sync_models_dir).
+    # Runs before the API server and before the model list is populated, so
+    # picker and loader agree.
+    try:
+        from AI.config_loader import sync_models_dir
+        _moved, _removed = sync_models_dir()
+        if _moved:
+            logger.warning("Moved %d legacy model file(s) from _internal into "
+                           "AI/models: %s", len(_moved), ", ".join(_moved[:5]))
+        if _removed:
+            logger.warning("Removed %d model(s) this build does not ship: %s",
+                           len(_removed), ", ".join(_removed))
+    except Exception as e:
+        logger.error("Model folder sync error: %s", e)
 
     if should_auto_start_api():
         logger.info("Auto-start API enabled - starting LLM API server...")
@@ -644,6 +608,15 @@ def run_app():
         run_provisioning(block=False)
     except Exception as e:
         logger.error("Startup provisioning error: %s", e)
+
+    # Peer auto-update: start the background check on a worker thread.  The
+    # worker is Qt-free, so it can begin before the QApplication exists; the
+    # result is surfaced by NGUI/app.py once the GUI is up.
+    try:
+        from updater_ui import start_background_check
+        start_background_check()
+    except Exception as e:
+        logger.error("Updater: failed to start background check: %s", e)
 
     # Start the GUI application
     main()

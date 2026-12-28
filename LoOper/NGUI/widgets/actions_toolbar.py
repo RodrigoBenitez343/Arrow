@@ -6,7 +6,7 @@ from difflib import SequenceMatcher
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QToolButton,
     QFrame, QSizePolicy, QApplication, QGraphicsDropShadowEffect,
-    QLineEdit, QComboBox, QScrollArea, QGridLayout, QMessageBox
+    QLineEdit, QComboBox, QScrollArea, QGridLayout
 )
 from PyQt5.QtCore import Qt, QPoint, QSize, QTimer, QMimeData, QPropertyAnimation, QEasingCurve, QAbstractAnimation
 from PyQt5.QtCore import QFileSystemWatcher
@@ -30,25 +30,27 @@ from ..constants import (
     SIDE_PANEL_BG, GRAPH_PLANE
 )
 from .collapsible_toolbar import make_toggle_triangle_icon
+from .float_dock import BUTTON_ICON, BUTTON_SIZE
 from ..i18n import _
 from ..icons import tabler_qicon
 from ..dialogs.toggle_switch import ModernToggle
 
 logger = logging.getLogger(__name__)
 
-#: Button geometry for the actions column. The 24px glyph matches the library
-#: cards' icons and the 40px height matches the special-nodes cards, so the
-#: three dropdown panels read as one family.
-_ACTION_ICON_PX = 24
-_ACTION_BUTTON_H = 40
+#: Match the floating dock card EXACTLY: same square side and same glyph
+#: box, so every top-row control reads at one size.
+_ACTION_ICON_PX = BUTTON_ICON
+_ACTION_BUTTON_H = BUTTON_SIZE
 
 # Shared style for every button on the actions (top) bar. The [icononly="true"]
 # rule lets the buttons shrink to icon-only when the bar is too narrow for text.
+# Same single-card surface as the floating dock buttons: one frame per action,
+# never a button frame nested inside a long row frame.
 _ACTION_BUTTON_QSS = f"""
     QPushButton {{
-        background: rgba(255, 255, 255, 0.05);
+        background-color: rgba(255, 255, 255, 0.10);
         color: {TEXT_COLOR};
-        border: 1px solid rgba(255, 255, 255, 0.1);
+        border: 1px solid rgba(255, 255, 255, 0.08);
         border-radius: 10px;
         padding: 1px 6px;
         min-width: 64px;
@@ -56,16 +58,19 @@ _ACTION_BUTTON_QSS = f"""
         font-weight: 500;
     }}
     QPushButton:hover {{
-        background: rgba(255, 255, 255, 0.08);
+        background-color: rgba(255, 255, 255, 0.18);
         border-color: {ACCENT_COLOR};
     }}
     QPushButton:pressed {{
-        background: rgba(255, 255, 255, 0.12);
+        background-color: rgba(255, 255, 255, 0.06);
+        border-color: {ACCENT_COLOR};
     }}
     QPushButton[icononly="true"] {{
-        min-width: {_ACTION_BUTTON_H}px;
-        min-height: {_ACTION_BUTTON_H}px;
-        padding: 0px 4px;
+        /* Content minimum EXCLUDES the 1px border on each side; 38 + 2 keeps
+           the rendered card exactly {_ACTION_BUTTON_H}px square. */
+        min-width: {_ACTION_BUTTON_H - 2}px;
+        min-height: {_ACTION_BUTTON_H - 2}px;
+        padding: 0px;
     }}
 """
 
@@ -150,17 +155,12 @@ class SearchResultButton(QPushButton):
         return super().mouseReleaseEvent(event)
 
 def load_tabler_icon(name: str, size: int) -> QIcon:
+    """Tabler icon as a VECTOR QIcon (see NGUI/icons.py)."""
     try:
-        if TablerIcons and OutlineIcon:
-            icon_enum = getattr(OutlineIcon, name, None)
-            if icon_enum is not None:
-                img = TablerIcons.load(icon_enum, size=size, color=TEXT_COLOR, stroke_width=2.0)
-                try:
-                    return QIcon(img.toqpixmap())
-                except Exception:
-                    qimg = ImageQt(img) if ImageQt else None
-                    if qimg:
-                        return QIcon(QPixmap.fromImage(qimg))
+        from ..icons import tabler_qicon
+        icon = tabler_qicon(name, size, TEXT_COLOR)
+        if not icon.isNull():
+            return icon
     except Exception:
         pass
     # Fallback: draw minimal chevrons with DPR-aware pixmap
@@ -549,15 +549,17 @@ class ActionsToolbar(QWidget):
         self._labels_needed = None
         self._compact = False
 
-        # Content frame (framed)
+        # Transparent row: each action floats as its own card, matching the
+        # dock row. A dark row frame here boxed every button a second time.
         self._content_frame = QFrame(self)
         self._content_frame.setObjectName("actionsContent")
         self._content_frame.setStyleSheet(
-            f"QFrame#actionsContent {{ background-color: {SIDE_PANEL_BG}; border-radius: 10px; }}"
+            "QFrame#actionsContent { background: transparent; }"
         )
         layout = QHBoxLayout(self._content_frame)
-        layout.setContentsMargins(4, 4, 4, 4)
-        layout.setSpacing(4)
+        # Room for each button's own float shadow, like the dock row.
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(8)
         layout.setAlignment(Qt.AlignVCenter)
         layout.addWidget(self._make_record_icon_button(), alignment=Qt.AlignVCenter)
         layout.addWidget(self._make_custom_icon_button(self._icon_open(), self._open_chain, tooltip=_("Load Chain"), label_text=_("Load")), alignment=Qt.AlignVCenter)
@@ -573,23 +575,24 @@ class ActionsToolbar(QWidget):
         outer.addStretch(1)
 
         # Floating toggle button (solid triangle) centered under the actions frame
-        self._toggle_btn_actions = QToolButton(self.graph_view)
-        self._toggle_btn_actions.setToolTip(_("Toggle Actions Toolbar"))
+        from .hover_button import HoverGlowToolButton
         ico2 = make_toggle_triangle_icon('UP', 14, GRAPH_PLANE)
-        self._toggle_btn_actions.setIcon(ico2)
+        self._toggle_btn_actions = HoverGlowToolButton(
+            "", size=28, icon=14, parent=self.graph_view,
+            tooltip=_("Toggle Actions Toolbar"), icon_qicon=ico2)
         self._toggle_btn_actions.setIconSize(QSize(14, 14))
         self._toggle_btn_actions.setAutoRaise(True)
         self._toggle_btn_actions.setCursor(Qt.PointingHandCursor)
-        self._toggle_btn_actions.setFixedSize(24, 28)
-        self._toggle_btn_actions.setStyleSheet(
-            f"QToolButton {{ background-color: transparent; border: none; }}"
-            f"QToolButton:hover {{ background-color: rgba(255,255,255,0.06); border-radius: 4px; }}"
-        )
         self._toggle_btn_actions.clicked.connect(self._toggle_actions_toolbar)
         try:
             QTimer.singleShot(0, self._position_actions_toggle)
         except Exception:
             pass
+
+        # Icons only: the glyphs are self-explanatory (record, load, save,
+        # run, copy, paste, undo, redo) and the words only ate the width the
+        # top row needs for the other controls.  The tooltips keep the names.
+        self.set_compact(True)
 
         # Responsive: text shows only while the bar is wide enough for it.
         try:
@@ -682,6 +685,10 @@ class ActionsToolbar(QWidget):
         btn.setProperty("icononly", on)
         btn.style().unpolish(btn)
         btn.style().polish(btn)
+        if on:
+            # Re-pin AFTER polish: the stylesheet's size hints can otherwise
+            # leave the card at its smaller button sizeHint.
+            btn.setFixedSize(_ACTION_BUTTON_H, _ACTION_BUTTON_H)
 
     def set_compact(self, compact=True):
         """Icon-only buttons: the label lives in the tooltip only.
@@ -691,6 +698,84 @@ class ActionsToolbar(QWidget):
         """
         self._compact = bool(compact)
         self._update_responsive_labels()
+
+    def set_vertical(self, vertical=True):
+        """Stack the buttons as a column instead of a wide row.
+
+        The host flips this on when the top row no longer has room for them
+        (narrow window / aspect-ratio change), so the buttons stay whole
+        instead of being clipped off the canvas edge.  Vertical is always
+        compact: eight labels would make the column as tall as the canvas.
+        """
+        vertical = bool(vertical)
+        if getattr(self, '_vertical', None) == vertical:
+            return
+        self._vertical = vertical
+        try:
+            from PyQt5.QtWidgets import QBoxLayout
+            lay = self._content_frame.layout()
+            if lay is not None:
+                lay.setDirection(
+                    QBoxLayout.TopToBottom if vertical else QBoxLayout.LeftToRight)
+                lay.setAlignment(Qt.AlignTop if vertical else Qt.AlignVCenter)
+                # setDirection alone leaves the cached hints alone, and the
+                # host reads sizeHint() right after this call to place the bar
+                # - it must see the COLUMN's shape, not the old row's.
+                lay.invalidate()
+            outer = self.layout()
+            if outer is not None:
+                outer.invalidate()
+                outer.activate()
+        except Exception:
+            pass
+        self.set_compact(True)
+        self.updateGeometry()
+
+    def bar_size(self) -> "QSize":
+        """Size the bar needs in its CURRENT orientation (row or column).
+
+        QWidget.sizeHint() keeps reporting the previous orientation's shape
+        right after the direction flip, so this asks the content layout, which
+        does follow it.
+        """
+        try:
+            lay = self._content_frame.layout()
+            if lay is not None:
+                size = lay.sizeHint()
+                if size.width() > 1 and size.height() > 1:
+                    return size
+        except Exception:
+            pass
+        return self.sizeHint()
+
+    def icon_row_min_width(self) -> int:
+        """Narrowest a HORIZONTAL icon-only row can be (measured once).
+
+        The host compares it with the room left in the top row to decide
+        between the row and the vertical column.
+        """
+        if not getattr(self, '_icon_row_min', 0):
+            self._icon_row_min = self._measure_icon_row()
+        return self._icon_row_min
+
+    def _measure_icon_row(self) -> int:
+        try:
+            from PyQt5.QtWidgets import QBoxLayout
+            lay = self._content_frame.layout()
+            if lay is None:
+                return 0
+            old_direction = lay.direction()
+            lay.setDirection(QBoxLayout.LeftToRight)
+            for btn, _label in self._label_buttons:
+                btn.setText("")
+                self._set_icon_only(btn, True)
+            lay.activate()
+            width = lay.minimumSize().width()
+            lay.setDirection(old_direction)
+            self._update_responsive_labels()
+            return width
+        except Exception:
+            return 0
 
     def _update_responsive_labels(self):
         """Drop the button text to icons-only when the bar is too narrow for it."""
@@ -706,7 +791,10 @@ class ActionsToolbar(QWidget):
                 return
             if self._labels_needed is None:
                 self._labels_needed = self._compute_labels_needed()
-            avail = max(0, self.width() - 8)
+            # No slack subtracted: _labels_needed already carries the frame's
+            # own margins, and an extra 8px reservation kept the bar icon-only
+            # even when the row was sized to exactly the labelled width.
+            avail = max(0, self.width())
             want_labels = avail >= self._labels_needed
             for btn, label in buttons:
                 if want_labels and not btn.text():
@@ -719,13 +807,15 @@ class ActionsToolbar(QWidget):
             pass
 
     def _make_custom_icon_button(self, icon: QIcon, handler, tooltip=None, label_text=None):
-        btn = QPushButton(label_text or "", self)
+        from .hover_button import HoverGlowButton
+        btn = HoverGlowButton("", size=_ACTION_BUTTON_H, icon=_ACTION_ICON_PX, parent=self)
+        btn.setText(label_text or "")
         btn.clicked.connect(handler)
         if tooltip:
             btn.setToolTip(tooltip)
-        btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         try:
-            btn.setFixedHeight(_ACTION_BUTTON_H)
+            btn.setFixedSize(_ACTION_BUTTON_H, _ACTION_BUTTON_H)
         except Exception:
             pass
         btn.setIcon(icon)
@@ -739,21 +829,15 @@ class ActionsToolbar(QWidget):
 
         Desktop sequences and web sessions are separate recorders (and land in
         different folders), so the choice is made explicit here instead of
-        silently defaulting to the desktop one.
+        silently defaulting to the desktop one.  The prompt itself is shared
+        with the canvas radial menu's Record card.
         """
         try:
-            box = QMessageBox(self)
-            box.setWindowTitle(_("Record"))
-            box.setText(_("What do you want to record?"))
-            web_btn = box.addButton(_("Web sequence"), QMessageBox.AcceptRole)
-            desk_btn = box.addButton(_("Desktop sequence"), QMessageBox.AcceptRole)
-            box.addButton(QMessageBox.Cancel)
-            box.exec_()
-            clicked = box.clickedButton()
-            if clicked is web_btn:
-                self._record_kind_chosen('web')
-            elif clicked is desk_btn:
-                self._record_kind_chosen('desktop')
+            from ..dialogs.record_target import ask_record_target
+
+            kind = ask_record_target(self)
+            if kind:
+                self._record_kind_chosen(kind)
         except Exception as e:
             logger.error(f"Record prompt failed: {e}")
 
@@ -768,23 +852,34 @@ class ActionsToolbar(QWidget):
             logger.error(f"Record failed ({kind}): {e}")
 
     def _make_record_icon_button(self):
-        btn = QPushButton(_("Record"), self)
+        from .hover_button import HoverGlowButton
+        btn = HoverGlowButton("", size=_ACTION_BUTTON_H, icon=_ACTION_ICON_PX, parent=self)
+        btn.setText(_("Record"))
         btn.clicked.connect(self._prompt_record_kind)
         btn.setToolTip(_("Record a sequence (web or desktop)"))
-        btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         try:
-            btn.setFixedHeight(_ACTION_BUTTON_H)
+            btn.setFixedSize(_ACTION_BUTTON_H, _ACTION_BUTTON_H)
         except Exception:
             pass
-        pix = QPixmap(_ACTION_ICON_PX, _ACTION_ICON_PX)
-        pix.fill(Qt.transparent)
-        p = QPainter(pix)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setBrush(QColor(220, 0, 0))
-        p.setPen(Qt.NoPen)
-        p.drawEllipse(1, 1, _ACTION_ICON_PX - 2, _ACTION_ICON_PX - 2)
-        p.end()
-        btn.setIcon(QIcon(pix))
+        # The record dot is a real glyph, not a bitmap: an SVG circle stays
+        # round at every scale factor instead of turning into a square blob.
+        try:
+            from ..icons import svg_qicon
+            btn.setIcon(svg_qicon(
+                '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
+                'viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" '
+                'fill="#dc0000"/></svg>', _ACTION_ICON_PX))
+        except Exception:
+            pix = QPixmap(_ACTION_ICON_PX, _ACTION_ICON_PX)
+            pix.fill(Qt.transparent)
+            p = QPainter(pix)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setBrush(QColor(220, 0, 0))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(1, 1, _ACTION_ICON_PX - 2, _ACTION_ICON_PX - 2)
+            p.end()
+            btn.setIcon(QIcon(pix))
         btn.setIconSize(QSize(_ACTION_ICON_PX, _ACTION_ICON_PX))
         btn.setStyleSheet(_ACTION_BUTTON_QSS)
         self._label_buttons.append((btn, _("Record")))

@@ -24,6 +24,9 @@ DATA_IMAGE_PREFIX = "data:image/png;base64,"
 # dynamic content, so the element box is capped here.
 MAX_ELEMENT_REGION = (160, 120)
 
+# A right-Ctrl drag shorter than this (in either axis) is a CLICK, not a box.
+VISUAL_CROP_MIN = 8
+
 
 def element_crop_region(x, y, element_rect, max_size=MAX_ELEMENT_REGION,
                         screen_size=None):
@@ -56,6 +59,33 @@ def element_crop_region(x, y, element_rect, max_size=MAX_ELEMENT_REGION,
         height = min(height, sh)
         left = max(0, min(left, sw - width))
         top = max(0, min(top, sh - height))
+    return left, top, width, height
+
+
+def visual_crop_region(start, end, min_size=VISUAL_CROP_MIN, screen_size=None):
+    """Rect dragged with right Ctrl held: ``(left, top, width, height)``.
+
+    The hand-drawn box IS the click's replay template (its centre is the click
+    point), so the user decides exactly what replay searches for instead of
+    accepting the fixed square around the cursor.  Returns None when the drag
+    is too small to be a box - the caller keeps the legacy square then.
+    """
+    try:
+        x1, y1 = (int(v) for v in start)
+        x2, y2 = (int(v) for v in end)
+    except Exception:
+        return None
+
+    left, right = sorted((x1, x2))
+    top, bottom = sorted((y1, y2))
+    if screen_size:
+        sw, sh = int(screen_size[0]), int(screen_size[1])
+        left, right = max(0, min(left, sw)), max(0, min(right, sw))
+        top, bottom = max(0, min(top, sh)), max(0, min(bottom, sh))
+
+    width, height = right - left, bottom - top
+    if width < min_size or height < min_size:
+        return None
     return left, top, width, height
 
 
@@ -115,19 +145,36 @@ class ScreenshotManager:
             region = click_crop_region(x, y, element_rect, region_size=region_size,
                                        screen_size=screen_size)
 
-            screenshot = capture_screen(region)
-
-            self.screenshot_count += 1
-
-            # Convert to base64 in-memory - no disk write
-            buffer = io.BytesIO()
-            screenshot.save(buffer, format="PNG")
-            encoded = base64.b64encode(buffer.getvalue()).decode("utf-8")
-            b64_data = f"{DATA_IMAGE_PREFIX}{encoded}"
-
-            print(f"Screenshot captured (ephemeral, {len(b64_data)} bytes base64)")
-            return b64_data
+            return self._encode(capture_screen(region))
 
         except Exception as e:
             print(f"Error taking screenshot: {e}")
             return None
+
+    def capture_region_screenshot(self, region, frame=None):
+        """Template cropped to an explicit ``region`` = (left, top, w, h).
+
+        ``frame`` is a full-desktop PIL image grabbed BEFORE the selection box
+        was drawn; cropping it keeps the overlay's own rectangle out of the
+        template.  Without it the region is captured live.  None on failure.
+        """
+        try:
+            left, top, width, height = (int(v) for v in region)
+            if frame is not None:
+                screenshot = frame.crop((left, top, left + width, top + height))
+            else:
+                screenshot = capture_screen((left, top, width, height))
+            return self._encode(screenshot)
+        except Exception as e:
+            print(f"Error taking screenshot: {e}")
+            return None
+
+    def _encode(self, screenshot):
+        """PIL image -> base64 data URI (ephemeral, no disk write)."""
+        self.screenshot_count += 1
+        buffer = io.BytesIO()
+        screenshot.save(buffer, format="PNG")
+        encoded = base64.b64encode(buffer.getvalue()).decode("utf-8")
+        b64_data = f"{DATA_IMAGE_PREFIX}{encoded}"
+        print(f"Screenshot captured (ephemeral, {len(b64_data)} bytes base64)")
+        return b64_data

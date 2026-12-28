@@ -64,6 +64,9 @@ class CodeNode(BaseNode):
         
         # Register properties
         self.create_property('code', '# Write your Python code here\n# input_data is available\n# result = ...')
+        # 'python' (default) or 'js': JS runs the script inside the app's
+        # shared browser page instead of the Python runtime.
+        self.create_property('code_language', 'python')
         self.create_property('file_path', '')
         self.create_property('execute_on_input', 'true')
         self.create_property('output_variable', 'result')
@@ -76,6 +79,7 @@ class CodeNode(BaseNode):
         self.create_property('llamacpp_model_path', '')
         self.create_property('llamacpp_gpu_layers', '0')
         self.create_property('llamacpp_threads', '-1')
+        self.create_property('llamacpp_kv_type', '')
         # Dependency management
         self.create_property('dependencies', '[]')
         # Continuous memory (conversation history)
@@ -122,6 +126,7 @@ class CodeNode(BaseNode):
             project_files = {}
         return {
             'code': self.get_property('code'),
+            'code_language': self.get_property('code_language') or 'python',
             'file_path': self.get_property('file_path'),
             'execute_on_input': self.get_property('execute_on_input') == 'true',
             'output_variable': self.get_property('output_variable'),
@@ -134,6 +139,7 @@ class CodeNode(BaseNode):
             'llamacpp_model_path': self.get_property('llamacpp_model_path') or '',
             'llamacpp_gpu_layers': int(self.get_property('llamacpp_gpu_layers') or 0),
             'llamacpp_threads': int(self.get_property('llamacpp_threads') or -1),
+            'llamacpp_kv_type': self.get_property('llamacpp_kv_type') or '',
             # New fields
             'dependencies': dependencies,
             'memory_context': memory_context,

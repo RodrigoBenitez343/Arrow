@@ -27,6 +27,8 @@ function addL(type, fn) {
 }
 
 // ---- canvas 2d stub: keeps every coordinate it was asked to draw -------------
+// The arrow is drawn in LOCAL space around its tip (translate + rotate), so the
+// walked position is the translate() argument, not a moveTo().
 const ops = [];
 function ctxStub() {
   const rec = (name) => (...args) => ops.push([name].concat(args));
@@ -43,10 +45,21 @@ function ctxStub() {
     fillRect: rec('fillRect'),
     fillText: rec('fillText'),
     strokeRect: rec('strokeRect'),
+    createLinearGradient: (x0, y0, x1, y1) => {
+      ops.push(['createLinearGradient', x0, y0, x1, y1]);
+      return { addColorStop() {} };
+    },
     measureText: () => ({ width: 10 }),
-    save: () => {},
-    restore: () => {},
+    save: () => ops.push(['save']),
+    restore: () => ops.push(['restore']),
+    translate: rec('translate'),
+    rotate: rec('rotate'),
   };
+}
+
+function lastTip() {
+  const at = ops.filter((o) => o[0] === 'translate').slice(-1)[0];
+  return at ? [at[1], at[2]] : [null, null];
 }
 
 const documentStub = {
@@ -135,8 +148,7 @@ if (!firstMoves.length) fail('no cursor was drawn');
 
 // Let the whole walk play out, then look at the LAST drawn cursor position.
 for (let t = 16; t <= dur + 64; t += 16) step(16);
-const cursorMoves = ops.filter((o) => o[0] === 'moveTo').slice(-1)[0];
-const [cx, cy] = [cursorMoves[1], cursorMoves[2]];
+const [cx, cy] = lastTip();
 if (Math.abs(cx - 120) > 1 || Math.abs(cy - 110) > 1) {
   fail('the cursor stopped at (' + cx + ', ' + cy + '), expected the target centre (120, 110)');
 }
@@ -150,13 +162,50 @@ if (strokes < 3) fail('the walked path left no trail (strokes=' + strokes + ')')
 ops.length = 0;
 const dur2 = windowStub.__wvpExecMark({ x: 480, y: 300, w: 40, h: 20 }, 'next', '2: click');
 for (let t = 16; t <= dur2 + 32; t += 16) step(16);
-const end2 = ops.filter((o) => o[0] === 'moveTo').slice(-1)[0];
-if (Math.abs(end2[1] - 500) > 1 || Math.abs(end2[2] - 310) > 1) {
-  fail('the second walk ended at (' + end2[1] + ', ' + end2[2] + '), expected (500, 310)');
+const [ex, ey] = lastTip();
+if (Math.abs(ex - 500) > 1 || Math.abs(ey - 310) > 1) {
+  fail('the second walk ended at (' + ex + ', ' + ey + '), expected (500, 310)');
 }
+
+// The REAL pointer is the cursor (what a visible run uses): the page must draw
+// the box, and the trail must be the POINTER'S OWN line - no second arrow, and
+// no phantom trail from a private page cursor starting at the viewport centre.
+ops.length = 0;
+windowStub.__wvpExecOs(true);
+const osDur = windowStub.__wvpExecMark({ x: 700, y: 400, w: 40, h: 20 }, 'os', '3: click');
+if (osDur !== 0) fail('a page cursor walk was reported with the real pointer in charge');
+for (let t = 16; t <= 600; t += 16) step(16);
+if (!ops.filter((o) => o[0] === 'strokeRect').length) fail('the element box vanished');
+if (ops.filter((o) => o[0] === 'lineTo').length) {
+  fail('a trail appeared with no pointer movement (phantom page cursor)');
+}
+
+// Now the engine glides the real pointer: the page sees its mousemove events and
+// the trail must follow THOSE coordinates.
+ops.length = 0;
+const pointerPath = [[300, 200], [360, 214], [430, 236], [510, 266], [600, 300], [680, 330], [720, 348]];
+let trailTail = null;
+for (const [mx, my] of pointerPath) {
+  (listeners['mousemove'] || []).forEach((fn) => fn({ clientX: mx, clientY: my }));
+  step(16);
+  const lines = ops.filter((o) => o[0] === 'lineTo');
+  if (lines.length) trailTail = [lines[lines.length - 1][1], lines[lines.length - 1][2]];
+}
+if (!trailTail) fail('the pointer moved but the trail never drew');
+if (Math.abs(trailTail[0] - 720) > 1 || Math.abs(trailTail[1] - 348) > 1) {
+  fail('the trail ended at (' + trailTail + '), not on the pointer (720, 348)');
+}
+const arrowFrames = ops.filter((o) => o[0] === 'translate').length;
+if (arrowFrames) fail('a second cursor was drawn over the real pointer');
+
+// And the choice survives a navigation (same-origin sessionStorage).
+windowStub.__wvpExecOs(false);
+if (store['looper.web.execOsCursor'] !== 'off') fail('the cursor owner is not persisted');
 
 console.log(JSON.stringify({
   first_walk_ms: dur, second_walk_ms: dur2, trail_strokes: strokes,
-  parked: [end2[1], end2[2]],
+  parked: [ex, ey],
+  os_cursor_arrow_frames: arrowFrames,
+  os_trail_tail: trailTail,
 }));
 process.exit(0);

@@ -126,7 +126,8 @@ class ToolsMixin(object):
                           '### Dev tools\n' + _clip(text, 6000))
         self._append_console('### Dev tools\n' + _clip(text, 4000))
         self._await_main = True
-        self._send_agent_turn(tool_results_text(self._tool_turns >= 3))
+        self._send_agent_turn(
+            tool_results_text(self._tool_turns >= 3, self._language()))
 
     # ------------------------------------------------------------------
     # Context for the tool executor (project snapshot)
@@ -187,5 +188,6 @@ class ToolsMixin(object):
         self._append_chat('execution', '### Dev tools\n' + _clip(res, 6000))
         self._append_console('### Dev tools\n' + _clip(res, 4000))
         self._await_main = True
-        self._send_agent_turn(tool_results_text(self._tool_turns >= 3))
+        self._send_agent_turn(
+            tool_results_text(self._tool_turns >= 3, self._language()))
         return True

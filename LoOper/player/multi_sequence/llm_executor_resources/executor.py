@@ -854,6 +854,7 @@ def _llamacpp_raw_completion(
         )
         model_path = ""
         gpu_layers, threads, context_size = 0, -1, 0
+        kv_type = ""
         if use_llamacpp:
             model_path = (llm_config.get("llamacpp_model_path") or "").strip()
             if not os.path.isabs(model_path):
@@ -869,6 +870,7 @@ def _llamacpp_raw_completion(
             gpu_layers = int(llm_config.get("llamacpp_gpu_layers", 0) or 0)
             threads = int(llm_config.get("llamacpp_threads", -1) or -1)
             context_size = int(llm_config.get("llamacpp_context_size", 0) or 0)
+            kv_type = str(llm_config.get("llamacpp_kv_type", "") or "").strip()
 
         if use_llamacpp and _direct_transport is not None and \
                 _direct_transport.is_direct_mode():
@@ -883,6 +885,7 @@ def _llamacpp_raw_completion(
                 gpu_layers=gpu_layers,
                 threads=threads,
                 context_size=context_size,
+                kv_type=kv_type,
                 raw_completion=True,
             )
             if isinstance(result, dict):
@@ -924,6 +927,7 @@ def _llamacpp_raw_completion(
                 "gpu_layers": gpu_layers,
                 "threads": threads,
                 "context_size": context_size,
+                "kv_type": kv_type,
                 "raw_completion": True,
                 # Part of the node's consolidation burst — the model
                 # must stay loaded for the next probe; the burst is
@@ -3240,6 +3244,9 @@ class LLMExecutor:
                     llamacpp_context_size = int(
                         llm_config.get("llamacpp_context_size", 0) or 0
                     )
+                    llamacpp_kv_type = str(
+                        llm_config.get("llamacpp_kv_type", "") or ""
+                    ).strip()
 
                     if not llamacpp_model_path:
                         logger.error("llama.cpp model path not specified")
@@ -3292,6 +3299,7 @@ class LLMExecutor:
                             "gpu_layers": llamacpp_gpu_layers,
                             "threads": llamacpp_threads,
                             "context_size": llamacpp_context_size,
+                            "kv_type": llamacpp_kv_type,
                             # Same node burst as the consolidation calls above:
                             # keep the model loaded; /llamacpp/release fires
                             # when the burst (incl. recursion) is done.
@@ -3328,6 +3336,7 @@ class LLMExecutor:
                                     gpu_layers=_payload.get("gpu_layers"),
                                     threads=_payload.get("threads"),
                                     context_size=_payload.get("context_size"),
+                                    kv_type=_payload.get("kv_type"),
                                 )
                             logger.info(
                                 f"Sending request to llama.cpp endpoint: "

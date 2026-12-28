@@ -55,6 +55,7 @@ from .session import (
     release_workbench,
 )
 from .chrome_capture import ChromeKeyHook, ChromeMouseHook
+from ..execution_overlay_bus import bus as _exec_bus
 
 # Guarded so the package imports even without the web dependencies; the
 # driver factory (web/session.py) raises the authoritative error at use time.
@@ -405,6 +406,37 @@ def _disable_overlay_all(driver) -> None:
             continue
     try:  # restore the attached window so later reads (final_url) stay correct
         driver.switch_to.window(original)
+    except Exception:
+        pass
+
+
+def _live_action_label(evt) -> str:
+    """Bubble label for a drained action, without exposing typed values."""
+    if evt.type == "type":
+        value = evt.value or ""
+        count = len(value)
+        target = evt.locator.describe() if evt.locator else "page"
+        suffix = "char" if count == 1 else "chars"
+        return f"type {count} {suffix} into {target}"
+    if evt.type == "key" and evt.state == "up":
+        return ""  # key presses, not releases, own the live bubble
+    return evt.describe()
+
+
+def _show_recording_complete(driver, count: int, handle=None) -> None:
+    """Show the saved-session indicator in the user's recording window."""
+    suffix = "action" if count == 1 else "actions"
+    text = f"Recording finished - {count} {suffix} saved"
+    if handle is not None:
+        try:
+            driver.switch_to.window(handle)
+        except Exception:
+            pass
+    try:
+        driver.execute_script(
+            "try { window.__wvpRecordingDone && window.__wvpRecordingDone(arguments[0]); } catch (e) {}",
+            text,
+        )
     except Exception:
         pass
 
@@ -1171,6 +1203,19 @@ def _install_global_esc_listener(stop_event: threading.Event):
         return None
 
 
+def _announce_recording(active: bool) -> None:
+    """Tell the app the browser is being RECORDED, so its arrow rides the pointer.
+
+    A web recording owns no desktop recording overlay, so the GUI's cursor poll
+    had nothing to go on and Chrome showed the bare OS pointer while a desktop
+    recording shows the app's arrow.  Best-effort: the bus is optional.
+    """
+    try:
+        _exec_bus.set_web_recording(active)
+    except Exception:
+        pass
+
+
 def record_web_session(
     output: Optional[str] = None,
     url: Optional[str] = None,
@@ -1282,9 +1327,11 @@ def record_web_session(
         counter is session-local so the numbers match what will be saved.
         """
         nonlocal recorded_count
+        labels = []
         for evt in drained_events:
             if evt.type not in ("stop", "bridge_ready"):
                 recorded_count += 1
+                description = evt.describe()
                 if _is_chrome_internal_url(evt.url):
                     # Live feedback must not claim a capture that can never
                     # replay: interactions on the browser's own pages are
@@ -1293,12 +1340,23 @@ def record_web_session(
                     logger.info(
                         "WEB ACTION #%03d: %s (NOT replayable - recorded on "
                         "the browser's own page)",
-                        recorded_count, evt.describe(),
+                        recorded_count, description,
                     )
                 else:
+                    label = _live_action_label(evt)
+                    if label:
+                        labels.append(label)
                     logger.info(
-                        "WEB ACTION #%03d: %s", recorded_count, evt.describe()
+                        "WEB ACTION #%03d: %s", recorded_count, description
                     )
+        if labels:
+            try:
+                driver.execute_script(
+                    "try { window.__wvpRecordActions && window.__wvpRecordActions(arguments[0]); } catch (e) {}",
+                    labels,
+                )
+            except Exception:
+                pass
 
     def _note_chrome_enter(drained_events: list[Event]) -> None:
         """Remember an OS-captured Enter pressed while the browser chrome had
@@ -1318,6 +1376,7 @@ def record_web_session(
                 return
 
     try:
+        _announce_recording(True)
         _register_cdp_injection(driver, payload)
         if url:
             driver.get(url)
@@ -1452,6 +1511,14 @@ def record_web_session(
             if _consume_drained(actions, drained):
                 break
 
+        # Remember the user's window before the all-window final drains move
+        # the driver; the saved indicator belongs back on that page.
+        completion_handle = None
+        try:
+            completion_handle = driver.current_window_handle
+        except Exception:
+            pass
+
         # Let in-flight postMessages from child frames land, then final flush.
         if not window_gone:
             time.sleep(_SETTLE_AFTER_STOP_S)
@@ -1468,6 +1535,7 @@ def record_web_session(
                 _signal_actions(flushed)
                 actions.extend(flushed)
     finally:
+        _announce_recording(False)
         if chrome_mouse_hook is not None:
             try:
                 chrome_mouse_hook.stop()
@@ -1546,6 +1614,7 @@ def record_web_session(
         duration_sec=time.time() - started_at,
         name=name,
     )
+    _show_recording_complete(driver, len(actions), completion_handle)
     logger.info("Web session saved: %s (%d actions)", output, len(actions))
     logger.info("Saved %d actions -> %s", len(actions), output)
     return Path(output)

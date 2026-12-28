@@ -33,6 +33,7 @@ __all__ = [
     '_project_module_names', '_unresolved_imports',
     '_parse_hunks', '_apply_hunks', '_run_grep', '_file_digest',
     '_is_question', '_looks_like_tool_request',
+    'parse_envelope', 'partial_reply',
 ]
 
 
@@ -299,6 +300,178 @@ def _extract_fenced(text):
     m = re.search(r'```[A-Za-z0-9_+-]*\s*\n(.*?)```', str(text or ''),
                   re.DOTALL)
     return m.group(1).strip() if m else ''
+
+
+# ---------------------------------------------------------------------------
+# Tool envelope: {"reply": ..., "actions": [{"name", "arguments"}]}
+#
+# Ported from the builder's chat protocol (player/builder/assistant.py): the
+# panel's coding agent answers with ONE JSON object that says what it tells the
+# user and which tools it calls.  The tools themselves are enforced
+# deterministically (agent_tools.execute), so a call never depends on the model
+# obeying prose.
+# ---------------------------------------------------------------------------
+
+#: The chat-template tool-call markup some local models emit instead of the
+#: JSON envelope (DeepSeek's DSML: ``<|DSML| invoke name="read_file">``).  The
+#: calls are unambiguous, so they are parsed rather than failing the turn.
+_DSML_INVOKE = re.compile(
+    r'<[^<>]*invoke\s+name\s*=\s*"([^"]+)"[^<>]*>(.*?)</[^<>]*invoke\s*>',
+    re.DOTALL)
+_DSML_PARAM = re.compile(
+    r'<[^<>]*parameter\s+name\s*=\s*"([^"]+)"([^<>]*)>(.*?)'
+    r'</[^<>]*parameter\s*>', re.DOTALL)
+_DSML_TAG = re.compile(r'</?[^<>]*DSML[^<>]*>', re.DOTALL)
+
+
+def _dsml_turn(text):
+    """``(reply, actions)`` from native tool-call markup; ('', []) when none."""
+    invokes = _DSML_INVOKE.findall(str(text or ''))
+    if not invokes:
+        return '', []
+    actions = []
+    for name, body in invokes:
+        arguments = {}
+        for arg_name, attributes, raw_value in _DSML_PARAM.findall(body):
+            value = raw_value.strip()
+            if 'string="false"' in attributes.replace(' ', ''):
+                try:
+                    arguments[arg_name] = json.loads(value)
+                    continue
+                except ValueError:
+                    pass
+            else:
+                try:
+                    parsed = json.loads(value)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    arguments[arg_name] = parsed
+                    continue
+            arguments[arg_name] = value
+        actions.append({'name': name.strip(), 'arguments': arguments})
+    # Whole invoke blocks FIRST (they contain the parameter tags), then the
+    # wrapper tags - the other order leaves the raw values as prose.
+    prose = _DSML_TAG.sub(' ', _DSML_INVOKE.sub(' ', str(text)))
+    return ' '.join(prose.split()), actions
+
+
+def _balanced_end(text, start):
+    """The index of the '{' at *start*'s matching '}' (string aware)."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == '{':
+            depth += 1
+        elif char == '}':
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
+
+
+def parse_envelope(raw):
+    """``{'reply', 'actions'}`` from a model reply, or None when the reply is
+    NOT the tool envelope (prose / code — the legacy protocol takes it).
+
+    Raises ValueError when the object IS the envelope but malformed: silently
+    falling back would hand raw JSON to the code parser.
+    """
+    text = str(raw or '').strip()
+    if not text:
+        return None
+    candidate = None
+    try:
+        loaded = json.loads(text, strict=False)
+        if isinstance(loaded, dict):
+            candidate = loaded
+    except ValueError:
+        candidate = None
+    if candidate is None:
+        start = text.find('{')
+        while start >= 0:
+            end = _balanced_end(text, start)
+            if end > start:
+                try:
+                    loaded = json.loads(text[start:end + 1], strict=False)
+                except ValueError:
+                    loaded = None
+                if isinstance(loaded, dict) and (
+                        'reply' in loaded or 'actions' in loaded):
+                    candidate = loaded
+                    break
+            start = text.find('{', start + 1)
+    if not isinstance(candidate, dict) or not (
+            'reply' in candidate or 'actions' in candidate):
+        prose, actions = _dsml_turn(text)
+        if actions:
+            return {'reply': prose, 'actions': actions}
+        return None
+    raw_actions = candidate.get('actions') or []
+    if not isinstance(raw_actions, list):
+        raise ValueError('"actions" must be a list, got %r'
+                         % type(raw_actions).__name__)
+    actions = []
+    for item in raw_actions:
+        if not isinstance(item, dict) or not str(item.get('name') or '').strip():
+            raise ValueError('every action needs a "name" and an "arguments" '
+                             'object; got %r' % (item,))
+        arguments = item.get('arguments') or {}
+        if not isinstance(arguments, dict):
+            raise ValueError('action %r arguments must be an object'
+                             % item.get('name'))
+        actions.append({'name': str(item['name']).strip(),
+                        'arguments': arguments})
+    return {'reply': str(candidate.get('reply') or '').strip(),
+            'actions': actions}
+
+
+def partial_reply(raw):
+    """The user-facing reply-so-far of a still-streaming envelope.
+
+    Only the ``reply`` string value is pulled out (with the escapes seen so
+    far), so the live bubble never flashes braces and keys at the user.
+    """
+    text = str(raw or '')
+    key = text.find('"reply"')
+    if key < 0:
+        return ''
+    colon = text.find(':', key + len('"reply"'))
+    if colon < 0:
+        return ''
+    quote = text.find('"', colon + 1)
+    if quote < 0:
+        return ''
+    escapes = {'n': '\n', 't': '\t', 'r': '', '"': '"', '\\': '\\',
+               '/': '/', 'b': '', 'f': ''}
+    out = []
+    index = quote + 1
+    while index < len(text):
+        char = text[index]
+        if char == '"':
+            break
+        if char == '\\':
+            nxt = text[index + 1] if index + 1 < len(text) else ''
+            if not nxt:
+                break
+            out.append(escapes.get(nxt, nxt))
+            index += 2
+            continue
+        out.append(char)
+        index += 1
+    return ''.join(out)
 
 
 def _list_workspace_files(root):

@@ -12,7 +12,6 @@ Run:  python -m pytest LoOper/tests/test_node_dialogs_model_dropdowns.py
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 import pytest  # noqa: E402
 
 from PyQt5.QtWidgets import QApplication, QComboBox  # noqa: E402
@@ -39,6 +38,47 @@ def test_input_dialog_decision_model_is_a_dropdown(qapp):
     assert dlg.decision_model_combo.isEditable()
     assert dlg.decision_model_combo.currentText() == "SmolLM3-Q4_K_M.gguf"
     assert dlg.get_config()["decision_model"] == "SmolLM3-Q4_K_M.gguf"
+
+
+def test_input_dialog_choices_are_visual_rows(qapp):
+    """Choices are edited as label/value rows, never as hand-written JSON."""
+    import json
+    import NGUI.graph_elements  # noqa: F401
+    from NGUI.dialogs.input_dialog import InputPropertiesDialog
+
+    dlg = InputPropertiesDialog(None, {
+        "question_mode": "choice",
+        "choices": '[{"label": "Yes, apply", "value": "apply"}, '
+                   '{"label": "Skip"}]',
+    })
+    assert not hasattr(dlg, "choices_edit")
+    assert len(dlg._choice_rows) == 2
+    assert dlg._choice_rows[0][1].text() == "Yes, apply"
+    assert dlg._choice_rows[0][2].text() == "apply"
+    # Empty value falls back to the label, one canonical JSON shape stored.
+    assert json.loads(dlg.get_config()["choices"]) == [
+        {"label": "Yes, apply", "value": "apply"},
+        {"label": "Skip", "value": "Skip"},
+    ]
+
+    # Add then remove a row; the config follows the visible rows.
+    dlg._add_choice_row("No", "n")
+    assert len(dlg._choice_rows) == 3
+    dlg._remove_choice_row(dlg._choice_rows[0])
+    assert json.loads(dlg.get_config()["choices"]) == [
+        {"label": "Skip", "value": "Skip"},
+        {"label": "No", "value": "n"},
+    ]
+
+
+def test_input_dialog_legacy_choices_text_loads_into_rows(qapp):
+    """Old comma-list chains open with one row per option, not JSON text."""
+    import NGUI.graph_elements  # noqa: F401
+    from NGUI.dialogs.input_dialog import InputPropertiesDialog
+
+    dlg = InputPropertiesDialog(None, {
+        "question_mode": "choice", "choices": "First, Second"})
+    assert [r[1].text() for r in dlg._choice_rows] == ["First", "Second"]
 
 
 def test_llm_dialog_exposes_orchestrator_mode(qapp):

@@ -16,6 +16,7 @@ resolved lazily so the rest of LoOper can import this package even when the
 web dependencies are not installed; a clear error is raised at use time.
 """
 
+import io
 import json
 import os
 import psutil
@@ -28,6 +29,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -81,6 +83,14 @@ _DEBUG_PORT_RE = re.compile(r"--remote-debugging-port=(\d+)")
 
 
 _PROFILE_MARKER = "looper-web-profile-"
+
+# One WebDriver command (CDP included) may block this long before it is treated
+# as a dead browser.  Selenium's default is 120 s, so a page that stopped
+# answering froze a replay for two minutes - with STOP pressed - because the
+# worker sat inside ONE Input.dispatchMouseEvent.  A replay reconnects or fails
+# its action instead; it never waits the browser out.
+_COMMAND_TIMEOUT_S = 30
+_PAGE_LOAD_TIMEOUT_S = 45    # a navigation that never settles is a failed action
 
 # The ONE web browser scope shared by the whole app.  Every chain - saved or
 # not, GUI or agent/scheduler/CLI - records and plays on this same durable
@@ -426,10 +436,11 @@ def _version_main_from_exe(exe_path: Optional[str]) -> Optional[int]:
     if not IS_WINDOWS:
         # On X11 `chrome --version` is a normal short-lived process (no
         # hand-off to a running browser), so read the banner directly.
+        # NOTE: never import re/subprocess HERE - a local import shadows the
+        # module-level names for the whole function and the Windows
+        # VERSIONINFO read below then dies with UnboundLocalError (silently
+        # swallowed, so the version was never detected).
         try:
-            import re
-            import subprocess
-
             out = subprocess.run([exe_path, "--version"], capture_output=True,
                                  text=True, timeout=5).stdout or ""
             match = re.search(r"(\d+)\.", out)
@@ -552,6 +563,92 @@ def _detect_chrome_version_main() -> Optional[int]:
     return None
 
 
+# Chrome-for-Testing build server: the ONLY source a bundled chromedriver may
+# come from, so the driver always matches the exact bundled Chrome build.
+_CFT_BASE = "https://storage.googleapis.com/chrome-for-testing-public"
+_CHROME_VERSION_MARKER = ".chrome-version"
+
+
+def _bundled_chrome_version(bundled: Path) -> Optional[str]:
+    """Full version string of a bundled Chrome (marker file, else folder name)."""
+    try:
+        marker = (bundled / _CHROME_VERSION_MARKER).read_text(encoding="utf-8").strip()
+        if _VERSION_FOLDER_RE.fullmatch(marker):
+            return marker
+    except Exception:
+        pass
+    try:
+        versions = [
+            p.name for p in bundled.iterdir() if _VERSION_FOLDER_RE.fullmatch(p.name)
+        ]
+        if versions:
+            return sorted(versions, key=lambda v: [int(x) for x in v.split(".")])[-1]
+    except Exception:
+        pass
+    return None
+
+
+def _fetch_matching_chromedriver(version: str, dest: Path) -> bool:
+    """Replace *dest* with the chromedriver built for Chrome *version*.
+
+    Chrome and its driver are a PAIR: a driver staged for another Chrome build
+    refuses every session with "This version of ChromeDriver only supports
+    Chrome version N", so a stale bundled driver is healed here instead of
+    breaking every web node.  Returns True when a matching driver is in place.
+    """
+    url = f"{_CFT_BASE}/{version}/win64/chromedriver-win64.zip"
+    tmp = dest.with_name(dest.name + ".download")
+    try:
+        with urllib.request.urlopen(url, timeout=120) as resp:
+            payload = resp.read()
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            member = next(
+                (n for n in archive.namelist() if n.lower().endswith("chromedriver.exe")),
+                None,
+            )
+            if member is None:
+                logger.error("chromedriver %s archive has no chromedriver.exe", version)
+                return False
+            tmp.write_bytes(archive.read(member))
+        os.replace(tmp, dest)
+        logger.warning(
+            "Bundled chromedriver replaced with %s to match the bundled Chrome",
+            version,
+        )
+        return True
+    except Exception as exc:
+        logger.error("Could not fetch chromedriver %s: %s", version, exc)
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+        return False
+
+
+def _ensure_matching_bundled_driver(bundled: Path, driver: Path) -> None:
+    """Verify the bundled browser/driver pair, healing a stale driver once.
+
+    Raises when no matching driver can be obtained: a mismatched pair can never
+    drive the bundled browser, so a silent fall-back would only fail later with
+    an opaque WebDriver message.
+    """
+    chrome_major = _version_main_from_exe(str(bundled / CHROME_EXE))
+    driver_major = _version_main_from_exe(str(driver))
+    if not chrome_major or not driver_major or chrome_major == driver_major:
+        return
+    full = _bundled_chrome_version(bundled)
+    if full and _fetch_matching_chromedriver(full, driver):
+        if _version_main_from_exe(str(driver)) == chrome_major:
+            return
+    raise RuntimeError(
+        f"Bundled chromedriver {driver_major} does not match bundled Chrome "
+        f"{chrome_major} in {bundled}.  The two must come from the same Chrome "
+        "for Testing build - replace chromedriver.exe with the one matching "
+        "that Chrome version (or delete the folder so the system Chrome is "
+        "used) and start the recording again."
+    )
+
+
 def _uc_launch_and_wait(executable: str, *args: str) -> int:
     """Launch Chrome detached and wait for its debugging port to come up.
 
@@ -670,12 +767,102 @@ def _patch_uc_prelaunch() -> None:
 # so _cleanup_stale_looper_browsers never kills it as a zombie.
 
 
-def _workbench_dir() -> Path:
-    """Writable, durable location for the persistent recording profile."""
-    try:
-        from AI.runtime_paths import get_runtime_dir  # source + frozen builds
-        return Path(get_runtime_dir()) / "web_recorder_profile"
+def _web_profile_root() -> Path:
+    """Canonical, install-independent root for the persistent web profile.
+
+    The profile MUST live outside the install tree.  A per-user MSI installs
+    Arrow into %LOCALAPPDATA%\\Arrow, which is the same tree the runtime dir
+    (and the old web_recorder_profile inside it) used to live in - reinstalling
+    or upgrading the app took the recorded cookies (every login) with it, and
+    the source and compiled builds did not even agree on one profile.  A
+    sibling of the install dir is shared by both builds and survives installs.
+    """
+    local = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if local:
+        return Path(local) / "ArrowWeb"
+    return Path(os.path.expanduser("~")) / ".arrowweb"
+
+
+def _legacy_profile_dirs() -> list:
+    """Profile roots used before the move out of the install tree."""
+    legacy: list = []
+    try:  # LoOper/ on sys.path: the app and the test suite both run that way
+        from AI.runtime_paths import get_runtime_dir
+    except ImportError:  # imported as LoOper.*
+        try:
+            from LoOper.AI.runtime_paths import get_runtime_dir
+        except Exception:
+            get_runtime_dir = None
     except Exception:
+        get_runtime_dir = None
+    if get_runtime_dir is not None:
+        try:
+            legacy.append(Path(get_runtime_dir()) / "web_recorder_profile")
+        except Exception:
+            pass
+    # Frozen builds resolved their runtime dir to <install dir>\runtime while
+    # source runs used %LOCALAPPDATA%\Arrow\Arrow - an upgrade from either
+    # build must find the profile the other one left behind.
+    local = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if local:
+        legacy.append(Path(local) / "Arrow" / "runtime" / "web_recorder_profile")
+        legacy.append(Path(local) / "Arrow" / "Arrow" / "web_recorder_profile")
+        # Even older builds kept their logged-in browser here (LinkedIn/Google
+        # session recorded for the job-apply automations).
+        legacy.append(Path(local) / "auto-job-apply-profile")
+    legacy.append(Path(tempfile.gettempdir()) / "looper-web-workbench")
+    return legacy
+
+
+def _adopt_legacy_profile(root: Path) -> None:
+    """Move an existing pre-move profile to *root* so its logins survive.
+
+    Runs once, only while *root* does not exist yet: the legacy profile holding
+    the most recent cookie database wins, so a machine that recorded a login
+    before the profile moved keeps it instead of starting logged out.
+    """
+    if root.exists():
+        return
+    best: Optional[Path] = None
+    best_stamp = 0.0
+    for cand in _legacy_profile_dirs():
+        try:
+            chains = cand / "chains"
+            if not chains.is_dir():
+                continue
+            cookie = (
+                chains / SHARED_WEB_SCOPE / "Default" / "Network" / "Cookies"
+            )
+            stamp = cookie.stat().st_mtime if cookie.is_file() else chains.stat().st_mtime
+        except Exception:
+            continue
+        if stamp > best_stamp:
+            best, best_stamp = cand, stamp
+    if best is None:
+        return
+    try:
+        root.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(best), str(root))
+        logger.warning("Adopted existing web profile %s -> %s", best, root)
+    except Exception as exc:
+        logger.warning(
+            "Could not adopt web profile %s (%s) - starting a new profile",
+            best, exc,
+        )
+
+
+def _workbench_dir() -> Path:
+    """Writable, durable, install-independent recording profile root."""
+    root = _web_profile_root()
+    try:
+        _adopt_legacy_profile(root)
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+    except Exception as exc:
+        logger.warning(
+            "Web profile root %s unavailable (%s) - falling back to a temp root",
+            root, exc,
+        )
         return Path(tempfile.gettempdir()) / "looper-web-workbench"
 
 
@@ -726,7 +913,7 @@ def _find_workbench_browser(chain_key: Optional[str] = None) -> Optional[dict]:
         import psutil
     except Exception:
         return None
-    profile = os.path.normcase(str(_chain_scope_dir(chain_key)))
+    profile = os.path.normcase(os.path.realpath(str(_chain_scope_dir(chain_key))))
     candidates: list[dict] = []
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
@@ -737,11 +924,14 @@ def _find_workbench_browser(chain_key: Optional[str] = None) -> Optional[dict]:
                 continue  # renderer/utility helper, never the main process
             # Match the EXACT profile (--user-data-dir), not a substring:
             # per-chain profiles live under the root profile, so a root scan
-            # must never attach to a chain's browser (and vice versa).
+            # must never attach to a chain's browser (and vice versa).  Both
+            # sides are compared RESOLVED, so a profile reached through a
+            # junction/symlink (legacy install-tree path) still matches the
+            # canonical root instead of spawning a second browser on it.
             udir = re.search(r"--user-data-dir=(\"[^\"]+\"|[^\s]+)", cmd)
             if not udir:
                 continue
-            if os.path.normcase(udir.group(1).strip('"')) != profile:
+            if os.path.normcase(os.path.realpath(udir.group(1).strip('"'))) != profile:
                 continue
             match = re.search(r"--remote-debugging-port=(\d+)", cmd)
             candidates.append({
@@ -814,6 +1004,120 @@ def _driver_alive(driver) -> bool:
         return True
     except Exception:
         return False
+
+
+# WebDriver errors that mean the CONNECTION is dead rather than the page
+# misbehaving.  A browser whose renderers never start holds the command until
+# the HTTP read timeout; chromedriver itself is then wedged and every later
+# command queues behind it - which is how one bad page turns into a run that
+# "never starts".
+_DEAD_SESSION_MARKERS = (
+    "chrome not reachable",
+    "disconnected",
+    "not connected to devtools",
+    "session deleted",
+    "invalid session id",
+    "no such window",
+    "read timed out",
+    "timed out",
+    "connection refused",
+    "connection aborted",
+    "connection reset",
+    "max retries exceeded",
+)
+
+
+def browser_gone(exc) -> bool:
+    """True when *exc* says the browser/session is gone (not a page problem)."""
+    try:
+        name = type(exc).__name__.lower()
+    except Exception:
+        name = ""
+    if "nosuchwindow" in name or "invalidsessionid" in name or "disconnected" in name:
+        return True
+    text = str(exc).lower()
+    return any(marker in text for marker in _DEAD_SESSION_MARKERS)
+
+
+def chrome_debug_tail(limit: int = 3) -> str:
+    """The last ERROR lines of the bundled Chrome's OWN log ("" when absent).
+
+    The browser writes there when it cannot even map its DLLs - measured:
+    ``Failed to load Chrome DLL ... The paging file is too small for this
+    operation to complete. (0x5AF)``.  Nothing else in the system says why a
+    browser died, so this is what a dead session is reported with.
+    """
+    try:
+        bundled = _bundled_chrome_dir()
+        if bundled is None:
+            return ""
+        with open(bundled / "debug.log", "r", encoding="utf-8",
+                  errors="replace") as handle:
+            lines = [line.strip() for line in handle if line.strip()]
+        # Chrome's log is never rotated: only TODAY's lines describe the browser
+        # that just died, not one from a previous day.
+        stamp = "[%s/" % time.strftime("%m%d")
+        today = [line for line in lines if line.startswith(stamp)] or lines
+        return " | ".join(today[-limit:])
+    except Exception:
+        return ""
+
+
+def discard_workbench_session(driver) -> None:
+    """Throw away a driver whose browser is dead or wedged - cache and all.
+
+    A WebDriver connection that stopped answering stays in the workbench cache,
+    and every later replay then queues behind its stuck command: that is the
+    run that "never starts".  Killing the chromedriver process releases the
+    waiting request (its socket closes), and killing the browser it drove
+    leaves no half-dead instance holding the durable profile.  Never raises;
+    the reason the browser went away is logged from Chrome's own debug.log.
+    """
+    for key, cached in list(_WORKBENCH_DRIVERS.items()):
+        if cached is driver:
+            with _WORKBENCH_DRIVERS_LOCK:
+                if _WORKBENCH_DRIVERS.get(key) is driver:
+                    _WORKBENCH_DRIVERS.pop(key, None)
+    profile = None
+    try:
+        profile = getattr(driver, "user_data_dir", None) or None
+    except Exception:
+        profile = None
+    driver_pid = None
+    try:
+        driver_pid = driver.service.process.pid
+    except Exception:
+        driver_pid = None
+    logger.warning(
+        "Web browser session discarded (driver pid=%s, profile=%s): %s",
+        driver_pid, profile, chrome_debug_tail() or "no Chrome log available",
+    )
+    try:
+        import psutil
+    except Exception:
+        return
+    if driver_pid is not None:
+        try:
+            proc = psutil.Process(driver_pid)      # chromedriver + its browser
+            for child in proc.children(recursive=True):
+                child.kill()
+            proc.kill()
+        except Exception:
+            pass
+    if not profile:
+        return
+    # Any chrome.exe still holding this profile is the dead instance: the next
+    # launch would collide with it and would never get a window of its own.
+    needle = os.path.normcase(str(profile))
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            if (proc.info.get("name") or "").lower() != "chrome.exe":
+                continue
+            cmdline = " ".join(proc.info.get("cmdline") or [])
+            if needle in os.path.normcase(cmdline):
+                proc.kill()
+        except Exception:
+            continue
 
 
 def ensure_workbench_session(chain_key: Optional[str] = None) -> "uc.Chrome":
@@ -1107,6 +1411,7 @@ def create_session(
             options.binary_location = str(bundled_exe)
             logger.info("Web session uses bundled Chrome: %s", bundled_exe)
         if bundled_driver.is_file():
+            _ensure_matching_bundled_driver(bundled, bundled_driver)
             kwargs["driver_executable_path"] = str(bundled_driver)
             logger.info("Web session uses bundled chromedriver: %s", bundled_driver)
 
@@ -1121,6 +1426,7 @@ def create_session(
         driver = uc.Chrome(**kwargs)
     finally:
         _ATTACH_ONLY = False
+    _bound_command_timeouts(driver)
     # uc.Chrome() re-tunes some selenium loggers during startup - re-apply so
     # the quiet state sticks for the whole session.
     quiet_driver_logging()
@@ -1157,6 +1463,28 @@ def create_session(
             except Exception as exc:
                 logger.debug("Window prune failed: %s", exc)
     return driver
+
+
+def _bound_command_timeouts(driver) -> None:
+    """Cap how long ONE WebDriver command may block (never raises)."""
+    executor = getattr(driver, "command_executor", None)
+    # Every request reads its timeout from THIS config object, so set it on the
+    # instance: RemoteConnection.set_timeout() only rewrites the CLASS attribute
+    # and a later connection silently takes it back (measured: still 120 s).
+    config = getattr(executor, "_client_config", None)
+    if config is not None:
+        try:
+            config.timeout = _COMMAND_TIMEOUT_S
+        except Exception as exc:
+            logger.debug("Command timeout not adjustable: %s", exc)
+    try:
+        executor.set_timeout(_COMMAND_TIMEOUT_S)   # older selenium layouts
+    except Exception:
+        pass
+    try:
+        driver.set_page_load_timeout(_PAGE_LOAD_TIMEOUT_S)
+    except Exception as exc:
+        logger.debug("Page load timeout not adjustable: %s", exc)
 
 
 def cleanup_session(driver: "uc.Chrome") -> None:

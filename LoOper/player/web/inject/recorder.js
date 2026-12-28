@@ -47,10 +47,15 @@
   // "kind"): the click is stored with a selector that matches the whole set so
   // replay can click each match in order.  Insert is a NON-modifier key, so the
   // browser never applies Ctrl/Shift/Alt/Meta click semantics to the marked
-  // click.
+  // click.  The marked press also never LANDS on the page (see "mark barrier"
+  // below): a marked row is usually a link, and navigating away would destroy
+  // the chance to mark its sibling.
   var ENTITY_HOLD_CODE = 'Insert';
   var entityKeyHeld = false;
   var entityKeyUpTs = 0; // last Insert release - a marker tap just before a click still counts
+  // Set once a hold has DERIVED the row set: the set is complete, so a click
+  // landing after the release must stay a plain click (see entityMarkActive).
+  var entityPairDone = false;
 
   // Match on BOTH code and key: a numpad Insert reports code 'Numpad0' (with
   // key 'Insert' when NumLock is off), so a code-only test would miss it.
@@ -134,6 +139,26 @@
     evt.title = document.title;
     events.push(evt);
     persistEvents();
+  }
+
+  function notifyAction(text) {
+    if (!text || !overlayWanted()) return;
+    if (isTop) {
+      showActionBubble('RECORDED  ' + text, false);
+      return;
+    }
+    try {
+      window.top.postMessage({ __wvpLiveAction: String(text) }, '*');
+    } catch (e) {}
+  }
+
+  if (isTop) {
+    window.addEventListener('message', function (e) {
+      var data = e && e.data;
+      if (data && data.__wvpLiveAction && overlayWanted()) {
+        showActionBubble('RECORDED  ' + String(data.__wvpLiveAction), false);
+      }
+    }, false);
   }
 
   function baseFields(type, ts, el) {
@@ -231,6 +256,9 @@
         }
         keyBuffer.text += data;
         keyBuffer.lastTs = nowTs();
+        var chars = keyBuffer.text.length;
+        notifyAction('typing ' + chars + (chars === 1 ? ' char' : ' chars') +
+                     ' into ' + overlayCaption(t));
       }
     } else if (inputType === 'deleteContentBackward' || inputType === 'deleteContentForward') {
       flushKeyBuffer();
@@ -262,6 +290,10 @@
     evt.key = key;
     evt.modifiers = modifiers;
     evt.state = state || 'down';
+    if (evt.state === 'down') {
+      var combo = (modifiers && modifiers.length) ? modifiers.join('+') + '+' : '';
+      notifyAction('key ' + combo + key);
+    }
     emit(evt);
   }
 
@@ -276,9 +308,11 @@
       beginHoverHold(e);
       return;
     }
-    // Insert is the repeating-element marker - never a key action.
+    // Insert is the repeating-element marker - never a key action.  A new hold
+    // starts a new marking gesture.
     if (isEntityKey(e)) {
       entityKeyHeld = true;
+      entityPairDone = false;
       return;
     }
     var t = composedTarget(e);
@@ -324,6 +358,83 @@
     evt.state = 'up';
     emit(evt);
   }, true);
+
+  // ---------------------------------------------------------- mark barrier
+  //
+  // A repeating row is usually a LINK: the marked press navigates away, the page
+  // (and its recorder) is gone and the SECOND mark can never land on a sibling -
+  // so no row set is ever defined.  While Insert is actually HELD the pointer is
+  // therefore a MARKING DEVICE, not a browser input: the press is recorded with
+  // the marker and then swallowed before the page sees it - no <a href> default,
+  // no framework click handlers, no focus change, no navigation.  The sequence
+  // is a bundle of independent actions, so marking must never depend on what the
+  // site does with a click.
+  //
+  // STRICT hold only: the post-release grace window still MARKS a real click, but
+  // it must never swallow one.  Gated on the recording session flag - the
+  // injected recorder outlives the recording, and a barrier left armed would
+  // make the page unclickable.
+  var BARRIER_TYPES = ['pointerdown', 'mousedown', 'mouseup', 'pointerup',
+                       'click', 'dblclick', 'auxclick', 'contextmenu', 'dragstart'];
+
+  function barrierHeld() {
+    return !!(entityKeyHeld || window.__wvpMarkerHeld) && overlayWanted();
+  }
+
+  function swallowEvent(e) {
+    try { if (e.preventDefault) e.preventDefault(); } catch (err) {}
+    try { if (e.stopImmediatePropagation) e.stopImmediatePropagation(); } catch (err) {}
+  }
+
+  // The press the barrier swallowed.  The browser still dispatches that press'
+  // `click`, and the marker may be released before the button is - the
+  // hand-off keeps that click from being recorded a second time.
+  var barrierPressEl = null;
+
+  function barrierConsumeClick(el) {
+    if (!barrierPressEl) return false;
+    for (var n = el; n && n.nodeType === 1; n = n.parentElement) {
+      if (n === barrierPressEl) { barrierPressEl = null; return true; }
+    }
+    return false;
+  }
+
+  // One marked click, emitted straight from pointerdown: nothing is pending
+  // against the page (there is no navigation to race), so the click fallback
+  // timer and the armed/retract machinery are bypassed entirely.
+  function barrierPress(e, t) {
+    flushKeyBuffer();
+    if (pendingPress) {
+      clearTimeout(pendingPress.timer);
+      pendingPress = null;
+    }
+    // A press that never reaches the page is never confirmed, so a pending
+    // armed click from an earlier press has nothing to dedupe against.
+    armedClick = null;
+    var evt = baseFields(e.button === 2 ? 'contextmenu' : 'click', nowTs(), t);
+    evt.button = e.button != null ? String(e.button) : '0';
+    evt.coordinates = { x: e.clientX, y: e.clientY };
+    evt.modifiers = modsOf(e);
+    markEntityIfHeld(evt, t);
+    emit(evt);
+  }
+
+  BARRIER_TYPES.forEach(function (type) {
+    window.addEventListener(type, function (e) {
+      if (!barrierHeld()) {
+        // A real, non-marking press ends the hand-off, so a later click on the
+        // same element is never mistaken for the swallowed one.
+        if (type === 'pointerdown') barrierPressEl = null;
+        return;
+      }
+      swallowEvent(e);
+      if (type !== 'pointerdown') return;
+      var t = composedTarget(e);
+      if (!t) return;
+      barrierPressEl = t;
+      barrierPress(e, t);
+    }, true);
+  });
 
   // ------------------------------------------------------ label forwarding
   //
@@ -383,6 +494,10 @@
         armedClick = null;
         return;
       }
+      // The mark barrier already recorded this press from pointerdown - the
+      // browser's own follow-up click is the same physical press, not a second
+      // action (the marker may be released before the button).
+      if (barrierConsumeClick(t)) return;
       var evt = baseFields(type, nowTs(), t);
       evt.button = e.button != null ? String(e.button) : '0';
       evt.coordinates = { x: e.clientX, y: e.clientY };
@@ -1313,6 +1428,10 @@
     // the OS hook (window.__wvpMarkerHeld) - the low-level hook sees Insert even
     // when the browser page never receives the key.
     if (entityKeyHeld || window.__wvpMarkerHeld) return true;
+    // The hold already DEFINED the row set, so it is complete: the clicks that
+    // follow the release navigate the site and must stay plain clicks, not a
+    // second repeating action guessed from the grace window.
+    if (entityPairDone) return false;
     var pageUp = (!window.__wvpMarkerHeld && typeof window.__wvpMarkerStamp === 'number')
       ? window.__wvpMarkerStamp : 0;
     var up = Math.max(entityKeyUpTs || 0, pageUp);
@@ -1339,6 +1458,7 @@
       if (pair) {
         pair.supersedes_ts = prev.ts;
         pair.supersedes_type = prev.type || 'click';
+        entityPairDone = true;
       }
     }
     // Surface the outcome in the recording log (recorder.py): a marker key that
@@ -1471,10 +1591,17 @@
   // sees exactly what the next click/type will be recorded as, plus a
   // top-right semi-transparent cheat sheet of the recording modifiers.  Purely
   // visual - every node is pointer-events:none (also ignored by
-  // deepElementFromPoint) so it is never itself recorded.  Removed on stop.
+  // deepElementFromPoint) so it is never itself recorded.  Removed on stop;
+  // a separate completion bubble is shown after the session is saved.
   var overlayBox = null;
   var overlayLabel = null;
   var overlayCheat = null;
+  var overlayAction = null;
+  var overlayActionTimer = null;
+  var overlayPointer = {
+    x: Math.max(0, Math.floor((window.innerWidth || 800) / 2)),
+    y: Math.max(0, Math.floor((window.innerHeight || 600) / 2))
+  };
 
   function overlayEl(tag, css) {
     var el = document.createElement(tag);
@@ -1511,6 +1638,80 @@
     try { return sessionStorage.getItem('looper.web.overlay') === 'on'; } catch (e) { return false; }
   }
 
+  function ensureActionBubble() {
+    if (!isTop) return false;
+    var root = document.documentElement;
+    if (!root) return false;
+    if (overlayAction && overlayAction.isConnected) return true;
+    overlayAction = null;
+    try {
+      overlayAction = overlayEl('div',
+        'position:fixed;inset:auto;margin:0;z-index:2147483647;pointer-events:none;' +
+        'max-width:560px;max-width:calc(100vw - 16px);box-sizing:border-box;' +
+        'background:rgba(0,50,42,0.92);color:#d6fff5;font:12px/1.4 monospace;' +
+        'padding:5px 10px;border:1px solid rgba(0,224,184,0.85);border-radius:6px;' +
+        'box-shadow:0 2px 10px rgba(0,0,0,0.35);white-space:nowrap;' +
+        'overflow:hidden;text-overflow:ellipsis;display:none;');
+      try { overlayAction.setAttribute('data-wvp-action', '1'); } catch (e) {}
+      root.appendChild(overlayAction);
+      raiseTopLayer(overlayAction);
+      return true;
+    } catch (e) { overlayAction = null; return false; }
+  }
+
+  function positionActionBubble() {
+    if (!overlayAction) return;
+    var areaW = window.innerWidth || 800;
+    var areaH = window.innerHeight || 600;
+    var text = overlayAction.textContent || '';
+    var width = overlayAction.offsetWidth || Math.min(560, text.length * 8 + 24);
+    var height = overlayAction.offsetHeight || 30;
+    var x = overlayPointer.x + 20;
+    var y = overlayPointer.y + 20;
+    if (x + width > areaW - 8) x = overlayPointer.x - width - 20;
+    if (y + height > areaH - 8) y = overlayPointer.y - height - 20;
+    x = Math.max(8, Math.min(x, areaW - width - 8));
+    y = Math.max(8, Math.min(y, areaH - height - 8));
+    overlayAction.style.left = x + 'px';
+    overlayAction.style.top = y + 'px';
+  }
+
+  function showActionBubble(text, complete) {
+    if (!ensureActionBubble()) return;
+    try { clearTimeout(overlayActionTimer); } catch (e) {}
+    overlayAction.textContent = String(text || '');
+    overlayAction.style.display = 'block';
+    if (complete) {
+      overlayAction.style.background = '#00e0b8';
+      overlayAction.style.color = '#00201a';
+      overlayAction.style.border = '1px solid #d6fff5';
+      overlayAction.style.fontWeight = 'bold';
+      overlayAction.style.padding = '6px 12px';
+    } else {
+      overlayAction.style.background = 'rgba(0,50,42,0.92)';
+      overlayAction.style.color = '#d6fff5';
+      overlayAction.style.border = '1px solid rgba(0,224,184,0.85)';
+      overlayAction.style.fontWeight = 'normal';
+      overlayAction.style.padding = '5px 10px';
+    }
+    positionActionBubble();
+    var node = overlayAction;
+    overlayActionTimer = setTimeout(function () {
+      node.style.display = 'none';
+    }, complete ? 2200 : 2500);
+  }
+
+  function clearActionBubble() {
+    try { clearTimeout(overlayActionTimer); } catch (e) {}
+    overlayActionTimer = null;
+    try {
+      if (overlayAction && overlayAction.parentNode) {
+        overlayAction.parentNode.removeChild(overlayAction);
+      }
+    } catch (e) {}
+    overlayAction = null;
+  }
+
   // The overlay lives on document.documentElement, which does NOT exist yet
   // when the recorder is injected at document start: CDP
   // Page.addScriptToEvaluateOnNewDocument runs BEFORE <html> is parsed, so an
@@ -1543,6 +1744,7 @@
         raiseTopLayer(overlayLabel);
       } catch (e) { overlayBox = overlayLabel = null; return; }
     }
+    ensureActionBubble();
     if (overlayCheat && overlayCheat.isConnected) return;
     overlayCheat = null;
     try {
@@ -1554,7 +1756,7 @@
       overlayCheat.textContent =
         'RECORDING\n' +
         'Right Ctrl + move   hover\n' +
-        'Insert + click      repeat per item\n' +
+        'Insert + click      mark row (click does not land)\n' +
         'ESC                 stop & save';
       root.appendChild(overlayCheat);
       raiseTopLayer(overlayCheat);
@@ -1579,7 +1781,8 @@
   function reassertOverlay() {
     if (!overlayWanted()) return;
     if (overlayBox && overlayBox.isConnected &&
-        (!isTop || (overlayCheat && overlayCheat.isConnected))) return;
+        (!isTop || (overlayCheat && overlayCheat.isConnected &&
+                    overlayAction && overlayAction.isConnected))) return;
     ensureOverlay();
   }
 
@@ -1589,6 +1792,7 @@
       if (overlayLabel && overlayLabel.parentNode) overlayLabel.parentNode.removeChild(overlayLabel);
       if (overlayCheat && overlayCheat.parentNode) overlayCheat.parentNode.removeChild(overlayCheat);
     } catch (e) {}
+    clearActionBubble();
     overlayBox = overlayLabel = overlayCheat = null;
   }
 
@@ -1600,6 +1804,9 @@
   }
 
   function onOverlayMove(e) {
+    overlayPointer.x = e.clientX;
+    overlayPointer.y = e.clientY;
+    if (overlayAction && overlayAction.style.display !== 'none') positionActionBubble();
     if (!overlayBox || !overlayBox.isConnected) reassertOverlay();
     if (!overlayBox) return;
     var el = deepElementFromPoint(e.clientX, e.clientY);
@@ -1632,11 +1839,24 @@
   // ensureOverlay() below runs only once per document.
   window.__wvpOverlayOn = function () {
     try { sessionStorage.setItem('looper.web.overlay', 'on'); } catch (e) {}
+    try { clearActionBubble(); } catch (e) {}
     try { reassertOverlay(); } catch (e) {}
   };
   window.__wvpOverlayOff = function () {
     try { removeOverlay(); } catch (e) {}
     try { sessionStorage.setItem('looper.web.overlay', 'off'); } catch (e) {}
+  };
+  window.__wvpRecordActions = function (labels) {
+    var text = '';
+    var list = Array.isArray(labels) ? labels : [];
+    for (var i = 0; i < list.length; i++) {
+      var candidate = String(list[i] || '').replace(/\s+/g, ' ').trim();
+      if (candidate) text = candidate;
+    }
+    if (text) showActionBubble('RECORDED  ' + text, false);
+  };
+  window.__wvpRecordingDone = function (text) {
+    showActionBubble(String(text || 'Recording finished'), true);
   };
 
   ensureOverlay();
@@ -1657,6 +1877,14 @@
   window.__wvpFlush = function () {
     settleAndPersist();
     removeOverlay();
+    // Drop the marker state with the session: a held Insert at stop would
+    // otherwise leave the barrier armed (page unclickable) after recording.
+    entityKeyHeld = false;
+    entityKeyUpTs = 0;
+    markAnchor = null;
+    barrierPressEl = null;
+    window.__wvpMarkerHeld = false;
+    window.__wvpMarkerStamp = 0;
     // Clearing the gate IS part of the teardown: onOverlayMove (pointermove,
     // capture) re-creates the overlay whenever the gate is 'on', so a flush
     // that only removed the nodes would let the next mouse move bring them

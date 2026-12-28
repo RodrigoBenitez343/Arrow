@@ -32,6 +32,8 @@ __all__ = [
     '_IntentWorker',
     '_ShellWorker',
     '_ModelRefreshWorker',
+    '_ToolBatchWorker',
+    '_LayaVerdictWorker',
 ]
 
 
@@ -317,3 +319,92 @@ class _ModelRefreshWorker(QThread):
         except Exception:
             models = []
         self.finished_models.emit(list(models))
+
+
+# ---------------------------------------------------------------------------
+# Agent toolset batch (the model's actions, executed deterministically)
+# ---------------------------------------------------------------------------
+
+class _ToolBatchWorker(QThread):
+    """Run ONE round of agent tool calls off the UI thread.
+
+    The toolset (``agent_tools``) is filesystem and process work - a
+    ``terminal`` command or a ``run_node`` pass must never freeze the studio -
+    so a batch lives in a thread.  Every result is emitted the moment it lands
+    (the chat shows the tool traffic live) and collected for the model's next
+    turn.  A tool that raises is a FACT, not a crash: its message becomes the
+    result the model reasons about.
+    """
+
+    action_done = pyqtSignal(object)     # {'name','ok','text','arguments'}
+    finished_batch = pyqtSignal(object)  # the same dicts, in order
+
+    def __init__(self, actions, ctx, stop_ref=None):
+        super().__init__()
+        self._actions = list(actions or [])
+        self._ctx = ctx or {}
+        self._stop_ref = stop_ref
+
+    def _stopped(self):
+        try:
+            return bool(self._stop_ref and self._stop_ref.get('flag'))
+        except Exception:
+            return False
+
+    def run(self):
+        from player.code_agent_ops import agent_tools
+        results = []
+        for action in self._actions:
+            name = str(action.get('name') or '?')
+            arguments = action.get('arguments') or {}
+            if self._stopped():
+                results.append({'name': name, 'ok': False,
+                                'text': '(stopped by user)',
+                                'arguments': arguments})
+                break
+            try:
+                output = agent_tools.execute(name, arguments, self._ctx)
+                ok = True
+            except agent_tools.ToolError as exc:
+                output, ok = 'ERROR: %s' % exc, False
+            except Exception as exc:      # never lose the batch to a bug
+                logger.exception('agent tool %s failed', name)
+                output, ok = 'ERROR: %s: %s' % (type(exc).__name__, exc), False
+            text = str(output)
+            if len(text) > agent_tools.RESULT_CLIP:
+                text = (text[:agent_tools.RESULT_CLIP]
+                        + '\n[result clipped at %d chars]'
+                        % agent_tools.RESULT_CLIP)
+            item = {'name': name, 'ok': ok, 'text': text,
+                    'arguments': arguments}
+            self.action_done.emit(item)
+            results.append(item)
+        self.finished_batch.emit(results)
+
+
+# ---------------------------------------------------------------------------
+# Laya runtime verdict (one encoder pass, off the UI thread)
+# ---------------------------------------------------------------------------
+
+class _LayaVerdictWorker(QThread):
+    """One Laya verdict on a worker thread (the daemon may cold-start).
+
+    *job* is any callable returning the verdict.  Laya answers a typed
+    question in ONE encoder pass - no prose to parse and no model call - and
+    returns ``None`` when the engine is unavailable, so the caller keeps its
+    own rule instead of degrading silently.
+    """
+
+    finished_verdict = pyqtSignal(object)
+
+    def __init__(self, job):
+        super().__init__()
+        self._job = job
+
+    def run(self):
+        verdict = None
+        try:
+            verdict = self._job()
+        except Exception as exc:              # a verdict is never fatal
+            logger.warning('laya verdict failed: %s', exc)
+        self.finished_verdict.emit(verdict)

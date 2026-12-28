@@ -1,7 +1,14 @@
 <#
 setup_llama_engine.ps1 — host-side llama.cpp engine provisioner.
 
-Runs ON THE TARGET MACHINE (install wizard / first run) — never at build time.
+NOT part of the shipped installer any more: the MSI bundles the fork engine
+(LoOper/AI/bin -> _internal/bin), so an install never builds or downloads an
+engine.  This script is kept for manual/dev rebuilds; its upstream-prebuilt
+fallback produced a llama.cpp 0.9.0-dev build whose llama-mtmd-cli exits 1 with
+an empty error on LocateAnything-3B (grounding path dead), and Test-EngineAt
+only checked llama-server --version, so that break was silent.
+
+Runs ON THE TARGET MACHINE — never at build time.
 It DETECTS the host, ensures the C++ toolchain (CMake + VS Build Tools) when a
 local build is required, compiles the vendored llama.cpp fork FOR THIS HOST,
 and stages the engine beside the app.  Nothing ISA-specific is baked at build
@@ -99,14 +106,45 @@ function Build-FromSource([string]$src, [string]$dest) {
     if (-not (Ensure-Toolchain)) { Warn "C++ toolchain unavailable - cannot build locally"; return $false }
     $build = Join-Path $src "build-local"
     $backend = ""
-    if ($env:VULKAN_SDK) { Log "Vulkan SDK detected - enabling the Vulkan backend"; $backend = "-DGGML_VULKAN=ON" }
+    $cudaToolkit = ""
+    if ($env:CUDA_PATH) { $cudaToolkit = $env:CUDA_PATH }
+    elseif ($env:CUDAToolkit_ROOT) { $cudaToolkit = $env:CUDAToolkit_ROOT }
+    elseif (Test-Path "D:\cuda-toolkit") { $cudaToolkit = "D:\cuda-toolkit" }
+    elseif (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4") { $cudaToolkit = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4" }
+    if ($cudaToolkit) {
+        Log "CUDA toolkit detected ($cudaToolkit) - enabling the CUDA backend"
+        $backend = "-DGGML_CUDA=ON"
+    } elseif ($env:VULKAN_SDK) {
+        Log "Vulkan SDK detected - enabling the Vulkan backend"
+        $backend = "-DGGML_VULKAN=ON"
+    }
     $arch = ""
     if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { $arch = "-A arm64" }
 
+    $cmakeArgs = @(
+        "-S", $src, "-B", $build,
+        "-DCMAKE_BUILD_TYPE=Release",
+        $backend,
+        "-DGGML_NATIVE=OFF",
+        "-DGGML_CPU_ALL_VARIANTS=ON",
+        "-DGGML_BACKEND_DL=ON",
+        $arch,
+        "-DLLAMA_CURL=OFF",
+        "-DLLAMA_BUILD_TESTS=OFF"
+    )
+    if ($cudaToolkit) {
+        $cmakeArgs += @(
+            "-DCMAKE_CUDA_COMPILER=$cudaToolkit\bin\nvcc.exe",
+            "-DCUDAToolkit_ROOT=$cudaToolkit",
+            "-DCMAKE_VS_PLATFORM_TOOLSET_CUDA=12",
+            "-DCMAKE_VS_PLATFORM_TOOLSET_CUDA_CUSTOM_DIR=$cudaToolkit",
+            "-DCMAKE_GENERATOR_TOOLSET=cuda=$cudaToolkit",
+            "-DCMAKE_CUDA_ARCHITECTURES=86-real"
+        )
+    }
+
     Log "Configuring llama.cpp for this host..."
-    & cmake -S $src -B $build -DCMAKE_BUILD_TYPE=Release $backend `
-        "-DGGML_NATIVE=OFF" "-DGGML_CPU_ALL_VARIANTS=ON" $arch `
-        -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+    & cmake @cmakeArgs
     if ($LASTEXITCODE -ne 0) { Warn "cmake configure failed"; return $false }
 
     Log "Building the engine (this can take several minutes)..."

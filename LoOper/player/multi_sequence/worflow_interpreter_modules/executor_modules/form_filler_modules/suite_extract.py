@@ -114,19 +114,20 @@ def test_extract_includes_choice_options_in_prompt():
     assert "EXACTLY ONE" in seen["system"]
 
 
-def test_missing_evidence_asks_the_model_for_the_controls_own_none_answer():
-    """With NO evidence the MODEL reads the control (its own options ride in the
-    prompt) and returns the answer that means none / no.  The harness no longer
-    classifies the question from an English verb list."""
+def test_missing_evidence_never_reaches_the_model():
+    """With NO evidence the model is not asked at all: it used to be, and it
+    answered from nothing - live, an empty evidence block turned 'Are you
+    legally authorised to work in Argentina' into 'No'.  The harness writes the
+    last-resort N/A instead (or leaves the field alone with that policy off)."""
     h = _Harness()
     _wire(h, fields=[{"id": "q1", "label": "Have you worked before?",
                       "kind": "text"}], evidence="", llm_value="No",
-          reads=["No"])
+          reads=["N/A"])
     h._execute_form_filling_node(_node(), None)
     summary = json.loads(h.get_variable("node_ff1_output"))
-    assert summary["filled"] == 1
-    assert h.writes == [("q1", "No")]
-    assert h.llm_calls          # the model IS asked - no verb list decides this
+    assert h.llm_calls == [], "nothing retrieved, so nothing is generated"
+    assert summary["answered_na"] == 1
+    assert h.writes == [("q1", "N/A")]
 
 
 def test_answer_no_disabled_answers_na_not_no():
@@ -417,6 +418,71 @@ def test_an_option_the_material_holds_verbatim_is_the_answer(monkeypatch):
     from . import extract as _ex
     assert _ex._ff_option_literal("- [x] Yes, remote work is available",
                                   ["Yes", "No"]) == ""
+
+
+def test_a_down_engine_falls_through_the_decision_rail_not_crashes(monkeypatch):
+    """decide_choice REQUIRES the engine: it retries and then raises
+    LayaUnavailable.  Every other laya site in this node degrades instead of
+    aborting the pass, and the rail order documents the off-engine fallback -
+    so a fault there falls through to the verbatim/string rails instead of
+    killing the whole form pass on one field."""
+    import AI.laya_hooks as hooks
+    from AI.laya_hooks import LayaUnavailable
+    h = _Harness()
+    cfg = h._ff_cfg({"instruction": "fill"})
+    h._ff_last_action = "correct"   # a CRAG verdict licenses the decision rail
+    monkeypatch.setattr(hooks, "option_scores", lambda *a, **k: [])
+    reached = []
+    def _boom(*a, **k):
+        reached.append(1)
+        raise LayaUnavailable("engine down")
+    monkeypatch.setattr(hooks, "decide_choice", _boom)
+    h._ff_llm_call = lambda *a, **k: "Spain"
+    got = h._ff_extract("Country", "ev", cfg, None,
+                        options=["Ireland", "Spain"], kind="select")
+    assert reached, "the decision rail was reached (verdict + evidence)"
+    assert got == "Spain"           # the off-engine rails still decided
+
+
+def test_the_verbatim_backstop_covers_a_select_the_engine_cannot_score(monkeypatch):
+    """Rail 0's live case - a bare address the encoder scores below its
+    threshold - must still resolve when the engine pass makes NO pick (down,
+    killed, or every score None) and the model's own reply is off-list: the
+    material holds the option character-for-character, and that is the
+    strongest possible evidence."""
+    import AI.laya_hooks as hooks
+    h = _Harness()
+    cfg = h._ff_cfg({"instruction": "fill"})
+    email = "benitezrodrigo169@gmail.com"
+    monkeypatch.setattr(hooks, "option_scores",
+                        lambda *a, **k: [(email, None)])   # engine down
+    h._ff_llm_call = lambda *a, **k: "the address is on the CV"
+    evidence = ("- [header] contact: " + email + "\n- [summary] Applied AI/ML")
+    got = h._ff_extract("Email address*", evidence, cfg, None,
+                        options=[email], kind="select")
+    assert got == email
+
+
+def test_the_band_backstop_reads_the_material_number_not_the_pack_header(monkeypatch):
+    """The CRAG pack's header carries its own score ('top score 0.82').  The
+    band backstop must read the MATERIAL's number - 'about 3 years' is 3, which
+    the '2-5 years' interval holds - not the header's 0.82, which the
+    'Less than 1 year' interval holds.  Live Dec 21: the header's score won, and
+    a banded select resolved to the WRONG interval ('Less than 1 year' written
+    for 'about 3 years').  A choice needs the closer mapping, not a verbatim
+    match - and the closer mapping is only as good as the number it reads."""
+    import AI.laya_hooks as hooks
+    h = _Harness()
+    cfg = h._ff_cfg({"instruction": "fill"})
+    monkeypatch.setattr(hooks, "option_scores", lambda *a, **k: [])  # no pick
+    h._ff_llm_call = lambda *a, **k: "the duration is on the intake form"
+    evidence = ("[Retrieved knowledge - CRAG verdict: correct (top score 0.82). "
+                "Each line is a VERBATIM source segment.]\n"
+                "- [History] Duration of symptoms: about 3 years")
+    got = h._ff_extract("Duration of symptoms", evidence, cfg, None,
+                        options=["Less than 1 year", "1-2 years", "2-5 years",
+                                 "More than 5 years"], kind="select")
+    assert got == "2-5 years"
 
 
 def test_a_choice_keeps_the_whole_reply_not_just_the_first_line(monkeypatch):

@@ -412,6 +412,7 @@ class ChainImportOperationsMixin:
                         # Set conditional configuration using set_property method
                         cond_node.set_property('condition_type', cond_config.get('condition_type', 'presence'))
                         cond_node.set_property('image_path', cond_config.get('image_path', ''))
+                        cond_node.set_property('image_caption', cond_config.get('image_caption', ''))
                         cond_node.set_property('threshold', str(cond_config.get('threshold', 0.8)))
                         cond_node.set_property('wait_time', str(cond_config.get('wait_time', 5)))
                         cond_node.set_property('max_loops', str(cond_config.get('max_loops', 10)))

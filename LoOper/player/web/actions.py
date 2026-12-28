@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import re
 import time
 
@@ -23,6 +24,7 @@ and the JS path is only the fallback.
 
 from typing import Any, Optional
 
+from . import human_pointer
 from .events import Event, Locator, is_volatile_id
 
 # Selenium imports are guarded so the package still imports when the web
@@ -1308,6 +1310,209 @@ JS_DOM_POINTER = JS_DEEP_SEARCH + """return (function (selectors, button, mode, 
   return true;
 })(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5],
    arguments[6]);
+"""
+
+# Content-free positional fallback: the element that SITS WHERE the recorded
+# one sat.  A sequence that depends on identity ("Not now", "Submit",
+# button#ember330) dies the moment the copy or the generated id changes - the
+# same modal is re-rendered with different text on every form.  This script
+# ignores identity completely: it lists the rendered, on-screen elements of the
+# recorded TAG with their live viewport boxes, and the caller picks the one
+# covering the recorded box.  It is a last resort (every identity rung runs
+# first) and only fires on an unambiguous box match, so a page that genuinely
+# moved fails loudly instead of clicking a stranger.
+JS_GEOM_CANDIDATES = JS_DEEP_SEARCH + """return (function (tag) {
+  var want = String(tag || '').toLowerCase();
+  var out = [];
+  var vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+  function rendered(el) {
+    try {
+      if (typeof el.checkVisibility === 'function' &&
+          !el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}))
+        return false;
+    } catch (e) {}
+    var n = el, g = 0;
+    while (n && n.nodeType === 1 && g++ < 60) {
+      if (n.hidden === true) return false;
+      try {
+        if (n.getAttribute && n.getAttribute('aria-hidden') === 'true') return false;
+        if (n.hasAttribute && n.hasAttribute('inert')) return false;
+      } catch (e) {}
+      n = n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
+    }
+    return true;
+  }
+  function collect(root, depth) {
+    if (!root || depth > 12 || !root.querySelectorAll) return;
+    var nodes = [];
+    try { nodes = root.querySelectorAll(want || '*'); } catch (e) { nodes = []; }
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (want && (el.tagName || '').toLowerCase() !== want) continue;
+      if (!rendered(el)) continue;
+      var r = null;
+      try { r = el.getBoundingClientRect(); } catch (e) { continue; }
+      if (!r || r.width <= 0 || r.height <= 0) continue;
+      if (r.left >= vw || r.top >= vh || r.right <= 0 || r.bottom <= 0) continue;
+      var gid = 'lg' + (out.length + 1);
+      try { el.setAttribute('data-looper-gid', gid); } catch (e) { continue; }
+      out.push({
+        gid: gid, tag: (el.tagName || '').toLowerCase(),
+        x: r.left, y: r.top, w: r.width, h: r.height,
+        text: String(el.innerText || el.textContent || '')
+          .replace(/\\s+/g, ' ').trim().slice(0, 80)
+      });
+    }
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length; j++) {
+      var h = all[j];
+      if (h.shadowRoot) collect(h.shadowRoot, depth + 1);
+      else if (h.contentDocument) collect(h.contentDocument, depth + 1);
+    }
+  }
+  collect(__wvpRootDoc(), 0);
+  return out;
+})(arguments[0]);
+"""
+
+# Template identity: the FAILING parts of an identity are dropped, the stable
+# ones kept.  A row of an inbox list is the same KIND of element on every
+# render even though every row's text differs, and a popup's copy is rewritten
+# per form - but its tag, role, class set and its ordinal among siblings are
+# stable.  This script reports exactly those stable parts for every rendered
+# element of the recorded tag, so the caller can match the KIND and pick the
+# recorded ordinal.  Text is reported for tie-breaking only.
+JS_TEMPLATE_CANDIDATES = JS_DEEP_SEARCH + """return (function (tag) {
+  var want = String(tag || '').toLowerCase();
+  var out = [];
+  var vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+  function rendered(el) {
+    try {
+      if (typeof el.checkVisibility === 'function' &&
+          !el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}))
+        return false;
+    } catch (e) {}
+    var n = el, g = 0;
+    while (n && n.nodeType === 1 && g++ < 60) {
+      if (n.hidden === true) return false;
+      try {
+        if (n.getAttribute && n.getAttribute('aria-hidden') === 'true') return false;
+        if (n.hasAttribute && n.hasAttribute('inert')) return false;
+      } catch (e) {}
+      n = n.parentElement || (n.getRootNode && n.getRootNode().host) || null;
+    }
+    return true;
+  }
+  // Ordinal among same-tag siblings with the SAME class list - identical to
+  // the ordinal the recorder stored (locator.index), so a list row keeps its
+  // place when the text above it changes.
+  function kindIndex(el) {
+    var p = el.parentElement;
+    if (!p) return null;
+    var cls = Array.prototype.slice.call(el.classList).sort().join('.');
+    var t = el.tagName.toLowerCase(), n = 0;
+    var sib = Array.prototype.slice.call(p.children);
+    for (var i = 0; i < sib.length; i++) {
+      var s = sib[i];
+      if (!s || s.nodeType !== 1 || s.tagName.toLowerCase() !== t) continue;
+      if (Array.prototype.slice.call(s.classList).sort().join('.') !== cls) continue;
+      if (s === el) return n;
+      n++;
+    }
+    return null;
+  }
+  function attrsOf(el) {
+    var o = {};
+    var dl = el.attributes || [];
+    for (var k = 0; k < dl.length; k++) {
+      var n = dl[k].name;
+      if (n.indexOf('data-') === 0 || n === 'name' || n === 'aria-label' ||
+          n === 'type' || n === 'href' || n === 'placeholder') {
+        o[n] = dl[k].value;
+      }
+    }
+    return o;
+  }
+  function collect(root, depth) {
+    if (!root || depth > 12 || !root.querySelectorAll) return;
+    var nodes = [];
+    try { nodes = root.querySelectorAll(want || '*'); } catch (e) { nodes = []; }
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (want && (el.tagName || '').toLowerCase() !== want) continue;
+      if (!rendered(el)) continue;
+      var r = null;
+      try { r = el.getBoundingClientRect(); } catch (e) { continue; }
+      if (!r || r.width <= 0 || r.height <= 0) continue;
+      if (r.left >= vw || r.top >= vh || r.right <= 0 || r.bottom <= 0) continue;
+      var gid = 'lt' + (out.length + 1);
+      try { el.setAttribute('data-looper-gid', gid); } catch (e) { continue; }
+      out.push({
+        gid: gid, tag: (el.tagName || '').toLowerCase(),
+        role: el.getAttribute('role'),
+        classes: Array.prototype.slice.call(el.classList),
+        attrs: attrsOf(el), index: kindIndex(el),
+        x: r.left, y: r.top, w: r.width, h: r.height,
+        text: String(el.innerText || el.textContent || '')
+          .replace(/\\s+/g, ' ').trim().slice(0, 80)
+      });
+    }
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length; j++) {
+      var h = all[j];
+      if (h.shadowRoot) collect(h.shadowRoot, depth + 1);
+      else if (h.contentDocument) collect(h.contentDocument, depth + 1);
+    }
+  }
+  collect(__wvpRootDoc(), 0);
+  return out;
+})(arguments[0]);
+"""
+
+# Dispatch a pointer action on the element stamped by JS_GEOM_CANDIDATES.  The
+# element is never serialized across the boundary (WebDriver returns None for
+# elements inside shadow roots), so lookup + focus + dispatch happen in-page.
+JS_GEOM_DISPATCH = JS_DEEP_SEARCH + """return (function (gid, button, mode, mods) {
+  var el = null;
+  (function collect(root, depth) {
+    if (el || !root || depth > 12 || !root.querySelectorAll) return;
+    try { el = root.querySelector('[data-looper-gid="' + gid + '"]'); } catch (e) { el = null; }
+    if (el) return;
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length && !el; j++) {
+      var h = all[j];
+      if (h.shadowRoot) collect(h.shadowRoot, depth + 1);
+      else if (h.contentDocument) collect(h.contentDocument, depth + 1);
+    }
+  })(__wvpRootDoc(), 0);
+  if (!el) return false;
+  if (mode !== 'hover') { try { el.focus({preventScroll: true}); } catch (e) {} }
+  var b = typeof button === 'string' && button !== '' ? parseInt(button, 10) : 0;
+  var init = {bubbles: true, cancelable: true, composed: true, view: window,
+              button: b, buttons: b === 2 ? 2 : 1};
+  var m = mods || [];
+  if (m.indexOf('Ctrl') >= 0) init.ctrlKey = true;
+  if (m.indexOf('Shift') >= 0) init.shiftKey = true;
+  if (m.indexOf('Alt') >= 0) init.altKey = true;
+  if (m.indexOf('Meta') >= 0) init.metaKey = true;
+  var types;
+  if (mode === 'hover') {
+    types = ['pointerover', 'mouseover', 'pointerenter', 'mouseenter'];
+  } else if (mode === 'contextmenu') {
+    types = ['pointerdown', 'mousedown', 'contextmenu', 'pointerup', 'mouseup'];
+  } else if (mode === 'dblclick') {
+    types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click',
+             'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick'];
+  } else {
+    types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
+  }
+  for (var k = 0; k < types.length; k++) {
+    var ctor = types[k].indexOf('pointer') === 0 ? PointerEvent : MouseEvent;
+    try { el.dispatchEvent(new ctor(types[k], init)); } catch (err) {}
+  }
+  try { el.removeAttribute('data-looper-gid'); } catch (e) {}
+  return true;
+})(arguments[0], arguments[1], arguments[2], arguments[3]);
 """
 
 # Repeating-element cursor, evaluated IN the page.  Enumerates the matches of
@@ -4041,10 +4246,12 @@ JS_DEEP_GEOMETRY = JS_DEEP_SEARCH + """return (function (selectors, index, text,
 
 
 def _geometry_reply(geometry: Any) -> Optional[dict[str, Any]]:
-    """``{"rect", "point"}`` from a geometry reply, or None when unusable.
+    """``{"rect", "point", "dpr"}`` from a geometry reply, or None.
 
     ``rect`` is the CSS-px viewport box (in-page overlay units); ``point`` is
-    the element's center in PHYSICAL screen pixels - the OS pointer's units.
+    the element's center in PHYSICAL screen pixels - the OS pointer's units -
+    and ``dpr`` is the scale between the two, so a caller can convert ANY point
+    of the viewport (the jittered aim, not just the centre) into pointer units.
     """
     try:
         left, top, width, height, origin_x, origin_y, dpr = (
@@ -4058,6 +4265,7 @@ def _geometry_reply(geometry: Any) -> Optional[dict[str, Any]]:
         "rect": [left, top, width, height],
         "point": ((origin_x + left + width / 2.0) * dpr,
                   (origin_y + top + height / 2.0) * dpr),
+        "dpr": dpr,
     }
 
 
@@ -4180,6 +4388,303 @@ def deep_element_text(driver, event: Event) -> Optional[str]:
 _DOM_DISPATCH_WAIT_S = 2.5
 _DOM_DISPATCH_POLL_S = 0.25
 
+# ── Content-free positional fallback (JS_GEOM_CANDIDATES / JS_GEOM_DISPATCH) ──
+# A box match must be strong AND unambiguous before it is clicked: an
+# unattended run that clicks the nearest lookalike is worse than one that stops
+# and says why.  IoU against the predicted box, plus a dominance margin over
+# the runner-up.
+_GEOM_MIN_IOU = 0.35
+_GEOM_DOMINANCE = 1.5
+_GEOM_DOMINANCE_BYPASS = 0.85
+
+
+def _rect_iou(a, b) -> float:
+    """Intersection-over-union of two (x, y, w, h) boxes; 0.0 when disjoint."""
+    try:
+        ax, ay, aw, ah = (float(v) for v in a)
+        bx, by, bw, bh = (float(v) for v in b)
+    except (TypeError, ValueError):
+        return 0.0
+    if aw <= 0 or ah <= 0 or bw <= 0 or bh <= 0:
+        return 0.0
+    ix = max(0.0, min(ax + aw, bx + bw) - max(ax, bx))
+    iy = max(0.0, min(ay + ah, by + bh) - max(ay, by))
+    inter = ix * iy
+    if inter <= 0:
+        return 0.0
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+
+def predict_geometry_rect(recorded_viewport, now_w, now_h):
+    """Scale a recorded viewport box into the CURRENT viewport.
+
+    The record carries its own vw/vh, so window-size and zoom drift are removed
+    before any comparison.  Without them the box is used as-is (same-size
+    replay).  Returns None when the record has no usable box.
+    """
+    vp = dict(recorded_viewport or {})
+    try:
+        x = float(vp.get("x") or 0.0)
+        y = float(vp.get("y") or 0.0)
+        w = float(vp.get("w") or 0.0)
+        h = float(vp.get("h") or 0.0)
+        vw = float(vp.get("vw") or 0.0)
+        vh = float(vp.get("vh") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    sx = (float(now_w) / vw) if (vw > 0 and now_w) else 1.0
+    sy = (float(now_h) / vh) if (vh > 0 and now_h) else 1.0
+    return (x * sx, y * sy, w * sx, h * sy)
+
+
+def pick_geometry_candidate(predicted, candidates):
+    """Choose the ONE candidate occupying the predicted box.
+
+    Returns ``(candidate, score)``, or ``(None, best_score)`` when the page is
+    ambiguous or the best match is too weak - the caller must then fail the
+    action instead of clicking a stranger.
+    """
+    if not predicted or not candidates:
+        return None, 0.0
+    scored = []
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        box = (cand.get("x"), cand.get("y"), cand.get("w"), cand.get("h"))
+        score = _rect_iou(predicted, box)
+        if score > 0:
+            scored.append((score, cand))
+    if not scored:
+        return None, 0.0
+    scored.sort(key=lambda item: item[0], reverse=True)
+    best_score, best = scored[0]
+    runner_up = scored[1][0] if len(scored) > 1 else 0.0
+    if best_score < _GEOM_MIN_IOU:
+        return None, best_score
+    if (best_score < _GEOM_DOMINANCE_BYPASS
+            and runner_up > 0
+            and best_score < runner_up * _GEOM_DOMINANCE):
+        return None, best_score
+    return best, best_score
+
+
+def _geometry_click(driver, event, button, mode="click"):
+    """Click the element that SITS WHERE the recorded one sat.
+
+    The last rung of the pointer ladder, and the only one that ignores
+    identity: text, ids and classes are never compared.  The recorded viewport
+    box is scaled to the live viewport and the same-TAG element covering it is
+    the target.  Returns the chosen candidate, or None (never a wrong click).
+    """
+    loc = getattr(event, "locator", None)
+    if loc is None or not getattr(loc, "viewport", None):
+        return None
+    if not getattr(loc, "tag", None):
+        # An all-elements census is too expensive to run as a fallback.
+        return None
+    try:
+        size = driver.execute_script(
+            "return [window.innerWidth || 0, window.innerHeight || 0];") or [0, 0]
+    except Exception:
+        return None
+    predicted = predict_geometry_rect(loc.viewport, size[0], size[1])
+    if not predicted:
+        return None
+    try:
+        candidates = driver.execute_script(
+            JS_GEOM_CANDIDATES, getattr(loc, "tag", None) or "") or []
+    except Exception:
+        return None
+    cand, score = pick_geometry_candidate(predicted, candidates)
+    if not cand:
+        logger.info(
+            "[GEOMETRY] no unambiguous element at the recorded position "
+            "(predicted=%s, best IoU=%.2f, candidates=%d) - not clicking",
+            tuple(round(float(v), 1) for v in predicted), score, len(candidates))
+        _clear_geometry_stamps(driver)
+        return None
+    try:
+        ok = bool(driver.execute_script(
+            JS_GEOM_DISPATCH, cand.get("gid"), str(button or "0"), mode,
+            list(getattr(event, "modifiers", None) or [])))
+    except Exception:
+        ok = False
+    _clear_geometry_stamps(driver)
+    if not ok:
+        logger.warning(
+            "[GEOMETRY] stamped element %s vanished before dispatch",
+            cand.get("gid"))
+        return None
+    logger.info(
+        "[GEOMETRY] %s by POSITION, identity ignored: <%s> \"%s\" "
+        "(IoU=%.2f, recorded text \"%s\")",
+        mode, cand.get("tag"), cand.get("text"), score,
+        str(getattr(loc, "text", None) or "")[:40])
+    return cand
+
+
+def _clear_geometry_stamps(driver):
+    """Drop leftover ``data-looper-gid`` markers (best effort, never raises)."""
+    try:
+        driver.execute_script(
+            "document.querySelectorAll('[data-looper-gid]').forEach("
+            "function(el){el.removeAttribute('data-looper-gid')});")
+    except Exception:
+        pass
+
+
+# ── Template identity: keep the stable parts, drop the volatile ones ──────────
+# A list row / popup button is re-rendered with different TEXT every time, but
+# its tag, role, class set and ordinal among siblings stay the same.  Matching
+# on those is what makes a sequence generic without clicking a stranger: the
+# volatile parts (text, generated ids) are never required, the stable parts are.
+_TEMPLATE_CLASS_MATCH = 0.6   # share of recorded classes that must survive
+_TEMPLATE_TIE = 0.05          # two kinds this close = ambiguous, refuse
+_TEMPLATE_TEXT_BONUS = 0.15   # still-matching copy breaks ties, never gates
+
+
+def _class_overlap(recorded, candidate):
+    """Share of the recorded classes present on the candidate (0..1).
+
+    Extra classes are tolerated: a re-render usually ADDS a state class.  The
+    recorded set is the identity, so a candidate missing most of it is a
+    different kind of element.
+    """
+    rec = [str(c) for c in (recorded or []) if c]
+    if not rec:
+        return 1.0
+    cand = {str(c) for c in (candidate or []) if c}
+    return sum(1 for c in rec if c in cand) / float(len(rec))
+
+
+def _attr_agreement(loc, cand_attrs):
+    """Share of recorded stable attributes that still agree on the candidate.
+
+    Generated ids are excluded on purpose (``is_volatile_id``): they name the
+    recording's render instance, so requiring them would only fail.
+    """
+    want = {}
+    for key, value in (getattr(loc, "data_attrs", None) or {}).items():
+        if value:
+            want[str(key)] = str(value)
+    for key, value in (("name", getattr(loc, "name", None)),
+                       ("aria-label", getattr(loc, "aria_label", None)),
+                       ("placeholder", getattr(loc, "placeholder", None)),
+                       ("type", getattr(loc, "input_type", None))):
+        if value:
+            want[key] = str(value)
+    if not want:
+        return 1.0
+    have = {str(k): str(v) for k, v in (cand_attrs or {}).items()}
+    return sum(1 for k, v in want.items() if have.get(k) == v) / float(len(want))
+
+
+def score_template_candidate(loc, cand):
+    """Score one candidate as "the same KIND of element" (0..1), or None.
+
+    Gates (a mismatch means a different control, not a renamed one): tag, role
+    when recorded, the recorded ordinal among same-tag+class siblings, and at
+    least ``_TEMPLATE_CLASS_MATCH`` of the recorded classes.  Text is a bonus
+    only - a re-rendered popup keeps its button, not its copy.
+    """
+    if not isinstance(cand, dict):
+        return None
+    want_tag = str(getattr(loc, "tag", None) or "").lower()
+    if want_tag and str(cand.get("tag") or "").lower() != want_tag:
+        return None
+    want_role = str(getattr(loc, "role", None) or "").strip().lower()
+    if want_role and str(cand.get("role") or "").strip().lower() != want_role:
+        return None
+    want_index = getattr(loc, "index", None)
+    if want_index is not None:
+        try:
+            if int(cand.get("index")) != int(want_index):
+                return None
+        except (TypeError, ValueError):
+            return None
+    overlap = _class_overlap(getattr(loc, "classes", None), cand.get("classes"))
+    if overlap < _TEMPLATE_CLASS_MATCH:
+        return None
+    score = 0.6 * overlap + 0.4 * _attr_agreement(loc, cand.get("attrs"))
+    needle = str(getattr(loc, "text", None) or "").strip()
+    if needle and needle in str(cand.get("text") or ""):
+        score += _TEMPLATE_TEXT_BONUS
+    return score
+
+
+def pick_template_candidate(loc, candidates):
+    """Pick the best "same kind" candidate, refusing any tie.
+
+    Returns ``(candidate, score)`` or ``(None, best_score)``.  Ties are the
+    ambiguous case (two identical rows, no ordinal): the caller must fail
+    rather than guess, because a wrong row in an unattended run is silent.
+    """
+    scored = []
+    for cand in candidates or []:
+        score = score_template_candidate(loc, cand)
+        if score is not None:
+            scored.append((score, cand))
+    if not scored:
+        return None, 0.0
+    scored.sort(key=lambda item: item[0], reverse=True)
+    best_score, best = scored[0]
+    if len(scored) > 1 and (best_score - scored[1][0]) < _TEMPLATE_TIE:
+        return None, best_score
+    return best, best_score
+
+
+def _template_click(driver, event, button, mode="click"):
+    """Click "the same kind of element" as recorded, content ignored.
+
+    Sits between full-identity resolution and the geometric fallback: every
+    volatile part of the identity (text, generated id) is dropped, every
+    stable part (tag, role, class set, ordinal) must agree.  Returns the chosen
+    candidate, or None when the page offers no unambiguous match.
+    """
+    loc = getattr(event, "locator", None)
+    if loc is None or not getattr(loc, "tag", None):
+        return None
+    # No stable half to match on (a bare tag would enumerate every node on the
+    # page and match nothing): leave it to the positional rung.
+    if not (getattr(loc, "classes", None) or getattr(loc, "role", None)
+            or getattr(loc, "data_attrs", None)):
+        return None
+    try:
+        candidates = driver.execute_script(JS_TEMPLATE_CANDIDATES, loc.tag) or []
+    except Exception:
+        return None
+    cand, score = pick_template_candidate(loc, candidates)
+    if not cand:
+        logger.info(
+            "[TEMPLATE] no unambiguous match for <%s> (score=%.2f, "
+            "candidates=%d) - not clicking",
+            loc.tag, score, len(candidates))
+        _clear_geometry_stamps(driver)
+        return None
+    try:
+        ok = bool(driver.execute_script(
+            JS_GEOM_DISPATCH, cand.get("gid"), str(button or "0"), mode,
+            list(getattr(event, "modifiers", None) or [])))
+    except Exception:
+        ok = False
+    _clear_geometry_stamps(driver)
+    if not ok:
+        logger.warning(
+            "[TEMPLATE] stamped element %s vanished before dispatch",
+            cand.get("gid"))
+        return None
+    logger.info(
+        "[TEMPLATE] %s by KIND, volatile identity dropped: <%s%s> \"%s\" "
+        "(score=%.2f, ordinal=%s, recorded text \"%s\")",
+        mode, cand.get("tag"),
+        (" ." + ".".join(cand.get("classes") or [])) if cand.get("classes") else "",
+        cand.get("text"), score, cand.get("index"),
+        str(getattr(loc, "text", None) or "")[:40])
+    return cand
+
 
 def _dispatch_dom_pointer(driver, event: Event, config, button: str, mode: str,
                           timeout: float = _DOM_DISPATCH_WAIT_S) -> bool:
@@ -4221,14 +4726,46 @@ def _dispatch_dom_pointer(driver, event: Event, config, button: str, mode: str,
         time.sleep(_DOM_DISPATCH_POLL_S)
 
 
+def _click_offsets(driver, element) -> tuple[int, int]:
+    """A small random offset from the element's centre for a trusted click.
+
+    Landing on the EXACT same pixel every run is a bot tell, and desktop clicks
+    are jittered for that reason (``action_handlers`` CLICK_JITTER_MIN/MAX).
+    The offset stays well inside the element (a 12 px icon would be missed), and
+    always 0 for a target too small to spare a few pixels.
+    """
+    try:
+        size = element.size or {}
+        width = float(size.get("width") or 0)
+        height = float(size.get("height") or 0)
+    except Exception:
+        return 0, 0
+    if min(width, height) < human_pointer.JITTER_MIN_SIZE:
+        return 0, 0
+    limit = min(human_pointer.JITTER_MAX_PX,
+                max(human_pointer.JITTER_MIN_PX,
+                    human_pointer.JITTER_RATIO * min(width, height) / 2.0))
+    return (int(round(random.uniform(-limit, limit))),
+            int(round(random.uniform(-limit, limit))))
+
+
 def _click_with_modifiers(driver, element, modifiers, kind: str = "click") -> None:
     """Native click/dblclick/contextmenu on *element*, holding any recorded
-    modifiers (Ctrl+click / Shift+click multi-select macros)."""
+    modifiers (Ctrl+click / Shift+click multi-select macros).
+
+    The click point is jittered INSIDE the element (see ``_click_offsets``):
+    element-based, so scroll / frame / ladder semantics stay exactly as they
+    were, while the down/up stop landing on one fixed pixel.
+    """
     chain = ActionChains(driver)
     mods = [MOD_KEYS[m] for m in (modifiers or []) if m in MOD_KEYS]
     for mod in mods:
         chain = chain.key_down(mod)
-    chain = chain.move_to_element(element)
+    dx, dy = _click_offsets(driver, element)
+    if (dx, dy) != (0, 0):
+        chain = chain.move_to_element_with_offset(element, dx, dy)
+    else:
+        chain = chain.move_to_element(element)
     if kind == "dblclick":
         chain = chain.double_click()
     elif kind == "contextmenu":

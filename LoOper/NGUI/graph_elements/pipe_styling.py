@@ -35,7 +35,9 @@ _DASHED = PipeEnum.DRAW_TYPE_DASHED.value
 
 _CONTEXT_PORTS = {"ctx_in", "ctx_out", "context", "prompt"}
 _ORCH_PORTS = {"tools", "brains", "chains"}
-_EXEC_OUTPUTS = {"output", "true", "false"}
+#: Web-sequence exhaustion is an EXECUTION branch port (taken once no
+#: repeating element is left), so the order walk must follow it.
+_EXEC_OUTPUTS = {"output", "true", "false", "entity_exhausted"}
 
 
 def _pname(port):
@@ -87,6 +89,8 @@ def classify_pipe(pipe, order=None):
         return ORANGE, _SOLID
     if out_name == "true":
         return GREEN, _DASHED
+    if out_name == "entity_exhausted":
+        return GREEN, _DASHED  # branch, like a conditional's true leg
     if out_name == "false":
         return RED, _DASHED
     if out_name == "error":

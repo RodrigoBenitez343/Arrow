@@ -16,6 +16,7 @@ from AI.model_downloads import (
     _resolve_models_dir,
     _download_asset,
 )
+from AI import model_downloads as _md
 
 
 @pytest.fixture
@@ -63,7 +64,7 @@ def test_resolve_models_dir_source(monkeypatch):
 
 def test_register_base_models(tracker):
     tracker.register_base_models()
-    assert tracker.get_state("smollm3") is not None
+    assert tracker.get_state("arrow_native") is not None
     assert tracker.get_state("ghost") is None
 
 
@@ -76,8 +77,8 @@ def test_register_base_models_idempotent(tracker):
 
 def test_update_progress_transitions_pending(tracker):
     tracker.register_base_models()
-    tracker.update_progress("smollm3", 500, 1000)
-    state = tracker.get_state("smollm3")
+    tracker.update_progress("arrow_native", 500, 1000)
+    state = tracker.get_state("arrow_native")
     assert state.status == DownloadStatus.DOWNLOADING
     assert state.downloaded_bytes == 500
 
@@ -88,26 +89,26 @@ def test_update_progress_unknown_model_noop(tracker):
 
 def test_mark_complete(tracker):
     tracker.register_base_models()
-    tracker.update_progress("smollm3", 100, 100)
-    tracker.mark_complete("smollm3")
-    state = tracker.get_state("smollm3")
+    tracker.update_progress("arrow_native", 100, 100)
+    tracker.mark_complete("arrow_native")
+    state = tracker.get_state("arrow_native")
     assert state.status == DownloadStatus.COMPLETE
     assert state.downloaded_bytes == state.total_bytes
 
 
 def test_mark_error(tracker):
     tracker.register_base_models()
-    tracker.mark_error("smollm3", "network down")
-    state = tracker.get_state("smollm3")
+    tracker.mark_error("arrow_native", "network down")
+    state = tracker.get_state("arrow_native")
     assert state.status == DownloadStatus.ERROR
     assert state.error_message == "network down"
 
 
 def test_get_state_returns_copy(tracker):
     tracker.register_base_models()
-    s1 = tracker.get_state("smollm3")
+    s1 = tracker.get_state("arrow_native")
     s1.status = DownloadStatus.COMPLETE
-    assert tracker.get_state("smollm3").status == DownloadStatus.PENDING
+    assert tracker.get_state("arrow_native").status == DownloadStatus.PENDING
 
 
 def test_get_all_states(tracker):
@@ -138,7 +139,7 @@ def test_summary_all_complete(tracker):
 
 def test_summary_downloading(tracker):
     tracker.register_base_models()
-    tracker.update_progress("smollm3", 250, 1000)
+    tracker.update_progress("arrow_native", 250, 1000)
     downloading, name, pct, all_done, has_error = tracker.get_summary()
     assert downloading is True
     assert pct == pytest.approx(25.0)
@@ -147,7 +148,7 @@ def test_summary_downloading(tracker):
 
 def test_summary_error_flag(tracker):
     tracker.register_base_models()
-    tracker.mark_error("smollm3", "failed")
+    tracker.mark_error("arrow_native", "failed")
     _d, _n, _p, _a, has_error = tracker.get_summary()
     assert has_error is True
 
@@ -201,7 +202,7 @@ def test_manifest_covers_models_and_utilities():
     from AI.model_downloads import BASE_ASSETS, MODELS, UTILITIES
     ids = {a["model_id"] for a in BASE_ASSETS}
     for required in (
-        "smollm3", "lfm_vision", "lfm_mmproj",
+        "arrow_native", "lfm_vision", "lfm_mmproj",
         "locateanything", "locateanything_mmproj",
         "embeddinggemma", "laya_ud_q4_k_m", "laya_q8_0",
         "laya_exe", "llama_engine", "chrome", "chromedriver",
@@ -220,8 +221,8 @@ def test_register_resolves_each_root(tracker, monkeypatch, tmp_path):
     monkeypatch.setattr(md, "_resolve_data_dir", lambda: str(tmp_path / "d"))
     monkeypatch.setattr(md, "_resolve_paddle_dir", lambda: str(tmp_path / "p"))
     tracker.register_base_models()
-    assert tracker.get_state("smollm3").save_path == os.path.join(
-        str(tmp_path / "m"), "SmolLM3-Q4_K_M.gguf")
+    assert tracker.get_state("arrow_native").save_path == os.path.join(
+        str(tmp_path / "m"), "BitNet-b1.58-2B-4T", "ggml-model-i2_s.gguf")
     assert tracker.get_state("laya_exe").save_path == os.path.join(
         str(tmp_path / "b"), "laya.exe")
     assert tracker.get_state("chrome").kind == "zip"
@@ -243,6 +244,9 @@ def test_missing_marks_existing_dir_complete(tracker, tmp_path):
 
 
 def test_download_asset_extracts_zip_member(tmp_path, monkeypatch):
+    # The shipping build refuses to fetch anything (every asset is bundled);
+    # the fetch path is still exercised here with the opt-in switch.
+    monkeypatch.setattr(_md, "ALLOW_DOWNLOADS", True)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr("payload/nested/laya.exe", b"binary")

@@ -1710,7 +1710,7 @@ def test_entity_cursor_advances_when_only_the_widened_kind_matches(monkeypatch):
         def find_elements(self, by, selector):
             return rows if selector == widened else []
 
-    monkeypatch.setattr(exec_overlay, "enable", lambda d: None)
+    monkeypatch.setattr(exec_overlay, "enable", lambda d, **kw: None)
     monkeypatch.setattr(exec_overlay, "disable", lambda d: None)
     monkeypatch.setattr(exec_overlay, "mark", lambda d, e, a, *rest: None)
     monkeypatch.setattr(web_engine.ReplayEngine, "_pause", lambda self, *a, **k: None)
@@ -4064,7 +4064,7 @@ def test_engine_reconnects_after_window_loss(monkeypatch):
 
 
 def test_engine_does_not_reconnect_on_ordinary_failures(monkeypatch):
-    """Only a lost window triggers the reconnect - an ordinary action failure
+    """Only a lost browser triggers the reconnect - an ordinary action failure
     must never spawn a replacement browser."""
     from player.web import engine as web_engine
     from player.web.events import Event
@@ -4090,6 +4090,77 @@ def test_engine_does_not_reconnect_on_ordinary_failures(monkeypatch):
     stats = engine.run([Event(type="boom", ts=1.0)])
     assert calls["factory"] == 0
     assert stats["ok"] == 0 and stats["failed"][0]["error"] == "element missing"
+
+
+def test_engine_reconnects_when_the_browser_stops_answering(monkeypatch):
+    """A command that timed out means the BROWSER died, not the action: the
+    wedged session is thrown away (it would keep every later replay queued
+    behind its stuck command) and the action is retried on a fresh browser."""
+    from player.web import engine as web_engine
+    from player.web.events import Event
+
+    calls = {"dispatches": 0, "factory": 0, "discarded": []}
+
+    class FakeDriver:
+        pass
+
+    first = FakeDriver()
+
+    def boom(driver, evt, config):
+        calls["dispatches"] += 1
+        if calls["dispatches"] == 1:
+            raise RuntimeError(
+                "HTTPConnectionPool(host='localhost', port=57355): Read timed "
+                "out. (read timeout=30)"
+            )
+        return {"ok": True, "method": "native", "error": None, "took": 0.1}
+
+    def factory():
+        calls["factory"] += 1
+        return FakeDriver()
+
+    engine = web_engine.ReplayEngine(
+        first,
+        web_engine.ReplayConfig(min_pause=0.0, max_pause=0.0),
+        driver_factory=factory,
+    )
+    monkeypatch.setattr(web_engine, "discard_workbench_session",
+                        lambda driver: calls["discarded"].append(driver))
+    monkeypatch.setitem(web_engine._DISPATCHERS, "boom", boom)
+    stats = engine.run([Event(type="boom", ts=1.0)])
+    assert calls["discarded"] == [first]   # the dead one, before relaunching
+    assert calls["factory"] == 1
+    assert stats["ok"] == 1 and stats["failed"] == []
+
+
+def test_a_dead_connection_is_not_mistaken_for_a_page_problem():
+    """Only connection-level errors count as a dead browser."""
+    from player.web.session import browser_gone
+
+    assert browser_gone(RuntimeError("Message: chrome not reachable"))
+    assert browser_gone(RuntimeError(
+        "HTTPConnectionPool(host='localhost', port=57355): Read timed out. "
+        "(read timeout=30)"))
+    assert browser_gone(TimeoutError("timed out"))
+    assert not browser_gone(RuntimeError(
+        "no such element: Unable to locate element: {\"method\":\"css "
+        "selector\",\"selector\":\"#jobs\"}"))
+
+
+def test_discarding_a_dead_session_empties_the_workbench_cache(monkeypatch):
+    """The wedged driver must not stay cached: the next caller has to launch a
+    real browser instead of queueing behind the dead one."""
+    from player.web import session
+
+    class DeadDriver:
+        pass
+
+    dead = DeadDriver()
+    session._WORKBENCH_DRIVERS["default"] = dead
+    monkeypatch.setattr(session, "chrome_debug_tail",
+                        lambda limit=3: "Failed to load Chrome DLL ... (0x5AF)")
+    session.discard_workbench_session(dead)
+    assert session._WORKBENCH_DRIVERS.get("default") is None
 
 
 def test_engine_records_method_report(monkeypatch):
@@ -4369,6 +4440,9 @@ def test_recorder_shows_recording_overlay_and_cheatsheet():
     # manual hooks so a RE-RECORD (payload not re-run) still shows it
     assert "window.__wvpOverlayOn" in js
     assert "window.__wvpOverlayOff" in js
+    assert "data-wvp-action" in js
+    assert "window.__wvpRecordActions" in js
+    assert "window.__wvpRecordingDone" in js
     # the overlay is removed when recording stops
     assert "removeOverlay();" in js
 
@@ -4389,6 +4463,46 @@ def test_set_overlay_calls_in_page_hook():
     assert calls[0][1][1] == "on" and calls[0][1][2] == "__wvpOverlayOn"
     rec._set_overlay(FakeDriver(), False)
     assert calls[1][1][1] == "off" and calls[1][1][2] == "__wvpOverlayOff"
+
+
+def test_live_action_label_masks_typing_and_skips_key_releases():
+    from player.web import recorder as rec
+    from player.web.events import Event, Locator
+
+    typed = Event(type="type", ts=1.0, value="secret",
+                  locator=Locator(tag="input", id="pw"))
+    assert rec._live_action_label(typed) == "type 6 chars into input#pw"
+    assert rec._live_action_label(Event(type="key", ts=2.0, key="Enter", state="up")) == ""
+    assert rec._live_action_label(Event(type="key", ts=3.0, key="Enter", state="down")) == \
+        "press Enter"
+
+
+def test_recording_complete_uses_saved_count_and_user_window():
+    from player.web import recorder as rec
+
+    class Switch:
+        def __init__(self):
+            self.windows = []
+
+        def window(self, handle):
+            self.windows.append(handle)
+
+    class FakeDriver:
+        def __init__(self):
+            self.switch_to = Switch()
+            self.calls = []
+
+        def execute_script(self, script, *args):
+            self.calls.append((script, args))
+
+    driver = FakeDriver()
+    rec._show_recording_complete(driver, 1, "user-window")
+    assert driver.switch_to.windows == ["user-window"]
+    assert "__wvpRecordingDone" in driver.calls[0][0]
+    assert driver.calls[0][1] == ("Recording finished - 1 action saved",)
+
+    rec._show_recording_complete(driver, 0)
+    assert driver.calls[1][1] == ("Recording finished - 0 actions saved",)
 
 
 def test_recorder_drain_collects_shadow_frames():

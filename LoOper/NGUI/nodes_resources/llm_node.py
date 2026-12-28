@@ -23,6 +23,9 @@ class LLMNode(BaseNode):
         self.llm_config = {
             # Empty = engine-driven: llama.cpp nodes run their GGUF, Ollama
             # nodes need an explicit model — never default to an Ollama name.
+            # ``engine`` names the selected engine id ("llamacpp", "ollama",
+            # "arrow-native", or a BYOK provider) so it round-trips unchanged.
+            "engine": "",
             "model": "",
             "prompt": "",
             "system_message": "",
@@ -62,12 +65,14 @@ class LLMNode(BaseNode):
             "ocr_preprocessing": True,
             "use_async": True,  # Enable asynchronous processing by default
             # Llama.cpp specific config
-            # gpu_layers 0 = CPU-first, threads -1 = auto, context 0 = model native
+            # gpu_layers 0 = Auto (GPU when the binary finds one), threads -1 =
+            # auto, context 0 = model native
             "use_llamacpp": False,
             "llamacpp_model_path": "",
             "llamacpp_gpu_layers": 0,
             "llamacpp_threads": -1,
             "llamacpp_context_size": 0,
+            "llamacpp_kv_type": "",
         }
 
         # Use a darkened version of the special color for better text readability
@@ -160,6 +165,7 @@ class LLMNode(BaseNode):
         # Register properties without rendering inline input widgets
         # Empty = engine-driven: llama.cpp nodes use their GGUF; Ollama nodes
         # must pick a model explicitly (no Ollama default baked in).
+        self.create_property("engine", "")
         self.create_property("model", "")
         self.create_property("prompt", "")
         self.create_property("system_message", "")
@@ -216,6 +222,7 @@ class LLMNode(BaseNode):
         self.create_property("llamacpp_gpu_layers", "0")
         self.create_property("llamacpp_threads", "-1")
         self.create_property("llamacpp_context_size", "0")
+        self.create_property("llamacpp_kv_type", "")
         # The orchestrator switch adds/removes ports at runtime, which needs
         # NodeGraphQt's port deletion enabled on this node.
         try:
@@ -229,18 +236,25 @@ class LLMNode(BaseNode):
         """Set the LLM configuration for this node"""
         self.llm_config.update(config)
 
-        # Update the node name to reflect the model (GGUF name for llama.cpp
-        # nodes when no Ollama model is set).
-        model_name = config.get("model") or ""
-        if not model_name and str(config.get("use_llamacpp", False)).lower() in (
+        # Update the node name to reflect the model the RUN uses: a LOCAL
+        # engine runs its GGUF whatever ``model`` holds (the dialog kept a
+        # stale pick of a previous engine there, and the executor ignores
+        # ``model`` for these nodes), so the GGUF names the node first and
+        # ``model`` only fills a gap.
+        if str(config.get("use_llamacpp", False)).lower() in (
             "true", "1", "yes", "on",
         ):
             model_name = (
-                os.path.basename(config.get("llamacpp_model_path") or "") or "llama.cpp"
+                os.path.basename(config.get("llamacpp_model_path") or "")
+                or config.get("model") or ""
+                or "llama.cpp"
             )
+        else:
+            model_name = config.get("model") or ""
         self.set_name(f"LLM: {model_name}")
 
         # Update the text inputs to reflect the new configuration
+        self.set_property("engine", config.get("engine", ""))
         self.set_property("model", config.get("model", ""))
         self.set_property("prompt", config.get("prompt", ""))
         self.set_property("system_message", config.get("system_message", ""))
@@ -333,6 +347,9 @@ class LLMNode(BaseNode):
             self.set_property(
                 "llamacpp_context_size", str(config["llamacpp_context_size"])
             )
+        if "llamacpp_kv_type" in config:
+            self.set_property("llamacpp_kv_type",
+                              str(config["llamacpp_kv_type"] or ""))
 
     # ---------------------------------------------------- orchestrator switch
 
@@ -513,6 +530,7 @@ class LLMNode(BaseNode):
         except Exception:
             tool_descriptions = {}
         return {
+            "engine": self.get_property("engine") or "",
             "model": self.get_property("model"),
             "prompt": self.get_property("prompt"),
             "system_message": self.get_property("system_message"),
@@ -578,6 +596,7 @@ class LLMNode(BaseNode):
             "llamacpp_context_size": int(
                 self.get_property("llamacpp_context_size") or 0
             ),
+            "llamacpp_kv_type": self.get_property("llamacpp_kv_type") or "",
         }
 
     def is_vision_model(self, model_name):
@@ -809,6 +828,7 @@ class LLMNode(BaseNode):
                 "gpu_layers": config.get("llamacpp_gpu_layers", 0),
                 "threads": config.get("llamacpp_threads", -1),
                 "context_size": config.get("llamacpp_context_size", 0),
+                "kv_type": config.get("llamacpp_kv_type", ""),
             }
 
             # Make API call to llama.cpp endpoint

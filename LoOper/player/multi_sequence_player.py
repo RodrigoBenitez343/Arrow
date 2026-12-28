@@ -294,17 +294,50 @@ class MultiSequencePlayer(SeleniumBot):
         # fresh execution of the handoff chain in the single execution slot.
         self.chain_tailcall_path = None
         
-        # Ollama runner cleanup is only useful when this chain actually runs
-        # on the Ollama backend AND we are the top-level execution.  Nested
-        # chain imports share the same process/GPU, so probing per level is
-        # pure overhead (and it makes ESC cancellation O(depth) slow).
-        _do_ollama_cleanup = False
+        # Chain-start model preload: with the AI Settings toggle on, pin the
+        # burst engines for the whole chain so the chain never pays a cold
+        # start mid-run.  Top-level runs only; nested chain imports reuse the
+        # parent's holds.
+        _preload_state = None
         try:
             _is_imported_chain = bool(
                 self.llm_executor.get_variable("_is_imported_chain")
             )
         except Exception:
             _is_imported_chain = False
+        if not _is_imported_chain:
+            try:
+                from AI.chain_model_preload import preload_chain_models
+                _preload_state = preload_chain_models(
+                    self._chain_config
+                    if isinstance(self._chain_config, dict)
+                    else ({"sequences": self.sequences} if self.sequences else {}),
+                    log_fn=lambda _m: logger.info(_m),
+                )
+            except Exception as _pre_exc:
+                logger.debug("Chain preload skipped: %s", _pre_exc)
+                _preload_state = None
+            # Chain-start web browser pre-warm: a chain carrying web_sequence
+            # nodes would otherwise pay the full Chromium launch (~6 s) at
+            # the FIRST web node; start the session here so the launch
+            # overlaps the engine pre-warm above and the leading non-web
+            # nodes.  Top-level runs only (nested imports reuse the parent's
+            # browser), and never isolated/disposable runs (playback while a
+            # web recording captures must not inherit a live session).
+            try:
+                if (getattr(self, "web_sequences", None)
+                        and not getattr(self.sequence_executor,
+                                        "web_isolated", False)):
+                    self.sequence_executor.prewarm_web_browser(
+                        self.web_sequences)
+            except Exception:
+                pass
+
+        # Ollama runner cleanup is only useful when this chain actually runs
+        # on the Ollama backend AND we are the top-level execution.  Nested
+        # chain imports share the same process/GPU, so probing per level is
+        # pure overhead (and it makes ESC cancellation O(depth) slow).
+        _do_ollama_cleanup = False
         if not _is_imported_chain:
             _do_ollama_cleanup = self._chain_uses_ollama_engine()
 
@@ -482,6 +515,13 @@ class MultiSequencePlayer(SeleniumBot):
             logger.error(f"Full traceback: {traceback.format_exc()}")
             return False
         finally:
+            # A run that died mid desktop-phase must not leave the app hidden:
+            # the screen-access stretch is a manual refcount, not a context
+            # manager, so the exception path releases it here.
+            try:
+                self.workflow_executor._release_screen_stretch()
+            except Exception:
+                pass
             # Close this chain's shared web browser (created by the first web
             # sequence node) - one Chrome per chain run, terminated only after
             # every web sequence node has completed (success or failure), so
@@ -532,6 +572,25 @@ class MultiSequencePlayer(SeleniumBot):
                     _safe_cleanup_ollama_runners()
                 except Exception:
                     pass
+            if _preload_state:
+                try:
+                    from AI.chain_model_preload import release_chain_models
+                    release_chain_models(_preload_state,
+                                         log_fn=lambda _m: logger.info(_m))
+                except Exception:
+                    pass
+            # Consumption-profile lookahead leases (mid/high): the executor
+            # releases them in its own cleanup; this is the belt-and-braces
+            # pass for an exception that escaped execute_workflow.  Both are
+            # idempotent, so a double release is a no-op.
+            try:
+                _pf_state = getattr(self.workflow_executor, '_prefetch_state', None)
+                if _pf_state:
+                    from AI.chain_prefetch import end_chain
+                    end_chain(_pf_state, log_fn=lambda _m: logger.info(_m))
+                    self.workflow_executor._prefetch_state = None
+            except Exception:
+                pass
 
     
     def _play_legacy_chain(self, stop_flag):

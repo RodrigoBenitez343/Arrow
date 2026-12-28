@@ -62,7 +62,7 @@ def main():
     parser.add_argument("--input_file", required=True,
                         help="labelled jsonl (see the module docstring)")
     parser.add_argument("--evaluator", default="auto",
-                        choices=["auto", "laya", "embed", "llm"])
+                        choices=["auto", "embed", "llm"])
     parser.add_argument("--out_dir", default="",
                         help="write the best pair to out_dir/crag_thresholds.json")
     parser.add_argument("--top", type=int, default=10,

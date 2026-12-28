@@ -47,6 +47,11 @@ TRANSLATIONS = {
         "Add TTS Node": "Añadir nodo TTS",
         "Add Conditional Node": "Añadir nodo condicional",
         "Toggle Nodes Toolbar": "Mostrar/ocultar barra de nodos",
+        "Record": "Grabar",
+        "What do you want to record?": "¿Qué quieres grabar?",
+        "Web sequence": "Secuencia web",
+        "Desktop sequence": "Secuencia de escritorio",
+        "Record a Web or Desktop Sequence": "Grabar una secuencia web o de escritorio",
 
         # Chain import dialogs
         "Chain Import Configuration": "Configuración de importación de cadena",
@@ -57,6 +62,37 @@ TRANSLATIONS = {
         "Optional prefix for imported node names": "Prefijo opcional para nombres de nodos importados",
         "Loop Count:": "Número de iteraciones:",
         "Extra Delay (s):": "Retraso adicional (s):",
+
+        # Sequence properties: per-step match strictness
+        "Steps…": "Pasos…",
+        "Steps": "Pasos",
+        "Step matching": "Coincidencia por paso",
+        "Auto-scroll repeating sets (scroll the list to rows that are out of view)":
+            "Desplazar automáticamente los conjuntos repetidos (desplazar la "
+            "lista hasta las filas fuera de la vista)",
+        "Exact - element match or identical pixels only":
+            "Exacta: solo coincidencia de elemento o píxeles idénticos",
+        "High (0.85) - default": "Alta (0.85) - predeterminada",
+        "Medium (0.75)": "Media (0.75)",
+        "Loose (0.65) - may click a lookalike":
+            "Baja (0.65) - puede pulsar algo parecido",
+        "The one confidence each step's template check must reach. Lower "
+        "checks never run: a miss FAILS the step and routes the node's "
+        "fallback port.":
+            "La única confianza que debe alcanzar la comprobación de cada paso. "
+            "Las comprobaciones menores nunca se ejecutan: un fallo marca el "
+            "paso como fallido y va al puerto fallback del nodo.",
+        "Set each recorded step's match threshold (exact or a confidence). "
+        "A miss fails the step instead of trying lower confidence.":
+            "Fija el umbral de coincidencia de cada paso grabado (exacta o una "
+            "confianza). Un fallo marca el paso como fallido en vez de probar "
+            "con menor confianza.",
+        "No recorded steps found for this sequence.":
+            "No se encontraron pasos grabados para esta secuencia.",
+        "{total} steps · {tuned} tuned · the rest use the default High "
+        "(0.85). Each step runs one check; a miss fails it.":
+            "{total} pasos · {tuned} ajustados · el resto usa Alta (0.85). "
+            "Cada paso hace una sola comprobación; si falla, el paso falla.",
         "Edit Imported Chain": "Editar cadena importada",
         "Editing Chain: {chain_name}": "Editando cadena: {chain_name}",
         "Chain file not found or not configured.": "Archivo de cadena no encontrado o no configurado.",

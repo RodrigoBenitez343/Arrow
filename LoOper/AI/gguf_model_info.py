@@ -361,6 +361,39 @@ def read_model_context_size(model_path: str, max_header_bytes: int = 16384) -> O
         return None
 
 
+def read_model_block_count(model_path: str, max_header_bytes: int = 16384) -> int:
+    """Transformer blocks (``<arch>.block_count``) in the GGUF, 0 when unknown.
+
+    Only the header is read, so it is cheap enough to call before every
+    ``llama-server`` start: the GPU placement plan needs it to split a model
+    that does not fit in VRAM into an offloaded and a CPU half.
+
+    Args:
+        model_path: Absolute path to the .gguf model file.
+        max_header_bytes: Max bytes to read from the file header.
+
+    Returns:
+        The block count, or 0 when it cannot be read.
+    """
+    if not os.path.isfile(model_path):
+        return 0
+    try:
+        with open(model_path, "rb") as f:
+            header = f.read(max_header_bytes)
+        _ver, _tc, _kc, _off, metadata = _read_gguf_header(header)
+        arch = str(metadata.get("general.architecture") or "").lower()
+        if arch:
+            value = metadata.get(f"{arch}.block_count")
+            if value is not None:
+                return int(value)
+        for key, val in metadata.items():
+            if key.endswith(".block_count") and val is not None:
+                return int(val)
+    except Exception as e:
+        _logger.warning("Failed to read block count from %s: %s", model_path, e)
+    return 0
+
+
 def read_model_kv_params(
     model_path: str, max_header_bytes: int = 262144
 ) -> Optional[ModelKVParams]:
@@ -513,6 +546,7 @@ def fit_context_to_ram(
     safety_ratio: float = 0.8,
     reserved_bytes: int = 768 * 1024 * 1024,
     moe_resident_ratio: float = 0.2,
+    bytes_per_elem: float = 2.0,
 ) -> Tuple[int, bool]:
     """Cap a model's native context to what fits in available RAM.
 
@@ -532,6 +566,11 @@ def fit_context_to_ram(
     the free RAM alone.  A constrained machine therefore gets the largest
     window it can host instead of a fixed 1024-token floor.
 
+    ``bytes_per_elem`` rescales the per-token cost for a quantised KV cache
+    (f16 = 2.0 is the default; q8_0 = 1.0, q4_0 = 0.56, ...) so callers can
+    ask "how many tokens fit at this cache type" without duplicating the
+    budget logic.
+
     Returns ``(effective_ctx, capped)``.  ``capped`` is False when the
     native context fits (or when the estimate cannot be computed — the
     caller then keeps the native value).
@@ -547,7 +586,7 @@ def fit_context_to_ram(
     model_bytes = (
         os.path.getsize(model_path) if model_path and os.path.isfile(model_path) else 0
     )
-    per_token = estimate_kv_cache_bytes(1, kv)
+    per_token = estimate_kv_cache_bytes(1, kv) * (bytes_per_elem / 2.0)
     if per_token <= 0:
         return native_ctx, False
 

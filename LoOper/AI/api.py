@@ -77,14 +77,14 @@ def _subprocess_no_window_kwargs():
 
 
 # Use absolute package imports instead of path hacking
-# OllamaEngine from OverWatch (optional — depends on aiohttp, psutil)
+# OllamaEngine (optional — depends on aiohttp, psutil)
 try:
-    from AI.OverWatch.api.ollama_engine import OllamaEngine
+    from AI.ollama_engine import OllamaEngine
 except ImportError:
     try:
-        from OverWatch.api.ollama_engine import OllamaEngine
+        from ollama_engine import OllamaEngine
     except ImportError:
-        print("[WARNING] OverWatch OllamaEngine not available (missing deps)")
+        print("[WARNING] OllamaEngine not available (missing deps)")
         OllamaEngine = None
 
 # Import llama.cpp engine (optional, graceful fallback)
@@ -840,7 +840,7 @@ def _resolve_provider(explicit, model: str, role_key: str):
             from AI import byok
             role = byok.get_role(byok.load_settings(), role_key) or {}
             pid = str(role.get("provider") or "").strip()
-            if pid == byok.LOCAL_ENGINE:
+            if pid in (byok.LOCAL_ENGINE, byok.ARROW_NATIVE):
                 # The local engine brings its own default model.
                 provider = pid
             elif pid:
@@ -878,8 +878,6 @@ def _messages_to_prompt(messages, system):
 def _byok_generate(request, provider: str, model: str):
     """Non-Ollama BYOK provider generation → the legacy response shape."""
     from AI import byok
-    if provider == byok.POOL_PROVIDER:
-        raise HTTPException(status_code=400, detail=byok.POOL_COMING_SOON_MSG)
     if not byok.is_provider_id(provider):
         raise HTTPException(status_code=400,
                             detail=f"Unknown provider '{provider}'.")
@@ -914,8 +912,6 @@ def _byok_generate(request, provider: str, model: str):
 def _byok_stream_response(request, provider: str, model: str):
     """NDJSON stream in the app's {"text": accumulated} contract."""
     from AI import byok
-    if provider == byok.POOL_PROVIDER:
-        raise HTTPException(status_code=400, detail=byok.POOL_COMING_SOON_MSG)
     if not byok.is_provider_id(provider):
         raise HTTPException(status_code=400,
                             detail=f"Unknown provider '{provider}'.")
@@ -964,10 +960,10 @@ async def _remote_generate(request, provider: str, model: str,
         return await chat_with_model(
             _with(request, provider="ollama", model=model or request.model),
             background_tasks)
-    if provider == byok.LOCAL_ENGINE:
+    if byok.is_local_engine_id(provider):
         with _LLAMACPP_LIFECYCLE_LOCK:
             return await _llamacpp_generate_impl(
-                _with(request, provider=byok.LOCAL_ENGINE,
+                _with(request, provider=provider,
                       model=model or request.model),
                 background_tasks, unload_after=True)
     return _byok_generate(request, provider, model)
@@ -979,8 +975,9 @@ async def _remote_embeddings(request, provider: str, model: str):
     provider = str(provider or "").strip()
     inputs = [str(x) for x in (request.inputs or [])]
     if provider == byok.POOL_PROVIDER:
-        raise HTTPException(status_code=400, detail=byok.POOL_COMING_SOON_MSG)
-    if provider == byok.LOCAL_ENGINE:
+        raise HTTPException(status_code=400,
+                            detail="Compute Pool serves embeddings peer-side, not through this path.")
+    if byok.is_local_engine_id(provider):
         try:
             from AI.embedding_server import embed_texts as _local_embed_texts
             vectors = _local_embed_texts(inputs)
@@ -1023,11 +1020,16 @@ class ChatRequest(BaseModel):
     gpu_layers: Optional[int] = None
     threads: Optional[int] = None
     context_size: Optional[int] = None
+    kv_type: Optional[str] = None  # KV cache quant type ("q8_0", "f16", ...); None = engine default
     repeat_penalty: Optional[float] = None  # forwarded to llama-server sampling
     # Continuation rounds for a truncated generation: short structured callers
     # (consolidation hooks) send 1 so a rambling small model is not continued
     # for minutes; None keeps the engine default.
     max_rounds: Optional[int] = None
+    # Arrow Native (BitNet) stepped build: decompose -> outline -> fill ->
+    # evaluate.  None = auto (only when a single pass got truncated), True =
+    # always, False = never (single-step data processing).
+    stepped: Optional[bool] = None
 
 
 class ChatResponse(BaseModel):
@@ -1428,13 +1430,14 @@ async def generate_text(request: ChatRequest, background_tasks: BackgroundTasks)
 
 @app.post("/generate_stream")
 async def generate_stream(request: ChatRequest):
+    from AI import byok
     provider, _model = _resolve_provider(
         request.provider, request.model, _role_key_for(request))
-    if provider and provider not in ("ollama", "llamacpp"):
+    if provider and provider != "ollama" and not byok.is_local_engine_id(provider):
         return _byok_stream_response(request, provider, _model)
-    if provider == "llamacpp":
+    if byok.is_local_engine_id(provider):
         return await _llamacpp_stream_impl(
-            _with(request, model=_model or request.model))
+            _with(request, provider=provider, model=_model or request.model))
     if _model and _model != request.model:
         request = _with(request, model=_model)
     try:
@@ -1921,6 +1924,8 @@ def _port_held_by_foreign_process(port: int) -> bool:
 def _ensure_llamacpp_engine(
     model_path: str, gpu_layers: int = 0, threads: int = -1, context_size: int = 0,
     skip_server_if_grounding: bool = False,
+    provider: str = "",
+    kv_type: str = "",
 ) -> None:
     """
     Dynamically initialize or reinitialize the llama.cpp engine for the given model.
@@ -1929,11 +1934,21 @@ def _ensure_llamacpp_engine(
     values: gpu_layers=0 (CPU-only), threads=-1 (auto-detect), context_size=0
     (model's native training context).
 
+    ``provider == "arrow-native"`` (or a bitnet-quantized model) routes the
+    engine to the bitnet.cpp fork binary (I2_S/TL kernels) — stock llama.cpp
+    cannot decode those quants.
+
     Raises HTTPException on error.
     """
     global LLAMACPP_ENGINE
 
+    from AI import arrow_native
+    from AI import byok
+
     path = (model_path or "").strip()
+    _is_bitnet = provider == byok.ARROW_NATIVE
+    if _is_bitnet and not path:
+        path = arrow_native.default_model_path()
     if not path:
         raise HTTPException(status_code=400, detail="Model path not specified")
 
@@ -1969,6 +1984,11 @@ def _ensure_llamacpp_engine(
             ),
         )
 
+    # A bitnet-quantized model must run on the bitnet fork binary regardless of
+    # how it was selected (provider label, model path, role fallback).
+    if not _is_bitnet:
+        _is_bitnet = arrow_native.is_bitnet_model(path)
+
     # Check if we need to (re)initialize the engine.  The engine is compared
     # on model path, requested context size, gpu_layers AND threads: in
     # multi-model pipelines every node must run with ITS OWN exact params —
@@ -1987,6 +2007,10 @@ def _ensure_llamacpp_engine(
     _want_gpu = int(gpu_layers or 0)
     _engine_thr = getattr(LLAMACPP_ENGINE, "threads", -1)
     _want_thr = int(threads if threads not in (None, "") else -1)
+    # KV cache type is a per-node knob now: a different value must restart
+    # the server so the node runs on ITS cache type, never a stale one.
+    _engine_kv = (getattr(LLAMACPP_ENGINE, "kv_type", "") or "").strip()
+    _want_kv = (kv_type or "").strip()
     # Only an EXPLICIT positive context is a reinit trigger: a native (0)
     # request must not restart the engine just because the running server
     # resolved a RAM-aware effective window (e.g. 512) at startup — that
@@ -1994,9 +2018,12 @@ def _ensure_llamacpp_engine(
     needs_reinit = (
         LLAMACPP_ENGINE is None
         or current_model != path
+        or (getattr(LLAMACPP_ENGINE, "server_exe", "") or "")
+        != (arrow_native.server_exe() if _is_bitnet else "")
         or (_want_ctx > 0 and _engine_ctx != _want_ctx)
         or _engine_gpu != _want_gpu
         or _engine_thr != _want_thr
+        or _engine_kv != _want_kv
     )
     if needs_reinit and LLAMACPP_ENGINE is not None and current_model == path:
         _api_logger.info(
@@ -2106,8 +2133,16 @@ def _ensure_llamacpp_engine(
                     and model_capability and model_capability.context_size > 0)
                 else (context_size if context_size and context_size > 0 else 0)
             ),
+            "kv_type": kv_type,
             "batch_size": 2048,
         }
+        if _is_bitnet:
+            engine_config["server_exe"] = arrow_native.server_exe()
+            engine_config["llama_cpp_path"] = arrow_native.bin_dir()
+            _api_logger.info(
+                "Arrow Native (BitNet) engine: exe=%s",
+                engine_config["server_exe"],
+            )
         _api_logger.info(
             "Allocated port %d for llama.cpp engine (model=%s, ctx=%d)",
             engine_config["server_port"],
@@ -2118,19 +2153,22 @@ def _ensure_llamacpp_engine(
         if model_capability is not None:
             LLAMACPP_ENGINE.capability = model_capability
 
-            # Safety: the projector belongs to a multimodal model that runs
-            # THROUGH the server.  Text models would crash on an n_embd
-            # mismatch, and grounding models (LocateAnything) run via
-            # llama-mtmd-cli with their own --mmproj - attaching it to the
-            # server doubled the memory footprint on every turn.
+            # The projector is kept on the engine for EVERY model type: the
+            # engine itself gates the server's --mmproj on
+            # cap.model_type == "multimodal" (see start_server), while
+            # generate_mtmd needs the path to pass its own --mmproj.  Clearing
+            # it here stripped --mmproj from the mtmd-cli run as well, so a
+            # grounding model (LocateAnything) answered with mtmd-cli's Usage
+            # text instead of a <box>, and the Handle node aborted with an
+            # empty response.
             if (model_capability.model_type != "multimodal"
                     and LLAMACPP_ENGINE.mmproj_path):
                 _api_logger.info(
-                    "Model type '%s' - not loading mmproj into the server: %s",
+                    "Model type '%s' - server will not load mmproj (mtmd-cli "
+                    "still passes it): %s",
                     model_capability.model_type,
                     LLAMACPP_ENGINE.mmproj_path,
                 )
-                LLAMACPP_ENGINE.mmproj_path = ""
 
     # Start server if not running.  Models whose engine preference is
     # llama-mtmd-cli (grounding models like LocateAnything, and LFM vision
@@ -2179,13 +2217,15 @@ async def _llamacpp_generate_impl(request: ChatRequest,
     ``provider:model`` prefix or the chat/vision role reroutes this engine
     call to another provider (and vice versa from the other routes).
     """
+    from AI import byok
     provider, _model = _resolve_provider(
         request.provider, request.model, _role_key_for(request))
-    if provider and provider != "llamacpp":
+    if provider and not byok.is_local_engine_id(provider):
         return await _remote_generate(request, provider, _model,
                                       background_tasks)
     if _model and _model != request.model:
         request = _with(request, model=_model)
+    _provider = provider or ""
     try:
         global LLAMACPP_ENGINE
 
@@ -2197,8 +2237,21 @@ async def _llamacpp_generate_impl(request: ChatRequest,
             gpu_layers=request.gpu_layers or 0,
             threads=request.threads or -1,
             context_size=request.context_size or 0,
+            kv_type=request.kv_type or "",
             skip_server_if_grounding=bool(request.images),
+            provider=_provider,
         )
+
+        # Fresh "instance" per node: erase the slot prompt cache so the
+        # node runs against a fresh context WITHOUT reinitializing the
+        # engine (no server restart).  Best-effort; never raises.
+        try:
+            if (LLAMACPP_ENGINE is not None
+                    and getattr(LLAMACPP_ENGINE, "is_running", False)
+                    and getattr(LLAMACPP_ENGINE, "_server_started", True)):
+                LLAMACPP_ENGINE.erase_context()
+        except Exception:
+            pass
 
         # Initialize locals for all code paths (avoids UnboundLocalError
         # on older Python versions or edge-case control flow)
@@ -2219,6 +2272,8 @@ async def _llamacpp_generate_impl(request: ChatRequest,
                 max_tokens=request.max_tokens,
                 temperature=request.temperature,
                 max_rounds=request.max_rounds,
+                # Probe/utility completion: one short pass only.
+                native_build=False,
             )
         # Build messages — include images for vision-capable GGUF models
         elif request.messages:
@@ -2229,6 +2284,8 @@ async def _llamacpp_generate_impl(request: ChatRequest,
                 temperature=request.temperature,
                 max_rounds=request.max_rounds,
                 chat_template_kwargs=request.chat_template_kwargs,
+                # Arrow Native: None = autodetect, True/False = force/never.
+                native_build=request.stepped,
             )
         else:
             messages = []
@@ -2272,6 +2329,9 @@ async def _llamacpp_generate_impl(request: ChatRequest,
                 temperature=request.temperature,
                 max_rounds=request.max_rounds,
                 chat_template_kwargs=request.chat_template_kwargs,
+                # Arrow Native: None = autodetect, True/False = force/never.
+                # The engine builds long/artifact answers in bounded steps.
+                native_build=request.stepped,
             )
 
         if "error" in result:
@@ -2287,6 +2347,11 @@ async def _llamacpp_generate_impl(request: ChatRequest,
                 # retry layer treated as transient and re-sent verbatim).
                 raise HTTPException(status_code=400, detail=_err_body)
             raise HTTPException(status_code=500, detail=_err_body)
+
+        # Arrow Native stepped build lives in the ENGINE (native_build=...),
+        # so every route — this one, /generate_stream, the Code Studio worker
+        # and the LLM node — gets the same finished-artifact behaviour instead
+        # of a 256-token cut of the base model.
 
         # Warn if engine returned empty response despite success
         resp_text = result.get("response") or ""
@@ -2368,6 +2433,55 @@ async def llamacpp_generate(request: ChatRequest, background_tasks: BackgroundTa
                                          unload_after=True)
 
 
+@app.post("/llamacpp/hold")
+async def llamacpp_hold():
+    """Pin the generation server for one node execution.
+
+    A pass that asks the same model once per field holds it for its duration,
+    so the llama-server start and the evidence prefill are paid ONCE instead of
+    once per field.  Refused below the resident budget (the burst policy then
+    stands as before).
+    """
+    held = hold_llamacpp()
+    return {"held": bool(held), "depth": _LLAMACPP_HOLDS}
+
+
+@app.post("/llamacpp/unhold")
+async def llamacpp_unhold():
+    """Drop one hold; the last one releases the burst engine."""
+    unhold_llamacpp()
+    return {"held": llamacpp_held(), "depth": _LLAMACPP_HOLDS}
+
+
+@app.post("/llamacpp/residency")
+async def llamacpp_residency(request: Request):
+    """Force or restore the engine-residency policy at runtime.
+
+    The AI Settings toggle lives in the APP process, but holds are decided
+    HERE -- the gateway is a separate subprocess with its own
+    ``_FORCED_RESIDENT``.  The dialog pushes the checkbox state to this
+    endpoint; ``{"keep": null}`` hands the decision back to the RAM budget
+    gate.  The dialog also pushes the consumption profile (low/mid/high/
+    free) here via ``{"profile": ...}`` -- an absent key leaves it untouched.
+    A gateway that is not running picks both up from config on its own
+    (``load_ai_config`` re-reads the file, so saves need no restart).
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    keep = body.get("keep", None) if isinstance(body, dict) else None
+    from AI.engine_residency import (
+        resident_allowed, resident_forced, set_resident_mode,
+        set_profile, consumption_profile,
+    )
+    set_resident_mode(None if keep is None else bool(keep))
+    if isinstance(body, dict) and "profile" in body:
+        set_profile(body.get("profile"))
+    return {"forced": resident_forced(), "allowed": resident_allowed(),
+            "profile": consumption_profile()}
+
+
 @app.post("/llamacpp/release")
 async def llamacpp_release():
     """Burst-end release: unload the current model as soon as it is no longer
@@ -2376,8 +2490,11 @@ async def llamacpp_release():
     The node executor fires this once its whole call burst (main generation +
     consolidation probes + recursion) has finished.  The unload is
     seq-guarded under the lifecycle lock: if a newer inference request already
-    claimed the engine, the model stays loaded for it.
+    claimed the engine, the model stays loaded for it.  A HELD engine ignores
+    it: the cost of unload-then-reload is the whole reason the hold exists.
     """
+    if llamacpp_held():
+        return {"status": "ok", "held": True}
     with _LLAMACPP_LIFECYCLE_LOCK:
         _eng = LLAMACPP_ENGINE
         if _eng is not None and getattr(_eng, "is_running", False):
@@ -2395,6 +2512,12 @@ async def _llamacpp_stream_impl(request: ChatRequest):
     try:
         global LLAMACPP_ENGINE
 
+        provider, _model = _resolve_provider(
+            request.provider, request.model, _role_key_for(request))
+        if _model and _model != request.model:
+            request = _with(request, model=_model)
+        _provider = provider or ""
+
         # The lifecycle lock is held for the WHOLE stream (ensure -> generate
         # chunks -> unload scheduling), so a reinit from a concurrent request
         # can never stop the model out from under an active stream.
@@ -2407,7 +2530,16 @@ async def _llamacpp_stream_impl(request: ChatRequest):
                     gpu_layers=request.gpu_layers or 0,
                     threads=request.threads or -1,
                     context_size=request.context_size or 0,
+                    kv_type=request.kv_type or "",
+                    provider=_provider,
                 )
+
+                try:
+                    if (LLAMACPP_ENGINE is not None
+                            and getattr(LLAMACPP_ENGINE, "is_running", False)):
+                        LLAMACPP_ENGINE.erase_context()
+                except Exception:
+                    pass
 
                 # Build messages so the model's chat template is applied
                 # server-side (raw completion prompts produce garbled
@@ -2419,11 +2551,17 @@ async def _llamacpp_stream_impl(request: ChatRequest):
 
                 accumulated = ""
                 try:
+                    # The engine owns the Arrow Native stepped build: for the
+                    # native (BitNet) engine a long or artifact-shaped request
+                    # is planned and continued in bounded chunks, and each
+                    # finished chunk is yielded as it lands.  Other engines
+                    # stream token by token exactly as before.
                     for chunk in LLAMACPP_ENGINE.chat_stream(
                         messages=messages,
                         max_tokens=request.max_tokens,
                         temperature=request.temperature,
                         repeat_penalty=request.repeat_penalty,
+                        native_build=request.stepped,
                     ):
                         accumulated += chunk
                         yield json.dumps({"text": accumulated}) + "\n"
@@ -2451,9 +2589,10 @@ async def _llamacpp_stream_impl(request: ChatRequest):
 @app.post("/llamacpp/generate_stream")
 async def llamacpp_generate_stream(request: ChatRequest):
     """Stream text generation: engine, Ollama or BYOK providers."""
+    from AI import byok
     provider, _model = _resolve_provider(
         request.provider, request.model, _role_key_for(request))
-    if provider and provider != "llamacpp":
+    if provider and not byok.is_local_engine_id(provider):
         if provider == "ollama":
             return await generate_stream(
                 _with(request, provider="ollama",
@@ -2461,7 +2600,8 @@ async def llamacpp_generate_stream(request: ChatRequest):
         return _byok_stream_response(request, provider, _model)
     if _model and _model != request.model:
         request = _with(request, model=_model)
-    return await _llamacpp_stream_impl(request)
+    return await _llamacpp_stream_impl(
+        _with(request, provider=provider, model=_model or request.model))
 
 
 @app.get("/llamacpp/models")
@@ -2505,6 +2645,7 @@ async def llamacpp_start_server(body: Dict[str, Any]):
             "threads": int(body.get("threads", -1)),
             # Placeholder — will be overridden below after model detection
             "context_size": 0,
+            "kv_type": str(body.get("kv_type") or ""),
             "batch_size": int(body.get("batch_size", 2048)),
         }
 
@@ -2649,6 +2790,74 @@ _LLAMACPP_REQUEST_SEQ = 0
 _LLAMACPP_UNLOAD_IDLE_SECONDS = float(
     os.getenv("LLAMACPP_KEEP_ALIVE_SECONDS", "0") or 0
 )
+# Ref-counted RESIDENT hold on the generation server.  ``cleanup_after=False``
+# keeps the model for one client's burst, but any other client's request - or
+# its /llamacpp/release - still unloads it mid-pass.  A form pass runs for
+# minutes and asks the same model once per field: under the burst policy every
+# field paid a llama-server start (~3.5 s) AND a full prompt re-prefill,
+# because no KV state survived to be reused (live: 29 starts / 121.9 s of pure
+# startup in a 44 min pass, 30 s of prefill for a 2-char reply).  A hold makes
+# the server resident for the pass, which is what lets --cache-reuse / --keep
+# carry the evidence prefix from one field to the next.  Below
+# ``LOOPER_RESIDENT_BUDGET_MB`` the hold is refused and the burst policy stands
+# (see ``AI/engine_residency.py``).
+_LLAMACPP_HOLDS = 0
+_LLAMACPP_HOLD_LOCK = threading.Lock()
+
+
+def _record_hold(held: bool) -> None:
+    """One numeric sample per hold change (the Logs charts read this)."""
+    try:
+        from AI import engine_metrics as _metrics
+        _metrics.record("engine_hold",
+                        engine_code=_metrics.engine_code("llama"),
+                        held=1 if held else 0, depth=_LLAMACPP_HOLDS)
+    except Exception:
+        pass
+
+
+def hold_llamacpp() -> bool:
+    """Pin the generation server for one node execution; False = refused.
+
+    The AI Settings toggle (``LLAMA_CPP.keep_engines_loaded``) overrides the
+    RAM budget gate -- see ``AI/engine_residency.py``.
+    """
+    global _LLAMACPP_HOLDS
+    try:
+        from AI.engine_residency import resident_allowed
+        if not resident_allowed():
+            _api_logger.info("[llamacpp] hold refused: resident budget")
+            _record_hold(False)
+            return False
+    except Exception:
+        pass
+    with _LLAMACPP_HOLD_LOCK:
+        _LLAMACPP_HOLDS += 1
+    _record_hold(True)
+    return True
+
+
+def unhold_llamacpp() -> None:
+    """Drop one hold; the last one schedules the unload it was standing in for."""
+    global _LLAMACPP_HOLDS
+    with _LLAMACPP_HOLD_LOCK:
+        _LLAMACPP_HOLDS = max(0, _LLAMACPP_HOLDS - 1)
+        depth = _LLAMACPP_HOLDS
+    _record_hold(depth > 0)
+    if depth:
+        return
+    with _LLAMACPP_LIFECYCLE_LOCK:
+        engine = LLAMACPP_ENGINE
+        if engine is None or not getattr(engine, "is_running", False):
+            return
+        seq = _bump_llamacpp_request_seq()
+        threading.Thread(target=_unload_llamacpp_after_idle,
+                         args=(seq,), daemon=True).start()
+
+
+def llamacpp_held() -> bool:
+    """True while a node execution is holding the generation server."""
+    return _LLAMACPP_HOLDS > 0
 
 
 def _bump_llamacpp_request_seq() -> int:
@@ -2681,6 +2890,10 @@ def _unload_llamacpp_after_idle(seq_at_schedule: int) -> None:
     if _LLAMACPP_UNLOAD_IDLE_SECONDS > 0:
         time.sleep(_LLAMACPP_UNLOAD_IDLE_SECONDS)
     with _LLAMACPP_LIFECYCLE_LOCK:
+        if _LLAMACPP_HOLDS > 0:
+            # A node execution is holding the server (a form pass asks the same
+            # model once per field).  The last unhold schedules this unload.
+            return
         if _LLAMACPP_REQUEST_SEQ != seq_at_schedule:
             return  # a newer request is using the engine - keep it loaded
         engine = LLAMACPP_ENGINE
@@ -2738,9 +2951,32 @@ async def shutdown_event():
         pass
 
 
+def _apply_residency_toggle_from_config() -> None:
+    """Apply the AI Settings toggle in THIS process (the gateway).
+
+    The gateway is a subprocess of the app, so main.py's ``set_resident_mode``
+    never reaches it; without this the generation holds fall back to the RAM
+    budget gate even when the operator forced the resident set on.
+    """
+    try:
+        from AI.config_loader import get_keep_engines_loaded
+        from AI.engine_residency import set_resident_mode
+        _keep = get_keep_engines_loaded()
+        if _keep is not None:
+            set_resident_mode(_keep)
+            _api_logger.info(
+                "[residency] gateway toggle applied: keep_engines_loaded=%s",
+                _keep,
+            )
+    except Exception as exc:  # noqa: BLE001 - never breaks gateway startup
+        _api_logger.debug("residency toggle from config skipped: %s", exc)
+
+
 @app.on_event("startup")
 async def startup_event():
     global OLLAMA_ENGINE, LLAMACPP_ENGINE, SETTINGS
+
+    _apply_residency_toggle_from_config()
 
     # Initialize Ollama Engine (using settings from LoOper config or defaults)
     try:

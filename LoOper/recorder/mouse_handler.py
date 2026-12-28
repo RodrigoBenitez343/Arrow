@@ -41,6 +41,15 @@ class MouseHandler:
                 self.drag_start = {'x': x, 'y': y}
                 print(f"📍 Drag start set at ({x}, {y})")
 
+    def cancel_pending(self):
+        """Forget the tracked press: the gesture was consumed elsewhere.
+
+        Used by a right-Ctrl drag that draws a visual-search box - that press
+        must never ALSO record as a click/drag_drop.
+        """
+        self.drag_start = None
+        self.pressed_button = None
+
     def handle_mouse_release(self, x, y, button):
         """
         Handle mouse release events

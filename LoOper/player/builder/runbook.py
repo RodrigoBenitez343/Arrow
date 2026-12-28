@@ -6,7 +6,7 @@ fields that describe it (aligned with ``node_templates.NODE_FIELDS``), and the
 cases it is for.
 
 Consumed by the analyst prompt (``capability_registry``), by the digest's node
-vocabulary, and rendered to ``docs/NODE_RUNBOOK.md``:
+vocabulary, and rendered to ``LoOper/docs/NODE_RUNBOOK.md``:
 
     python -m player.builder.runbook --write     # regenerate the doc
     python -m player.builder.runbook --print     # stdout
@@ -23,10 +23,10 @@ RUNBOOK: Dict[str, dict] = {
         "label": "Input",
         "purpose": (
             "Data injection / asking: resolves a value (agent slot, default, "
-            "carry, or a user question) and feeds it downstream; with "
-            "decision mode ON it also judges the value and routes true/false."
+            "carry, or a user question) and feeds it downstream; decision mode "
+            "also judges it and routes true/false."
         ),
-        "ports_in": ("input",),
+        "ports_in": ("input", "data"),
         "ports_out": ("output", "data"),
         "ports_out_modes": {"decision_mode / route_on_answer": ("true", "false")},
         "fields": {
@@ -52,6 +52,8 @@ RUNBOOK: Dict[str, dict] = {
             "accept_documents": "accept attached documents as the value",
             "tts_enabled": "speak the resolved value",
             "tts_text": "spoken text instead of the raw value",
+            "description": "what this slot is for, in full (the Builder "
+                           "fills it, the dialog edits it)",
         },
         "modes": {
             "passthrough": "data-only: resolves the value and forwards it; "
@@ -100,6 +102,9 @@ RUNBOOK: Dict[str, dict] = {
             "image_source": "the image to show in image render mode",
             "tts_enabled": "speak the result",
             "tts_text": "spoken text instead of the raw result",
+            "description": "what this result is, in full (the Builder fills "
+                           "it, the dialog edits it; the box and the digest "
+                           "quote it, so never a headline)",
         },
         "modes": {
             "agent_visible": "the agent (chat mode) can read this result",
@@ -121,8 +126,8 @@ RUNBOOK: Dict[str, dict] = {
         "label": "LLM",
         "purpose": (
             "Reasoning/generation: a prompt over a model; orchestrator_mode "
-            "morphs it into the goal-loop brain over the chains wired to its "
-            "tools port, with sub-brains on its brains port."
+            "makes it the goal-loop brain over chains wired to tools, with "
+            "sub-brains on brains."
         ),
         "ports_in": ("input", "prompt", "context"),
         "ports_out": ("output", "context"),
@@ -159,6 +164,7 @@ RUNBOOK: Dict[str, dict] = {
             "orch_headless": "run the orchestrator's web work headless",
             "use_llamacpp": "run against the built-in llama.cpp engine",
             "llamacpp_model_path": "GGUF file for the engine",
+            "llamacpp_kv_type": "KV cache quant level (auto/q8_0/f16/q4_0...)",
             "web_mode": "reason over the shared browser page",
             "semantic_description": "what this node does (agent routing)",
             "output_variable": "variable the answer publishes under",
@@ -168,6 +174,8 @@ RUNBOOK: Dict[str, dict] = {
             "typing_batch_size": "characters per batch when write_text types",
             "typing_batch_delay": "delay between typing batches (seconds)",
             "rag_top_k": "retrieved chunks fed from the direct RAG store",
+            "description": "what this step does, in full (the Builder fills "
+                           "it, the dialog edits it; the digest quotes it)",
         },
         "modes": {
             "vanilla": "orchestrator_mode OFF: one prompt over a model; "
@@ -196,9 +204,9 @@ RUNBOOK: Dict[str, dict] = {
         "label": "Code",
         "purpose": (
             "Deterministic logic: a self-contained Python script; data "
-            "travels through NAMED IO ports (the node's IO editor) — the "
-            "code reads the declared input variable(s) and sets the declared "
-            "output variable(s) (defaults: data in, result out)."
+            "travels through NAMED IO ports (the node's IO editor) — it reads "
+            "the declared input variables and sets the declared outputs "
+            "(defaults: data in, result out)."
         ),
         "ports_in": ("input",),
         "ports_out": ("output", "error"),
@@ -215,6 +223,8 @@ RUNBOOK: Dict[str, dict] = {
                            "the code reads"),
             "output_vars": ("declared named output ports (JSON [{name,type}]) "
                             "the code sets"),
+            "description": "what this step computes, in full (the Builder "
+                           "fills it, the dialog edits it)",
         },
         "modes": {
             "static": "the code text IS the program (named input var in, "
@@ -259,12 +269,49 @@ RUNBOOK: Dict[str, dict] = {
             "llm_use_vision": "let the evaluator read a screenshot too",
             "llm_timeout": "evaluator timeout in seconds",
             "code": "python for condition_type code: set result True/False",
+            "image_caption": "what the attached template image SHOWS (written "
+                             "once by the vision model; the description reads "
+                             "it instead of the file name)",
+            "image_path": "the template the check matches on screen (a "
+                          "captured trigger or a picked image file)",
+            "image_data": "a pasted template (base64), used when no file is set",
+            "threshold": "match score the template must reach",
+            "confidence": "OCR confidence a read must reach",
+            "timeout": "seconds the check waits for its condition",
+            "wait_time": "seconds a wait-type check pauses",
+            "max_attempts": "how many reads the check takes before failing",
+            "target_text": "the text the check looks for on screen",
+            "ocr_text": "text expected inside the picked OCR region",
+            "region": "the picked OCR search box (JSON [x,y,w,h]); blank = "
+                      "the whole screen",
+            "case_sensitive": "match the text's case exactly",
+            "target_x": "target box the scroll/layout check aligns to (x)",
+            "target_y": "target box y",
+            "target_w": "target box width",
+            "target_h": "target box height",
+            "web_timeout": "seconds the browser-page check waits",
+            "web_element_locator": "locator JSON of the element the web "
+                                   "check waits to appear",
+            "web_layout_locator": "locator JSON the web layout check scrolls "
+                                  "to",
+            "web_text_source": "page | element — where the page text check "
+                               "reads",
+            "web_text_locator": "locator JSON of the element whose text is read",
+            "web_target_text": "the text the page check looks for",
+            "web_js": "javascript for the browser_js check (truthy = true "
+                      "branch)",
+            "web_llm_prompt": "the page condition an LLM judges (web llm "
+                              "check)",
+            "web_llm_model": "provider:model for that web judgement",
+            "web_llm_engine": "ollama | llamacpp — where it runs",
+            "web_case_sensitive": "match the page text's case exactly",
             "description": "what this check decides (orchestrator routing "
                            "context)",
             "loop_type": "file-loop kind (while/until/...); with sequence_file "
                          "the node loops the file and exposes a single output",
             "loop_position": "where the loop sits relative to the file (pre/post)",
             "sequence_file": "the recording a FILE-LOOP conditional replays",
+            "loop_condition": "the criterion the loop re-checks each pass",
             "max_loops": "cap on loop passes for a file loop",
         },
         "modes": {
@@ -290,18 +337,21 @@ RUNBOOK: Dict[str, dict] = {
     "chain_import": {
         "label": "Chain Import",
         "purpose": (
-            "Composition: runs another chain file in place. classify_chain "
-            "decides its role: contains an orchestrator -> brain (brains "
-            "port), otherwise a deterministic chain (tools port)."
+            "Composition: runs another chain file in place; classify_chain "
+            "makes it a brain (orchestrator inside) or a tool chain."
         ),
         "ports_in": ("input",),
         "ports_out": ("output",),
         "fields": {
-            "chain_file_path": "the chain JSON to run",
+            "chain_file_path": "the chain JSON to run (the spelling a saved "
+                               "chain file uses)",
+            "chain_file": "the same path on a LIVE node (the canvas spelling)",
             "import_mode": "full / sequences_only / nodes_only",
             "loop_count": "how many times to run it",
             "prefix": "prefix added to the imported node names",
             "enabled": "temporarily bypass without deleting",
+            "description": "what this imported chain is for (orchestrator "
+                           "routing context)",
         },
         "modes": {
             "import_mode": "full | sequences_only | nodes_only — how much "
@@ -328,13 +378,30 @@ RUNBOOK: Dict[str, dict] = {
             "by the desktop recorder (clicks, typing, scrolls, drags)."
         ),
         "ports_in": ("input",),
-        "ports_out": ("output",),
+        "ports_out": ("output", "entity_exhausted", "fallback"),
         "fields": {
             "sequence_file": "the recording file",
             "description": "what the recording does (agent routing)",
             "loop_count": "run the recording N times",
             "extra_delay": "seconds between passes / before replay",
             "use_app_opened": "target the app this sequence opened",
+            "auto_scroll_repeat": "auto-scroll a repeating set to the rows "
+                                  "scrolled out of the list's viewport (on by "
+                                  "default; off = stop at the rows on screen)",
+            "click_drift_min": "min random px offset per click (0 = exact)",
+            "click_drift_max": "max random px offset per click (0 = exact)",
+            "branch_items": "toggles that ADD branch ports: entity_exhausted "
+                            "(nothing left to click in the Insert-marked "
+                            "repeating set) and fallback (a step could not be "
+                            "performed: no match, error, or its fallback "
+                            "sequence ran). A port only exists while its "
+                            "toggle is on; priority fallback > "
+                            "entity_exhausted > output.",
+            "step_match": "per-step match strictness: {step index: exact | "
+                          "high | medium | loose}. Each step runs ONE "
+                          "template check at that confidence (exact = element "
+                          "or identical pixels only); a miss FAILS the step "
+                          "and routes fallback - no looser check runs after it.",
         },
         "modes": {
             "element-first": "replays by re-finding the recorded UIA "
@@ -342,6 +409,11 @@ RUNBOOK: Dict[str, dict] = {
                              "moved window / scrolled list)",
             "visual": "clicks recorded with right-Ctrl (match='visual') "
                       "replay by template-matching the recorded image crop",
+            "captioned clicks": "a click with no UIA name keeps the crop it "
+                                "replays; Describe writes image_caption on "
+                                "the action (via the vision model) so the "
+                                "description says what the click targets "
+                                "instead of a bare coordinate",
             "repeating set": "Insert-marked rows: each pass clicks the "
                              "NEXT unclicked row of the recorded set",
             "app guard": "the recorded app (app_context) is verified and "
@@ -363,7 +435,8 @@ RUNBOOK: Dict[str, dict] = {
             "the CDP web recorder — element-targeted, cursor never hijacked."
         ),
         "ports_in": ("input",),
-        "ports_out": ("output", "ctx_out"),
+        "ports_out": ("output", "page_text", "page_html", "title", "url",
+                       "entity_exhausted"),
         "fields": {
             "session_file": "the web recording file (recordings live in "
                             "web_sequences/)",
@@ -376,9 +449,11 @@ RUNBOOK: Dict[str, dict] = {
             "native_actions": "trusted CDP input first (off = JS dispatch)",
             "repeat_mode": "count | repeating set (advance the entity set)",
             "extra_delay": "seconds before / between passes",
-            "extract_items": "page data captured after replay for ctx_out "
-                             "(page_text, page_html, title, url, "
-                             "entity_exhausted)",
+            "extract_items": "toggles that ADD output ports: page_text, "
+                             "page_html, title, url (data) and entity_exhausted "
+                             "(a BRANCH port taken instead of `output` once no "
+                             "repeating element is left to click). A port only "
+                             "exists while its toggle is on.",
         },
         "modes": {
             "dom replay": "acts on real elements in the shared browser "
@@ -399,8 +474,8 @@ RUNBOOK: Dict[str, dict] = {
         "label": "Form Filler",
         "purpose": (
             "Fills one page of a form with a small LLM: profiles the fields "
-            "(fields_include/skip), answers each one, verifies and repairs; "
-            "learned answers are reused so common fields stop re-generating."
+            "(fields_include/skip), answers each, verifies and repairs; "
+            "learned answers are reused."
         ),
         "ports_in": ("input", "ctx_in"),
         "ports_out": ("output", "ctx_out"),
@@ -413,6 +488,13 @@ RUNBOOK: Dict[str, dict] = {
             "model": "provider:model for the per-field answers",
             "verify": "verify each answer before submitting",
             "repair": "retry/repair failed fields",
+            "crag_enabled": "screen the retrieved context with CRAG before "
+                            "answering each field",
+            "crag_decompose_mode": "how CRAG splits the retrieval query "
+                                   "(excerption)",
+            "crag_top_k": "retrieved chunks kept per fill",
+            "description": "what this fill accomplishes (orchestrator "
+                           "routing context)",
         },
         "modes": {
             "web": "mode=web: fills the shared browser page",
@@ -445,6 +527,8 @@ RUNBOOK: Dict[str, dict] = {
             "goal_description": "the on-screen goal to locate (click target, "
                                "or drag source)",
             "target_description": "where a drag ends (drag only)",
+            "description": "what this grounded action does, in full (the "
+                           "Builder fills it, the dialog edits it)",
         },
         "modes": {
             "click / drag": "action_type: one grounded action per "
@@ -470,7 +554,7 @@ RUNBOOK: Dict[str, dict] = {
         "label": "Context",
         "purpose": (
             "Persistent memory across turns: stores turn records (SQLite) so "
-            "the next turn carries what happened (query/decision/tool/result)."
+            "the next turn carries what happened."
         ),
         "ports_in": ("ctx_in",),
         "ports_out": ("ctx_out",),
@@ -484,6 +568,10 @@ RUNBOOK: Dict[str, dict] = {
                         "reads and serves as its Documents stream",
             "skills": "JSON list of skill files / free-text notes served as "
                       "its Skills stream",
+            "index_ephemeral": "index this material for ONE run only "
+                               "(scraped, never read again)",
+            "description": "what this memory holds, in full (the Builder "
+                           "fills it, the dialog edits it)",
         },
         "modes": {
             "persistent": "keep turn records across runs (off = per-run)",
@@ -534,7 +622,9 @@ RUNBOOK: Dict[str, dict] = {
         ),
         "ports_in": ("input",),
         "ports_out": ("output",),
-        "fields": {"label": "what the MCP node is for"},
+        "fields": {"label": "what the MCP node is for",
+                   "description": "what this node does, in full (the Builder "
+                                  "fills it, the dialog edits it)"},
         "when_to_use": (
             "External tools served by an MCP server.",
         ),
@@ -550,7 +640,9 @@ RUNBOOK: Dict[str, dict] = {
         ),
         "ports_in": ("input",),
         "ports_out": ("output",),
-        "fields": {"label": "what the container groups"},
+        "fields": {"label": "what the container groups",
+                   "description": "what this subgraph does, in full (the "
+                                  "Builder fills it, the dialog edits it)"},
         "when_to_use": (
             "Grouping nodes into a reusable subgraph.",
         ),
@@ -570,6 +662,22 @@ PORT_RULES: Tuple[str, ...] = (
     "input(decision) CHECK, output SHOWS, context REMEMBERS.",
     "Conditional nodes expose `true` and `false` outputs; the unchosen branch "
     "is skipped.",
+    "A Web Sequence with the `entity_exhausted` toggle on exposes that BRANCH "
+    "output: execution follows it instead of `output` once the repeating "
+    "element set is done. Off = the port does not exist and `output` always "
+    "runs. Its page items (page_text/page_html/title/url) are DATA ports, "
+    "also only present while toggled on.",
+    "A desktop Sequence exposes the SAME branch ports when toggled on: "
+    "`entity_exhausted` (the Insert-marked repeating set has nothing left to "
+    "click) and `fallback` (a step could not be performed: no match, error, "
+    "or its fallback sequence ran). Per run the "
+    "node takes `fallback` > `entity_exhausted` > `output`; an untoggled or "
+    "unwired port never exists and `output` always runs.",
+    "Desktop Sequence steps carry a match strictness (`step_match`, set per "
+    "step in Sequence Properties -> Steps…): exact = element identity or "
+    "identical pixels only, high (default) = 0.85, medium 0.75, loose 0.65. "
+    "The chosen confidence is the ONLY check that runs - a miss is a hard "
+    "failure that routes `fallback`, never a looser lookalike click.",
     "The LLM node also takes `prompt` (text REPLACES its prompt template) and "
     "`context` (history/data) inputs; its `context` output feeds Context nodes "
     "and other LLMs.",
@@ -676,27 +784,40 @@ def purpose_line(node_type: str) -> str:
 #: One wiring note per node — the "connect what to what" half of the
 #: capability registry (the base rule output -> next input is implied).
 WIRE_NOTES: Dict[str, str] = {
-    "input": "output -> next input (exec); data -> an LLM's prompt port "
-             "(REPLACES the template); true/false ports when routing on "
-             "the answer",
+    "input": "output -> next input; data -> llm prompt (REPLACES it); "
+             "true/false when routing on the answer",
     "output": "only sinks: the last step's output -> input",
-    "llm": "output -> next input; context -> context node ctx_in; "
-           "input/prompt ports take a wired input's text",
+    "llm": "output -> next input; context -> ctx_in; prompt port takes "
+           "wired text",
     "conditional": "true -> continue, false -> the other branch",
-    "sequence": "output -> next input (replays its recorded actions)",
-    "web_sequence": "output -> next input (replays its web recording)",
-    "chain_import": "output -> next input; into an orchestrator's "
-                    "'tools' (chains) or 'brains' (sub-brains)",
-    "code": "NAMED IO ports only: previous -> first named input, first "
-            "named output -> next",
+    "sequence": "output -> next input (replays its recorded actions); "
+                "entity_exhausted -> loop exit; fallback -> repair path",
+    "web_sequence": "output -> next; entity_exhausted -> exit; page items own ports",
+    "chain_import": "output -> next; into tools (chains) or brains "
+                    "(sub-brains)",
+    "code": "NAMED IO only: previous -> first named input, first named "
+            "output -> next",
     "context": "ctx_in <- llm context outputs; ctx_out -> the llm that "
                "summarizes them",
-    "form_filler": "output -> next input (fills the form autonomously)",
+    "form_filler": "output -> next (fills the form)",
     "handle": "output -> next input (vision-grounded click/drag)",
     "mcp": "output -> next input (external tool call)",
     "container": "wire through its input/output",
     "action": "output -> next input (performs its one action)",
 }
+
+
+def _clip_words(text, limit):
+    """*text* on one line, cut at a WORD boundary (never mid-word).
+
+    A hard slice produced purposes ending in a broken word ("routes true/fl"),
+    which reads like a corrupted template to the model it is written for.
+    """
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0].rstrip(",;:—-")
+    return (cut or text[:limit]) + "…"
 
 
 def capability_registry() -> str:
@@ -718,14 +839,19 @@ def capability_registry() -> str:
         "'brains'.",
     ]
     for node_type, entry in RUNBOOK.items():
-        purpose = " ".join(str(entry.get("purpose") or "").split())[:110]
+        purpose = _clip_words(str(entry.get("purpose") or ""), 96)
         ports_in = ", ".join(entry.get("ports_in") or ())
         ports_out = ", ".join(entry.get("ports_out") or ())
         wire = WIRE_NOTES.get(node_type, "output -> next input")
         lines.append("- %s: %s | in(%s) out(%s) | %s"
                      % (node_type, purpose, ports_in or "none",
                         ports_out or "none", wire))
-    return "\n".join(lines)[:2500]
+    # 3000: the analyst prompt budget (test_builder_prompt_budget) and the
+    # vocabulary both bind — every node entry must survive the cut, because an
+    # entry lost to the cap reads as a node type that does not exist
+    # (``action`` and ``container`` were the casualties at 2560).  The full
+    # text is ~2.9k; the cap stays as a guard against runaway growth.
+    return "\n".join(lines)[:3000]
 
 
 def model_using_fields() -> List[str]:
@@ -764,12 +890,13 @@ An Arrow chain has two kinds of edge, and they are never interchangeable:
 
 ## How chains are built
 
-The builder chat is read-only: it explains a chain from its topology and
-never creates, edits, wires or records anything. Chains are authored on the
-canvas (nodes + their dialogs) and recorded with the recorders; the panel
-can load documents into a selected node's own field — a context node's
-Documents / Skills streams, an LLM's system message, a sequence's recording
-path.
+The builder chat changes only what the user SELECTED: `edit_node`
+writes declared settings on a selected node, `wire_nodes` connects or
+disconnects the wire between exactly two selected nodes. It never creates,
+deletes or records anything. Chains are authored on the canvas (nodes + their
+dialogs) and recorded with the recorders; the panel can load documents into a
+selected node's own field — a context node's Documents / Skills streams, an
+LLM's system message, a sequence's recording path.
 
 """
 
@@ -779,7 +906,7 @@ def _field_lines(fields: Dict[str, str]) -> List[str]:
 
 
 def render_markdown() -> str:
-    """The full, human-readable runbook (mirrored to docs/NODE_RUNBOOK.md)."""
+    """The full, human-readable runbook (mirrored to LoOper/docs/NODE_RUNBOOK.md)."""
     out: List[str] = [_DOC_HEADER]
 
     out.append("## Node reference\n")
@@ -845,8 +972,9 @@ def render_markdown() -> str:
 
 def _doc_path() -> str:
     import os
+    # LoOper/player/builder/runbook.py -> LoOper/ (the docs/ tree moved inside it).
     root = os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.dirname(os.path.abspath(__file__)))))
+        os.path.abspath(__file__))))
     return os.path.join(root, "docs", "NODE_RUNBOOK.md")
 
 

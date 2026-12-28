@@ -15,10 +15,10 @@ setlocal
 ::        Set SKIP_PHONE=1 to skip.
 ::    1. create the Python virtual environment and install dependencies
 ::    2. provide the llama.cpp engine: reuse an existing build, else build
-::       utils\llama.cpp (installing CMake + VS Build Tools when absent), else
+::       LoOper\utils\llama.cpp (installing CMake + VS Build Tools when absent), else
 ::       download a prebuilt llama.cpp release - so no compiler is ever required
 ::    3. DOWNLOAD the base models + browser the app needs:
-::         Laya decision engine, EmbeddingGemma, SmolLM3, LFM2.5-VL,
+::         Laya decision engine, EmbeddingGemma, Llama-3.2-3B, LFM2.5-VL,
 ::         LocateAnything, PaddleOCR (det/rec/cls), Vosk STT, Piper TTS,
 ::         Chrome for Testing + matching chromedriver (web automation)
 ::    4. set up the RDP sandbox session (OPTIONAL - needs Administrator)
@@ -130,7 +130,7 @@ if not defined IS_ADMIN (
   echo       ^(Re-run this file "as Administrator" only if you need the RDP agent sandbox.^)
   goto :after_rdp
 )
-set "RDPWRAP_BIN=%ROOT%utils\rdpwrap\bin"
+set "RDPWRAP_BIN=%ROOT%LoOper\utils\rdpwrap\bin"
 set "AGENT_USER=LoOperAgent"
 set "AGENT_PASS=LoOperPassword123!"
 
@@ -224,13 +224,13 @@ goto :eof
 
 :: ============================================================================
 ::  :build_llamacpp - provide the local inference engine.  Reuses an existing
-::  fork build; else builds utils\llama.cpp (its CMake + VS Build Tools
+::  fork build; else builds LoOper\utils\llama.cpp (its CMake + VS Build Tools
 ::  toolchain was already ensured up-front by :ensure_prereqs); else downloads
 ::  a prebuilt llama.cpp release.  Binaries are staged into LoOper\AI\bin AND
-::  left in utils\llama.cpp\build\bin (where the app looks in SOURCE mode).
+::  left in LoOper\utils\llama.cpp\build\bin (where the app looks in SOURCE mode).
 :: ============================================================================
 :build_llamacpp
-set "LLAMA_SRC=%ROOT%utils\llama.cpp"
+set "LLAMA_SRC=%ROOT%LoOper\utils\llama.cpp"
 set "LLAMA_BUILD=%LLAMA_SRC%\build"
 set "LLAMA_BIN=%LLAMA_BUILD%\bin"
 set "LLAMA_VK_BIN=%LLAMA_SRC%\build-vulkan\bin\Release"
@@ -353,8 +353,10 @@ call :get_laya_exe
 :: -- EmbeddingGemma (offline embeddings / RAG) --------------------------------
 call :getfile "https://huggingface.co/unsloth/embeddinggemma-300m-GGUF/resolve/6661a6504c30d8304af13455cb4a5d4f5bc6011f/embeddinggemma-300M-Q8_0.gguf" "%AI_MODELS%\embeddinggemma-300M-Q8_0.gguf"
 
-:: -- SmolLM3 (default chat / chain-router model) ------------------------------
-call :getfile "https://huggingface.co/ggml-org/SmolLM3-3B-GGUF/resolve/4965cb60b150737b68a0408c36aeefb65078f894/SmolLM3-Q4_K_M.gguf" "%AI_MODELS%\SmolLM3-Q4_K_M.gguf"
+:: -- Llama-3.2-3B-Instruct (default chat / chain-router model) ---------------
+::    Same model the installer bundles (build_pipeline/LoOperApp.spec); saved
+::    under the lowercase name the workspaces/configs refer to.
+call :getfile "https://huggingface.co/unsloth/Llama-3.2-3B-Instruct-GGUF/resolve/e7d0997e49c9cb00d88b4c1a6a16aa894b0bbc31/Llama-3.2-3B-Instruct-Q8_0.gguf" "%AI_MODELS%\llama-3.2-3b-instruct-q8_0.gguf"
 
 :: -- LFM2.5-VL (vision understanding) + vision projector ----------------------
 call :getfile "https://huggingface.co/LiquidAI/LFM2.5-VL-450M-GGUF/resolve/1abed04b6fe71314d8c446a1371c03d7c332266d/LFM2.5-VL-450M-Q8_0.gguf" "%LFM_DIR%\LFM2.5-VL-450M-Q8_0.gguf"
@@ -579,7 +581,7 @@ if defined LLAMA_BUILT (
 exit /b 0
 
 :find_llama_build
-set "LLAMA_SRC=%ROOT%utils\llama.cpp"
+set "LLAMA_SRC=%ROOT%LoOper\utils\llama.cpp"
 set "LLAMA_BUILT="
 set "LLAMA_NEEDS_BUILD="
 if exist "%LLAMA_SRC%\build-vulkan\bin\Release\llama-server.exe" set "LLAMA_BUILT=1"

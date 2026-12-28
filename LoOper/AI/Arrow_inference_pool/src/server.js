@@ -39,10 +39,29 @@ const backend = config.backend.url
     })
   : new EchoBackend();
 const engine = new PoolEngine(node, {
-  answerFn: (atom) => backend.generate(atom),
+  answerFn: (atom, opts) => backend.generate(atom, opts),
+  backend,
+  config,
   resultTimeout: config.result_timeout_ms,
 });
 node.setEngine(engine);
+
+// This node's LOCAL embedding model (the bundled embedding Gemma), used to
+// SERVE probes: it embeds leased context chunks and probe queries in-process.
+// ARROW_EMBED_URL points at llama.cpp's OpenAI-compatible /v1/embeddings.
+if (config.embed_url) {
+  engine.setEmbedder(async (texts) => {
+    const res = await fetch(config.embed_url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: texts, model: config.backend.model || 'embedding' }),
+    });
+    if (!res.ok) throw new Error(`embedding endpoint returned ${res.status}`);
+    const body = await res.json();
+    if (Array.isArray(body.data)) return body.data.map((d) => d.embedding || []);
+    return body.vectors || body.embeddings || [];
+  });
+}
 
 // ------------------------------------------------------------- http + ws
 const app = express();
@@ -65,6 +84,22 @@ function lastUser(messages) {
   return '';
 }
 
+// A prompt may embed its context ("material\n\nquestion"): the pool probes the
+// material and answers the trailing question/instruction, distributed over peers.
+function splitMaterial(prompt) {
+  const blocks = String(prompt || '').split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean);
+  if (blocks.length < 2) return null;
+  const last = blocks[blocks.length - 1];
+  const looksQuestion = /\?\s*$/.test(last)
+    || /^(what|who|when|where|why|how|which|whose|whom|is|are|was|were|does|do|did|can|could|should|would|list|summar|describe|explain|tell)\b/i.test(last)
+    || last.endsWith(':');
+  if (!looksQuestion) return null;
+  return {
+    question: last,
+    documents: [{ id: 'context', kind: 'context', text: blocks.slice(0, -1).join('\n\n') }],
+  };
+}
+
 function authenticate(req, res, next) {
   const header = String(req.headers.authorization || '');
   const apiKey = req.headers['x-api-key'] || (header.startsWith('Bearer ') ? header.slice(7) : null);
@@ -78,7 +113,18 @@ app.post('/v1/chat/completions', authenticate, async (req, res) => {
   try {
     const prompt = lastUser(req.body && req.body.messages) || String((req.body && req.body.prompt) || '');
     if (!prompt.trim()) return res.status(400).json({ error: 'no prompt in request' });
-    const text = await engine.complete(prompt);
+    let documents = Array.isArray(req.body && req.body.documents) && req.body.documents.length
+      ? req.body.documents
+      : null;
+    let question = prompt;
+    if (!documents) {
+      const derived = splitMaterial(prompt);
+      if (derived) {
+        question = derived.question;
+        documents = derived.documents;
+      }
+    }
+    const text = await engine.complete(question, { documents });
     res.json({
       object: 'chat.completion',
       model: (req.body && req.body.model) || config.backend.model || 'arrow',

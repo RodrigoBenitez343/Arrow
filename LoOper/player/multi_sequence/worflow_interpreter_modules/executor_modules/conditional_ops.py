@@ -520,8 +520,9 @@ class ConditionalMixin:
 
         def _capture_region():
             """Capture the screen region at the expected position."""
+            origin_x = origin_y = 0
             try:
-                screen = self.fallback_handler.template_matcher.capture_screen()
+                screen, origin_x, origin_y = self.fallback_handler.template_matcher.capture_screen_full()
             except Exception:
                 screen = None
             if screen is None:
@@ -553,9 +554,11 @@ class ConditionalMixin:
             except Exception:
                 return None
 
-            # Calculate region bounds centered on expected position
-            left = int(expected_x_i - (expected_w_i // 2))
-            top = int(expected_y_i - (expected_h_i // 2))
+            # Calculate region bounds centered on expected position.  The target
+            # is a SCREEN position while the capture covers the whole virtual
+            # desktop, which may start left of / above the primary display.
+            left = int(expected_x_i - (expected_w_i // 2)) - origin_x
+            top = int(expected_y_i - (expected_h_i // 2)) - origin_y
             right = int(left + expected_w_i)
             bottom = int(top + expected_h_i)
 
@@ -876,8 +879,9 @@ class ConditionalMixin:
             logger.warning("LLM conditional: no prompt configured")
             return False
         
-        llm_engine = str(conditional_node.get('llm_engine') or 'ollama').strip().lower()
+        llm_engine = str(conditional_node.get('llm_engine') or 'llamacpp').strip().lower()
         llm_model = str(conditional_node.get('llm_model') or conditional_node.get('model') or '').strip()
+        llm_kv_type = str(conditional_node.get('llm_kv_type') or '').strip()
         # A provider-prefixed model self-routes: the engine follows the
         # prefix, so the gateway leg (not the local GGUF path) serves it.
         try:
@@ -910,6 +914,20 @@ class ConditionalMixin:
                             "chain LLM node model %s", llm_model,
                         )
                         break
+            except Exception:
+                pass
+        if not llm_model and llm_engine in ('llamacpp', 'llama.cpp', 'llama_cpp'):
+            # The bundled engine ships GGUFs on disk: one of them beats the
+            # node answering False with "no model configured" every time.
+            try:
+                from AI.config_loader import llamacpp_models
+                _bundled = llamacpp_models()
+                if _bundled:
+                    llm_model = _bundled[0]
+                    logger.info(
+                        "LLM conditional: no model configured — using the "
+                        "bundled llama.cpp model %s", llm_model,
+                    )
             except Exception:
                 pass
         if not llm_model:
@@ -1021,7 +1039,7 @@ class ConditionalMixin:
         
         def _runner():
             try:
-                if llm_engine in ('llamacpp', 'llama.cpp', 'llama_cpp'):
+                if llm_engine in ('llamacpp', 'llama.cpp', 'llama_cpp', 'arrow-native'):
                     # Use llama.cpp endpoint via API — no timeout, wait for model
                     # Same path as regular LLM nodes: chat template applied,
                     # truncated generations continued until the model finishes,
@@ -1043,6 +1061,7 @@ class ConditionalMixin:
                         "gpu_layers": 0,
                         "threads": -1,
                         "context_size": 0,
+                        "kv_type": llm_kv_type,
                     }
                     if use_vision and images:
                         payload["images"] = images
@@ -1333,6 +1352,18 @@ class ConditionalMixin:
             branch = 'output' if result else 'route'
         elif loop_type in ('while_present', 'while_absent', 'until_present', 'until_absent') and (seq_file or chain_file):
             branch = 'output'
+        elif str(node.get('type')) == 'web_sequence':
+            # A web sequence whose 'entity_exhausted' toggle is ON routes to
+            # that port once the repeating-element set is done, and to its
+            # base 'output' while elements are still left to click.
+            branch = 'entity_exhausted' if result else 'output'
+        elif str(node.get('type')) == 'sequence':
+            # Desktop twin: the run itself reported the port it takes
+            # ('fallback' > 'entity_exhausted' > 'output').
+            branch = str(data.get('last_branch_port')
+                         or node.get('last_branch_port') or '')
+            if not branch:
+                branch = 'entity_exhausted' if result else 'output'
         else:
             # Determine which branch to follow based on result
             branch = 'true' if result else 'false'
@@ -1435,12 +1466,15 @@ class ConditionalMixin:
                 nd = self.workflow_graph.get(nid, {})
                 conns = nd.get('connections', {}) or {}
 
-                # Execution ports ONLY.  Data ports (ctx_out, tools, query,
+                # Execution ports ONLY.  Data ports (page_text, tools, query,
                 # ctx_in, context-to-non-context) carry data, never branch
-                # membership.  'context' is followed only toward context-type
-                # targets (mirrors _get_output_connected_nodes) so a Context
-                # node fed via the LLM 'context' port is still reachable.
-                EXEC_PORTS = ('output', 'true', 'false', 'error', 'route')
+                # membership.  'entity_exhausted' is a web-sequence BRANCH port
+                # (execution), so a branch sweep must follow it.  'context' is
+                # followed only toward context-type targets (mirrors
+                # _get_output_connected_nodes) so a Context node fed via the
+                # LLM 'context' port is still reachable.
+                EXEC_PORTS = ('output', 'true', 'false', 'error', 'route',
+                              'entity_exhausted', 'fallback')
 
                 # Check for dict-style connections (e.g. {'output': [{'node_id': '...'}]})
                 if isinstance(conns, dict):

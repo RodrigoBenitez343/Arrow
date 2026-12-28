@@ -2,8 +2,29 @@ import ast
 import os
 import logging
 import re
+import time
+
+from ....desktop_focus import wait_for_foreground_handoff
+from ....execution_overlay_bus import bus as _screen_bus
 
 logger = logging.getLogger(__name__)
+
+
+def _decision_detail(value, context):
+    """Text the decision model judges, from the node's value AND its wiring.
+
+    A decision Input is a gate over information inserted on its 'data' input
+    (a passthrough Input's 'data' output, an LLM's 'context' output).  The
+    criterion must see that information, so both parts are supplied; identical
+    text is kept once (a pure-carry node's value IS the wired context).
+    """
+    ctx = str(context or '').strip()
+    val = str(value or '').strip()
+    if not ctx:
+        return val
+    if not val or val == ctx:
+        return ctx
+    return f"CONTEXT:\n{ctx}\n\nVALUE:\n{val}"
 
 
 class InputMixin:
@@ -174,7 +195,7 @@ class InputMixin:
         elif agent_modifiable and agent_mode:
             _ctx = ""
             try:
-                _ctx = self._resolve_input_upstream_value(node)
+                _ctx = self._input_carry_value(node)
                 if _ctx is None:
                     _ctx = self.llm_executor.get_variable("_chain_input_context") or ""
             except Exception:
@@ -267,7 +288,7 @@ class InputMixin:
                 pass
             if _ctx is None:
                 try:
-                    _ctx = self._resolve_input_upstream_value(node)
+                    _ctx = self._input_carry_value(node)
                 except Exception:
                     _ctx = None
             if _ctx is None:
@@ -424,7 +445,16 @@ class InputMixin:
         # the true/false ports are only honoured when actually wired.)
         _branch_result = None
         if decision_mode:
-            _branch_result = self._evaluate_input_decision(node_data, result, node_id, stop_flag)
+            # The decision judges the information inserted on the 'data' input
+            # port (passthrough Input 'data' / LLM 'context' output) plus the
+            # node's own value — not the node's value alone.
+            _wired_ctx = None
+            try:
+                _wired_ctx = self._input_carry_value(node)
+            except Exception:
+                _wired_ctx = None
+            _branch_result = self._evaluate_input_decision(
+                node_data, result, node_id, stop_flag, context=_wired_ctx)
         elif route_on_answer and question_mode == 'yes_no' and str(result or '').strip():
             _branch_result = self._normalize_yes_no(str(result))
         if _branch_result is not None:
@@ -490,16 +520,23 @@ class InputMixin:
                     ah = self.action_handlers
                     if hasattr(ah, 'handle_type_string_action'):
                         logger.info("[INPUT] Typing %d chars on screen", len(result))
-                        ah.handle_type_string_action(
-                            0,
-                            {
-                                "text": result,
-                                "force_typing": True,
-                                "batch_size": 5,
-                                "batch_delay": 0.01,
-                            },
-                            stop_flag,
-                        )
+                        # Typing on the desktop IS a desktop action: leave the
+                        # screen for it, exactly like a sequence does.  With the
+                        # window up it can hold the keyboard focus a pop-up
+                        # handed to it, and the text lands in Arrow - the log
+                        # says "typed", the app the chain drives gets nothing.
+                        with _screen_bus.screen_access():
+                            wait_for_foreground_handoff(what="the typed text")
+                            ah.handle_type_string_action(
+                                0,
+                                {
+                                    "text": result,
+                                    "force_typing": True,
+                                    "batch_size": 5,
+                                    "batch_delay": 0.01,
+                                },
+                                stop_flag,
+                            )
                 except Exception as e:
                     logger.warning("[INPUT] Failed to type text on screen: %s", e)
             else:
@@ -814,8 +851,15 @@ class InputMixin:
         parts = [str(value or '')] + extracted
         return '\n'.join(p for p in parts if p).strip()
 
-    def _evaluate_input_decision(self, node_data, value, node_id, stop_flag):
-        """Judge the resolved value against the criterion; fail-closed default."""
+    def _evaluate_input_decision(self, node_data, value, node_id, stop_flag,
+                                 context=None):
+        """Judge the wired context + resolved value against the criterion.
+
+        ``context`` is the information arriving on the 'data' input port; it
+        joins the node's own value (see ``_decision_detail``) so a decision can
+        gate on data produced elsewhere.  Fail-closed default when there is
+        nothing to judge or no criterion.
+        """
         default = str(node_data.get('decision_default', False)).strip().lower() in ('true', '1', 'yes', 'on')
         criterion = str(node_data.get('decision_criterion') or '').strip()
         if not criterion:
@@ -824,9 +868,12 @@ class InputMixin:
                 node_id,
             )
             return default
-        detail = str(value or '')
+        detail = _decision_detail(value, context)
         if not detail.strip():
-            logger.info("[INPUT] Node %s: decision on an empty value — fail-closed default", node_id)
+            logger.info(
+                "[INPUT] Node %s: decision on an empty value and no wired "
+                "context — fail-closed default", node_id,
+            )
             return default
         evaluator = str(node_data.get('decision_evaluator') or 'llm').strip().lower()
         if evaluator == 'laya':
@@ -892,6 +939,7 @@ class InputMixin:
         import time
         engine = str(node_data.get('decision_engine') or 'llamacpp').strip().lower()
         model = str(node_data.get('decision_model') or '').strip()
+        decision_kv_type = str(node_data.get('decision_kv_type') or '').strip()
         # A provider-prefixed model self-routes: the engine follows the
         # prefix, so the gateway leg (not the local GGUF path) serves it.
         try:
@@ -934,7 +982,7 @@ class InputMixin:
 
         def _runner():
             try:
-                if engine in ('llamacpp', 'llama.cpp', 'llama_cpp'):
+                if engine in ('llamacpp', 'llama.cpp', 'llama_cpp', 'arrow-native'):
                     import requests as _requests
                     from ...llm_executor_resources.config_utils import (
                         get_default_api_url, resolve_llamacpp_model_path,
@@ -955,6 +1003,7 @@ class InputMixin:
                         "gpu_layers": 0,
                         "threads": -1,
                         "context_size": 0,
+                        "kv_type": decision_kv_type,
                     }
                     resp = _requests.post(f"{api_url}/llamacpp/generate", json=payload, timeout=None)
                     if resp.status_code == 200:
@@ -1018,6 +1067,21 @@ class InputMixin:
                 return False
         return True
 
+    def _input_carry_value(self, node):
+        """Value arriving on the Input node's 'data' input port.
+
+        Falls back to the legacy 'input' edge for chains wired before the
+        data input port existed.  ``None`` when neither carries a value.
+        """
+        for port in ('data', 'input'):
+            try:
+                value = self._resolve_input_upstream_value(node, port=port)
+            except Exception:
+                value = None
+            if value not in (None, ''):
+                return value
+        return None
+
     def _resolve_input_upstream_value(self, node, port='input'):
         """Resolve the value carried on this node's upstream ``port`` connection.
 
@@ -1078,9 +1142,9 @@ class InputMixin:
         correct text from ``chain_context`` (which carries ``_chain_input_context``
         — the original input that reached the parent router).
 
-        Prefers the already-running llama.cpp server (SmolLM3) when available
-        through the ``_llamacpp_server_url`` variable. Falls back to
-        ``OllamaClient`` via the API gateway otherwise.
+        Prefers the already-running llama.cpp server (BitNet, via the
+        Arrow Native engine) when available through the ``_llamacpp_server_url``
+        variable. Falls back to ``OllamaClient`` via the API gateway otherwise.
 
         Example:
           Label: "Search query"
@@ -1207,12 +1271,12 @@ class InputMixin:
         # ── Call the canonical inference path ──
         # Full app: HTTP POST to the FastAPI /llamacpp/generate gateway.
         # Exported agent (ARROW_DIRECT_ENGINE=1): in-process transport seam —
-        # same payload semantics (SmolLM3, messages, 256 max tokens, 0.1 temp).
+        # same payload semantics (BitNet, messages, 256 max tokens, 0.1 temp).
         try:
             from ...llm_executor_resources.config_utils import get_default_api_url
 
             payload = {
-                "model": "SmolLM3-Q4_K_M.gguf",
+                "model": "BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf",
                 "messages": messages,
                 "max_tokens": 256,
                 "temperature": 0.1,

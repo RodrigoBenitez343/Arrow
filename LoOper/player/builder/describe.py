@@ -18,14 +18,19 @@ the description is reproducible and the model's prose can be checked against
 it.
 """
 
+import ast
 import json
 import os
+import re
+from types import SimpleNamespace
+
+from player.code_agent_ops.constants import code_language
 
 from . import artifacts as _artifacts
 from . import ports as _ports
 from . import runbook as _runbook
 from .errors import BuilderCanvasError
-from .node_templates import LONG_FIELDS
+from .node_templates import LONG_FIELDS, fields_of
 
 #: The digest is clipped (explicitly) at this size; drill-down scopes exist
 #: for anything the clip cuts.
@@ -80,13 +85,154 @@ def _value(node, *names):
     return '', ''
 
 
-def _code_head(code, limit=130):
+def _choice_labels(raw, limit=8):
+    """The choice NAMES stored in ``choices``, read as tolerantly as the dialog.
+
+    Chains hold canonical JSON (``[{"label", "value"}, …]``), but the dialog
+    also accepts Python literals and the old comma/newline free text, so the
+    describer must not choke on those shapes either.  The DEFAULT ``"[]"`` is
+    a non-empty STRING that parses to an empty list: printing it raw said
+    "one of []" on every input node of every chain.
+    """
+    data = None
+    if isinstance(raw, (list, tuple)):
+        data = list(raw)
+    else:
+        text = str(raw or '').strip()
+        if text:
+            for loader in (json.loads, ast.literal_eval):
+                try:
+                    data = loader(text)
+                    break
+                except Exception:
+                    data = None
+            if isinstance(data, str):
+                data = [data]
+            if data is None:
+                # Split a newline/pipe block only on those separators (a comma
+                # inside a label survives); a single line is comma split.
+                sep = r"[\n|]+" if re.search(r"[\n|]", text) else r","
+                data = [p for p in re.split(sep, text) if p.strip()]
+    if isinstance(data, dict):
+        data = list(data.items())
+    names = []
+    for item in (data or []):
+        if isinstance(item, dict):
+            name = str(item.get('label') or item.get('value') or '').strip()
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            name = str(item[0]).strip()
+        else:
+            name = str(item).strip().strip('"\'').strip()
+        if name and name not in names:
+            names.append(name)
+    return names[:limit]
+
+
+def _code_head(code, limit=130, markers=('#')):
     """The first line of code that says something (comments are skipped)."""
     for line in str(code or '').splitlines():
         text = line.strip()
-        if text and not text.startswith('#'):
+        if text and not text.startswith(markers):
             return _clip_text(text, limit)
     return _clip_text(str(code or '').strip(), limit)
+
+
+def _js_head(code, limit=130):
+    """The first line of page JavaScript that says something.
+
+    JavaScript comments open with ``//`` (or a ``*`` continuation inside a
+    block), not ``#``: the default snippet in the node is all comment, so a
+    ``#``-only check quoted the explaining comment and never the test.
+    """
+    return _code_head(code, limit, ('//', '/*', '*', '*/'))
+
+
+def _result_line(code, limit=130):
+    """The statement of a code check that DECIDES: the one setting ``result``.
+
+    A check's first line is usually preparation (``data = str(input_data)
+    .lower()``); quoting that named the setup instead of the criterion, so a
+    reader learned that something was computed and not what was tested.  The
+    LAST assignment wins because it is the one the branch reads; a snippet
+    without one falls back to its last statement, which is where a check
+    returns.
+    """
+    lines = [line.strip() for line in str(code or '').splitlines()]
+    lines = [line for line in lines if line and not line.startswith('#')]
+    for line in reversed(lines):
+        if re.match(r'^(result|return)\b', line):
+            return _clip_text(line, limit)
+    return _clip_text(lines[-1], limit) if lines else ''
+
+
+#: Lines of a classification prompt that say HOW to answer, not what to decide.
+_CLASSIFIER_NOISE = re.compile(
+    r'^(you are|respond|answer|reply|return|output|print|do not|don.t|never|'
+    r'no other|only|use |keep |follow |format|think|be |the response)',
+    re.IGNORECASE)
+#: An unedited criterion: the template's ``[describe the condition here]``.
+_CRITERION_SLOT = re.compile(r'^\[[^\]]*\]$')
+
+
+def _criterion(text, limit=140):
+    """The CONDITION out of a classification prompt (never the boilerplate).
+
+    A model check is prompted like a classifier — "You are a strict routing
+    classifier. Respond with EXACTLY one word..." — and the criterion is one
+    line somewhere after that.  Quoting from the top spent the whole budget on
+    the instructions, so the condition itself never reached the description.
+    The labelled line is taken first; otherwise the instruction lines are
+    dropped and what is left is the question being asked.
+    """
+    raw = str(text or '')
+    labelled = re.search(
+        r'condition[^:\n]*[:\-]\s*(.+)', raw, re.IGNORECASE | re.DOTALL)
+    if labelled:
+        raw = labelled.group(1)
+    keep = []
+    for line in raw.splitlines():
+        text_line = ' '.join(line.split())
+        if not text_line or _CLASSIFIER_NOISE.match(text_line):
+            continue
+        keep.append(text_line)
+    text = ' '.join(keep).strip()
+    if _CRITERION_SLOT.match(text):
+        return ''            # still the template: no criterion was written
+    return _clip_text(text or '', limit)
+
+
+def _template(props):
+    """How a check names the picture it looks for ('' when none is attached)."""
+    img = _image_label(props)
+    if img:
+        return 'the image %s' % _quoted(img)
+    if str((props or {}).get('image_path') or '').strip():
+        # An attached crop nobody could name (no caption, no usable file name).
+        # It is still a picture, so the sentence must not claim otherwise.
+        return 'the captured screen region'
+    if str((props or {}).get('image_data') or '').strip():
+        return 'the image pasted into the node'
+    return ''
+
+
+def _quoted(text):
+    """*text* as one value inside a sentence, in the quote style that fits.
+
+    A criterion is often a sentence that quotes its own target ("the text \"x\"
+    is visible"); wrapping that in double quotes again read as a typo, so such a
+    text is quoted with single ones instead.
+    """
+    text = str(text or '').strip().rstrip('.')
+    if '"' in text:
+        return "'%s'" % text if "'" not in text else text
+    return '"%s"' % text
+
+
+def _spot(props):
+    """A layout check's target rectangle as ``x, y, w, h`` ('' when unset)."""
+    parts = [str((props or {}).get(name) or '').strip()
+             for name in ('target_x', 'target_y', 'target_w', 'target_h')]
+    return ', '.join(parts) if all(parts) else ''
 
 
 def _locator_text(raw):
@@ -125,12 +271,94 @@ def _json_list(value):
             if str(item).strip()] if isinstance(data, list) else []
 
 
+#: A captured trigger's file name: a timestamp, never a description
+#: (``trigger_1763....png``, written by trigger_dialogs.py).
+_TRIGGER_NAME = re.compile(r'^trigger_?\d+\.(png|jpg|jpeg|bmp)$', re.IGNORECASE)
+
+
 def _image_label(props):
-    """A visual check's target by the file it looks for (basename, not path)."""
-    path = str((props or {}).get('image_path') or '').strip()
+    """What a visual check looks for: the vision caption, else the file name.
+
+    The caption is written ONCE by the bundled LFM2.5-VL when the author
+    attaches the image (``AI/vision_caption.py``); it says what the crop shows
+    ("Apply button"), which is the fact the reader needs.  Without one, the
+    file name is used — except a captured trigger, whose name is a timestamp
+    and described nothing (every image check read "checks that the image
+    trigger_1763....png is on the screen").
+    """
+    props = props or {}
+    caption = ' '.join(str(props.get('image_caption') or '').split())
+    if caption:
+        return _clip_text(caption, 80)
+    path = str(props.get('image_path') or '').strip()
     if not path:
         return ''
-    return _clip_text(os.path.basename(path.replace('\\', '/')), 50)
+    name = os.path.basename(path.replace('\\', '/'))
+    if _TRIGGER_NAME.match(name):
+        return ''
+    return _clip_text(name, 50)
+
+
+#: What the describe pass appends to an intent to name the MECHANISM.  The
+#: panel writes that rendered line back into the node's ``description``
+#: (``builder_panel._write_descriptions``), so it is also how a sentence the
+#: pass produced is told apart from an author's own wording.
+DERIVED_MARKERS = (' — actions: ', ' — runs Python', ' — runs JavaScript')
+
+
+def split_description(description):
+    """``(intent, derived)`` out of a node's ``description`` property.
+
+    ``derived`` is True when the text carries the mechanism this module appends
+    itself, i.e. the sentence came from a describe pass and is NOT an author's
+    wording: it may be written again.  Without this the two readings collided —
+    the pass wrote its line back into the property, the next pass read it as an
+    authored intent and appended the mechanism a second and third time
+    (measured on a real chain: the same sentence three times in one label).
+    """
+    text = ' '.join(str(description or '').split())
+    for marker in DERIVED_MARKERS:
+        cut = text.find(marker)
+        if cut > 0:
+            return text[:cut].rstrip(), True
+    return text, False
+
+
+#: The heads of the sentences ``acting`` itself derives for an LLM node.  A
+#: stored ``description`` beginning with one is a previous describe pass's OWN
+#: line (no purpose was derived — the intent call failed, or the chain was
+#: described before LLM nodes had intents): it is not author wording, must not
+#: block a purpose pass, and must never be quoted back as an intent — the
+#: sentence would then contain itself.
+LLM_MECHANISM_HEADS = ('writes text with the ',
+                       'routes the work as an orchestrator')
+
+#: The seam between a derived purpose clause and the mechanism in a stored LLM
+#: sentence: ``<purpose> — writes text with the model "…"``.  The seam never
+#: occurs in the deterministic sentence (it STARTS with the mechanism), so a
+#: clause before it is always a purpose a pass derived.
+_LLM_INTENT_SEAM = ' — writes text with'
+
+
+def llm_description(props):
+    """``(intent, author_wrote)`` out of an LLM node's ``description``.
+
+    Three kinds of text live in that property: the author's own wording (the
+    dialog edits it — it wins and is never rewritten), a purpose clause a pass
+    derived from the prompt followed by the mechanism seam, or a pass's own
+    deterministic sentence.  ``author_wrote`` is True only for the first: the
+    describe pass re-derives the other two (``staged.meaning_jobs``), and
+    quoting its own line back as an intent would print it twice.
+    """
+    text = ' '.join(str((props or {}).get('description') or '').split())
+    if not text:
+        return '', False
+    if text.startswith(LLM_MECHANISM_HEADS):
+        return '', False
+    seam = text.find(_LLM_INTENT_SEAM)
+    if seam > 0:
+        return text[:seam].rstrip(), False
+    return text, True
 
 
 def _branch_targets(node, snapshot):
@@ -144,7 +372,8 @@ def _branch_targets(node, snapshot):
         return ''
     legs = []
     for role, word in ((_ports.BRANCH_TRUE, 'true'),
-                       (_ports.BRANCH_FALSE, 'false')):
+                       (_ports.BRANCH_FALSE, 'false'),
+                       (_ports.BRANCH_EXHAUSTED, 'exhausted')):
         names = []
         for edge in snapshot.edges:
             if (edge.src_id != node.id or edge.src_role != role
@@ -157,6 +386,139 @@ def _branch_targets(node, snapshot):
         legs.append('%s → %s' % (word, ', '.join(names) if names
                                  else 'nothing (dead end)'))
     return ' — %s' % '; '.join(legs)
+
+
+#: What a DESKTOP check looks for, grouped the way the engine dispatches it
+#: (``conditional_ops._evaluate_conditional`` maps presence/absence/ocr onto
+#: ``presence_trigger`` / ``absence_trigger`` / ``ocr_trigger``).  A token left
+#: out of these groups fell through to "branches on the condition ..." — the
+#: mechanism, never the thing being evaluated.
+_DESKTOP_PRESENCE = ('presence', 'presence_trigger', 'wait_presence',
+                     'visual', 'visual_trigger')
+_DESKTOP_ABSENCE = ('absence', 'absence_trigger', 'wait_absence')
+_DESKTOP_OCR = ('ocr', 'ocr_trigger', 'ocr_text', 'text', 'text_present')
+_DESKTOP_LAYOUT = ('layout_match', 'layout_match_trigger',
+                   'layout_match_conditional')
+
+#: The node lists a CHAIN IMPORT CARRIES — the imported chain itself, stored in
+#: the parent chain file (a chain import is a chain used as one node).  Mapped
+#: to the builder's short type so every carried node is described by the same
+#: sentence it would get on a canvas.  One list, shared with ``artifacts``:
+#: two copies drifted apart means a file and its carried copy disagree.
+_CHAIN_LISTS = _artifacts.CHAIN_LISTS
+
+
+def _carried_chain(props, limit=4, each=60):
+    """What the chain a node IMPORTS does, from the copy that node carries.
+
+    A chain import holds the referenced chain's whole node lists, so the
+    sentence survives the referenced file being moved away.  The imported
+    chain's own description is the better source and is asked first
+    (``artifacts.chain_behavior``); this is what answers when there is none.
+    Nested imports are skipped: what they run lives in their own file, and
+    following them would describe a chain the reader is not looking at.
+    """
+    props = props or {}
+    trail = []
+    for key, kind in _CHAIN_LISTS:
+        entries = props.get(key)
+        if not isinstance(entries, (list, tuple)):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            sentence = ' '.join(str(acting(SimpleNamespace(
+                type=kind, name=str(entry.get('name') or ''),
+                properties=entry)) or '').split())
+            if not sentence or sentence in trail:
+                continue
+            trail.append(_clip_text(sentence, each))
+            if len(trail) >= limit:
+                return trail
+    return trail
+
+
+#: The engines whose RUNTIME model is the GGUF file, not the ``model``
+#: property: ``LLMNode.execute_llm`` routes a ``use_llamacpp`` node to
+#: ``_execute_llamacpp``, which sends ``llamacpp_model_path`` to the gateway
+#: and never reads ``model``; arrow-native forces its bundled GGUF the same
+#: way.  The dialog HIDES the model combo for these engines, so ``model``
+#: keeps the stale text of the previous engine pick (or nothing at all) —
+#: reporting it named a model the run never used (NGUI
+#: nodes_resources/llm_node.py, graph_elements/node_operations_modules/llm.py).
+_LOCAL_ENGINES = ('llamacpp', 'arrow-native')
+
+
+def _runtime_model(props):
+    """The model string the RUN sends to its engine ('' when it decides).
+
+    Mirrors ``LLMNode.execute_llm``: a local engine sends its GGUF and the
+    ``model`` property is inert there; every other engine (Ollama, a BYOK
+    provider) runs ``model``.
+    """
+    engine = str(props.get('engine') or '').strip().lower()
+    if not (_truthy(props.get('use_llamacpp')) or engine in _LOCAL_ENGINES):
+        return str(props.get('model') or '').strip()
+    return str(props.get('llamacpp_model_path') or '').strip()
+
+
+#: What the node's external reader IS — the executor's own dispatch
+#: (llm_executor_resources/inputs.get_input_text): the radios the dialog
+#: offers plus the legacy values older chains still carry.  OCR reads the
+#: screen, or the browser element in web mode — hence the pair.
+_INPUT_READERS = {
+    'ocr': ('reads the page by OCR first', 'reads screen text by OCR first'),
+    'page_text': 'reads the page text first',
+    'clipboard': 'reads the clipboard first',
+    'previous': 'reads the upstream value first',
+    'previous_node': 'reads the upstream value first',
+    'input': 'reads the wired value first',
+    'input_node': 'reads the wired value first',
+    'context': 'reads the context pool first',
+}
+
+
+def _input_reader(props):
+    """The node's own input reader in the executor's words ('' when none)."""
+    source = str(props.get('input_source') or '').strip().lower()
+    if not source or source == 'none':
+        return ''
+    phrase = _INPUT_READERS.get(source)
+    if phrase is None:
+        return ''
+    if isinstance(phrase, tuple):
+        return phrase[0] if _truthy(props.get('web_mode')) else phrase[1]
+    return phrase
+
+
+def _llm_wires(snapshot, node):
+    """What the wires into prompt/context say about this node's task.
+
+    A value wired to the prompt port REPLACES the node's template, and the
+    context port carries the material the run reasons over — neither shows in
+    the node's own settings, so a sentence read from settings alone described
+    a node whose real instruction or source material lives on a wire.
+    """
+    wired = {}
+    for edge in snapshot.data_in_edges(node.id):
+        # The edge ENTERS this node, so the feed is its SOURCE, not the port
+        # this node owns.
+        peer = snapshot.node(edge.src_id)
+        if peer is not None:
+            wired.setdefault(str(edge.dst_port), []).append(peer)
+
+    def _names(peers):
+        return ', '.join('"%s"' % _clip_text(peer.name or peer.type or peer.id,
+                                             40) for peer in peers[:3])
+
+    bits = []
+    if wired.get('prompt'):
+        bits.append('the wired prompt from %s replaces its template'
+                    % _names(wired['prompt']))
+    if wired.get('context'):
+        bits.append('it reasons over the context from %s'
+                    % _names(wired['context']))
+    return bits
 
 
 def acting(node, snapshot=None):
@@ -178,25 +540,76 @@ def acting(node, snapshot=None):
 
     if ntype == 'input':
         _n, label = _value(node, 'label', 'variable_name', 'name')
+        _n, default = _value(node, 'default_value')
         _n, asked = _value(node, 'user_prompt')
-        _n, choices = _value(node, 'choices')
+        choices = _choice_labels(props.get('choices'))
+        qmode = str(props.get('question_mode') or 'text').strip().lower()
+        decides = _truthy(props.get('decision_mode'))
+        routes = decides or _truthy(props.get('route_on_answer'))
+        passthrough = _truthy(props.get('passthrough'))
         bits = []
-        if _truthy(props.get('decision_mode')):
-            _n, criterion = _value(node, 'decision_criterion', 'web_llm_prompt')
-            bits.append('asks the user and routes on the answer%s'
-                        % ((': "%s"' % _clip_text(criterion, 90))
-                           if criterion else ''))
+        # How the value is RESOLVED — the executor's own cascade
+        # (``input_ops.InputMixin``): the agent fills it, the user is asked,
+        # the default is used as-is, or the input is carried.  Naming the
+        # strategy IS the description of an input node: one whose default is
+        # set never opens a dialog, and a bare one carries upstream.  The old
+        # line read "supplies the value \"input\"" for all of them.
+        if _truthy(props.get('agent_modifiable')):
+            bits.append('the agent fills it from the label and the chain '
+                        'context')
         elif asked:
-            bits.append('asks the user "%s"' % _clip_text(asked, 100))
-        if choices:
-            bits.append('one of %s' % _clip_text(choices, 120))
-        if _truthy(props.get('web_mode')):
-            bits.append('answered in the browser')
-        bits.append('passed straight through'
-                    if _truthy(props.get('passthrough'))
-                    else 'TYPED on the real desktop')
-        return ('supplies the value "%s" — %s'
-                % (_clip_text(label or 'input', 70), '; '.join(bits)))
+            if qmode == 'yes_no':
+                bits.append('asks the user the yes/no question %s'
+                            % _quoted(_clip_text(asked, 90)))
+            elif choices and qmode == 'choice':
+                bits.append('asks the user%s to pick one of %s'
+                            % ((' "%s"' % _clip_text(asked, 60)) if asked
+                               else '',
+                               ', '.join('"%s"' % _clip_text(c, 30)
+                                         for c in choices)))
+            else:
+                bits.append('asks the user %s'
+                            % _quoted(_clip_text(asked, 100)))
+            if default:
+                bits.append('falling back to "%s" on an empty answer'
+                            % _clip_text(default, 60))
+        elif default:
+            bits.append('takes "%s" as-is' % _clip_text(default, 70))
+        else:
+            bits.append('carries the upstream value or the chain context, '
+                        'and fails when neither exists')
+        if routes:
+            if decides:
+                _n, criterion = _value(node, 'decision_criterion',
+                                       'web_llm_prompt')
+                bits.append(('judges the value against %s and routes '
+                             'true/false' % _quoted(_clip_text(criterion, 90)))
+                            if criterion else
+                            'judges the value itself and routes true/false')
+                if _truthy(props.get('decision_default')):
+                    bits.append('falling back to the false branch when the '
+                                'judgement fails')
+            else:
+                bits.append('routes true/false on the answer')
+        media = [kind for kind, flag in (('images', 'accept_images'),
+                                         ('documents', 'accept_documents'))
+                 if _truthy(props.get(flag))]
+        if media:
+            bits.append('also accepts %s' % ' and '.join(media))
+        if asked and _truthy(props.get('tts_enabled')):
+            bits.append('speaks the question aloud')
+        if passthrough:
+            bits.append('passed straight through')
+        elif _truthy(props.get('web_mode')):
+            # ``web_mode`` types into the browser's editable instead of the
+            # desktop — and is ignored while passthrough types nothing.
+            bits.append('typed into the browser instead of the desktop')
+        else:
+            bits.append('TYPED on the real desktop')
+        head = ('supplies the value "%s"' % _clip_text(label, 70)) if label \
+            else ''
+        return _clip_text(' — '.join(
+            part for part in (head, '; '.join(bits)) if part), 1500)
     if ntype == 'output':
         _n, label = _value(node, 'label', 'variable_name')
         _n, spoken = _value(node, 'tts_text')
@@ -211,15 +624,28 @@ def acting(node, snapshot=None):
                     % ((' towards "%s"' % _clip_text(goal, 120)) if goal
                        else ', with a trace'))
         _n, described = _value(node, 'semantic_description')
-        _n, model = _value(node, 'model')
+        intent, _author = llm_description(props)
+        model = _runtime_model(props)
         _n, instruction = _value(node, 'prompt', 'system_message')
         _n, out_var = _value(node, 'output_variable')
         head = _clip_text(described or instruction, 130)
-        bits = ['writes text with the %s'
-                % (('model "%s"' % _clip_text(model, 60)) if model
-                   else 'default model')]
+        bits = []
+        if intent:
+            # What the node was built to do LEADS — the purpose clause a pass
+            # derived from its prompt, or the author's own wording — with the
+            # mechanism (model, instruction, reader) after it, exactly as a
+            # recording's actions follow its intent.
+            bits.append(_clip_text(intent, 600))
+        bits.append('writes text with the %s'
+                    % (('model "%s"' % _clip_text(model, 60)) if model
+                       else 'default model'))
         if head:
             bits.append('from "%s"' % head)
+        reader = _input_reader(props)
+        if reader:
+            bits.append(reader)
+        if snapshot is not None:
+            bits.extend(_llm_wires(snapshot, node))
         if _truthy(props.get('write_text')):
             bits.append('and types it into the active window')
         elif _truthy(props.get('use_vision')):
@@ -232,6 +658,10 @@ def acting(node, snapshot=None):
         lowered = kind.lower()
         where = _branch_targets(node, snapshot)
         tail = ' and sends execution down true or false%s' % where
+        # The engine decides web mode from ``web_mode`` FIRST and only falls back
+        # to the type (``conditional_ops._is_web_conditional``); reading the type
+        # alone described a web check as a desktop look-up for a picture.
+        web = _truthy(props.get('web_mode')) or lowered == 'web'
         # A file-loop repeats its inner chain while a condition holds; that
         # condition lives in ``loop_condition`` (NOT the visual fields), so it
         # is read first — otherwise every loop said 'loops while "the criterion"'.
@@ -248,7 +678,7 @@ def acting(node, snapshot=None):
                                         120),
                        (' (up to %s times)' % _clip_text(tries, 6))
                        if tries not in ('', '0') else '', where))
-        if lowered == 'web':
+        if web:
             # ``web_condition_type`` is the MECHANISM; the engine
             # (``web_conditions.evaluate``) dispatches on several alias names per
             # variant.  Map EVERY alias to the condition it checks — a variant
@@ -262,10 +692,14 @@ def acting(node, snapshot=None):
                 if to not in ('', '0') else ''
             if check in ('element_located', 'element', 'visual',
                          'visual_trigger'):
-                target = _locator_text(props.get('web_element_locator'))
-                return ('checks that the element %s is on the page%s%s'
-                        % ('"%s"' % target if target
-                           else 'it was picked for this check', when, tail))
+                target = (_locator_text(props.get('web_element_locator'))
+                          or _clip_text(props.get('web_target_text') or '', 60))
+                if not target:
+                    return ('looks for a page element, but none is picked — the '
+                            'check can never match, so every pass takes the '
+                            'false branch%s' % tail)
+                return ('checks that the element "%s" is on the page%s%s'
+                        % (target, when, tail))
             if check in ('text_present', 'text', 'loop', 'conditional_loop'):
                 # The text to look for lives in ``web_target_text`` and the
                 # scope in ``web_text_locator``/``web_text_source`` (page vs
@@ -276,14 +710,18 @@ def acting(node, snapshot=None):
                 span = (' in the element "%s"' % on_el) if on_el else (
                     ' in the selected element'
                     if str(scope or '').lower() == 'element' else '')
-                return ('checks that the page shows the text %s%s%s%s'
-                        % ('"%s"' % _clip_text(want, 60) if want
-                           else 'it expects', span, when, tail))
+                if not want:
+                    return ('looks for page text, but no target text is set — '
+                            'the check can never match%s%s' % (span, tail))
+                return ('checks that the page shows the text "%s"%s%s%s'
+                        % (_clip_text(want, 60), span, when, tail))
             if check in ('browser_js', 'js', 'code', 'code_condition'):
-                js = _value(node, 'web_js')[1]
-                return ('runs a page script %s in the browser and takes the '
-                        'true branch when it returns truthy%s'
-                        % ('"%s"' % _code_head(js) if js else 'it holds', tail))
+                js = _js_head(props.get('web_js'))
+                if not js:
+                    return ('runs a page script, but no script is set — the '
+                            'check can never match%s' % tail)
+                return ('runs a page script "%s" in the browser and takes the '
+                        'true branch when it returns truthy%s' % (js, tail))
             if check in ('layout_match', 'layout'):
                 target = _locator_text(props.get('web_layout_locator')
                                        or props.get('web_element_locator'))
@@ -292,66 +730,121 @@ def acting(node, snapshot=None):
                         % ('"%s"' % target if target else 'it was picked',
                            when, tail))
             if check in ('llm', 'llm_condition', 'ai'):
-                asked = _value(node, 'web_llm_prompt', 'llm_prompt')[1]
-                return ('asks the model %s about the page and branches on the '
-                        'answer%s'
-                        % ('"%s"' % _clip_text(asked, 120) if asked
-                           else 'whether its condition holds', tail))
+                asked = _criterion(props.get('web_llm_prompt')
+                                   or props.get('llm_prompt'))
+                if not asked:
+                    return ('asks the model about the page, but no criterion '
+                            'is written — its prompt is still the template, so '
+                            'it decides nothing%s' % tail)
+                return ('asks the model %s about the page and branches on '
+                        'the answer%s' % (_quoted(asked), tail))
             # Unmapped/passthrough type: name what it looks at (its picked
-            # element or text), only falling back to the token when nothing is
-            # set — a bare type with no criterion is genuinely unknown.
+            # element, its text, its script), only falling back to the token
+            # when nothing is set — a bare type has no criterion at all.
             target = (_locator_text(props.get('web_element_locator'))
-                      or _clip_text(props.get('web_target_text') or '', 60))
+                      or _clip_text(props.get('web_target_text') or '', 60)
+                      or _js_head(props.get('web_js'), 60)
+                      or _criterion(props.get('web_llm_prompt'), 80))
             return ('decides a web condition on %s%s'
                     % ('"%s"' % target if target else _clip_text(check, 120),
                        tail))
-        if lowered == 'code':
+        if lowered in ('code', 'code_conditional', 'python'):
             # Read the RAW code: whitespace is collapsed by ``_value``, and a
             # collapsed program is one long first line.
-            detail = _code_head(props.get('code'))
+            detail = _result_line(props.get('code'))
             return ('runs a code test %s and branches on the value it leaves in '
-                    'result%s' % ('"%s"' % detail if detail else 'it holds',
+                    'result%s' % (_quoted(detail) if detail else 'it holds',
                                   where))
         if 'llm' in lowered:
             _n, asked = _value(node, 'llm_prompt', 'web_llm_prompt')
+            criterion = _criterion(asked)
             seen = (' after reading the screen' if _truthy(
                 props.get('llm_use_vision')) else '')
+            if not criterion:
+                return ('asks the model whether its condition holds%s — but no '
+                        'criterion is written, so the prompt still holds the '
+                        'template%s' % (seen, where))
             return ('asks the model %s%s and branches on the answer%s'
-                    % ('"%s"' % _clip_text(asked, 120) if asked
-                       else 'whether its condition holds', seen, where))
-        if lowered in ('presence', 'absence', 'layout_match', 'presence_trigger'):
-            img = _image_label(props)
-            named = '"%s"' % img if img else 'the template it holds'
-            if lowered == 'absence':
-                return ('checks that the image %s is NOT on the screen%s'
-                        % (named, tail))
-            if lowered == 'layout_match':
-                return ('scrolls the screen until the image %s reaches the '
-                        'target spot%s' % (named, tail))
+                    % (_quoted(criterion), seen, where))
+        # Desktop visual checks.  The engine maps several spellings onto the
+        # same three evaluators (``conditional_ops._evaluate_conditional``), so
+        # every spelling names its target the same way; an unmapped one used to
+        # fall through to 'branches on the condition "absence_trigger"' — the
+        # mechanism, never what was being evaluated.
+        if lowered in _DESKTOP_PRESENCE or lowered in _DESKTOP_ABSENCE:
+            absent = lowered in _DESKTOP_ABSENCE
+            named = _template(props)
+            verb = 'is absent from the screen' if absent else 'is on the screen'
+            if not named:
+                return ('checks whether a template %s, but none is attached — '
+                        'the check can never match, so it always takes the '
+                        'false branch%s' % (verb, tail))
             thr = str(props.get('threshold') or props.get('confidence')
                       or '').strip()
-            return ('checks that the image %s is on the screen%s%s'
-                    % (named, (' (match ≥ %s)' % thr) if thr and img else '',
+            return ('checks that %s %s%s%s'
+                    % (named, verb, (' (match ≥ %s)' % thr) if thr else '',
                        tail))
-        _n, detail = _value(node, 'target_text', 'ocr_text')
-        if not detail:
-            # Some checks carry nothing but the sentence saying what they ask.
-            _n, detail = _value(node, 'description')
+        if lowered in _DESKTOP_OCR:
+            _n, want = _value(node, 'ocr_text', 'target_text')
+            _n, region = _value(node, 'region')
+            box = ' in a picked screen region' \
+                if region and region != '[]' else ''
+            if not want:
+                return ('reads the screen%s with OCR, but no text is set — the '
+                        'check can never match%s' % (box, tail))
+            loose = '' if _truthy(props.get('case_sensitive')) \
+                else ', ignoring case'
+            return ('reads the screen%s with OCR and takes the true branch when '
+                    'the text "%s" is there%s%s'
+                    % (box, _clip_text(want, 120), loose, tail))
+        if lowered in _DESKTOP_LAYOUT:
+            named = _template(props) or 'its template'
+            spot = _spot(props)
+            return ('scrolls the screen until %s reaches the target '
+                    'spot%s%s' % (named, (' (%s)' % spot) if spot else '',
+                                  tail))
         if lowered == 'wait':
             _n, secs = _value(node, 'wait_time')
             return ('waits %s before continuing%s'
                     % ('%s s' % secs[1] if secs[1] else 'a moment', where))
+        _n, detail = _value(node, 'target_text', 'ocr_text')
+        if not detail:
+            # Some checks carry nothing but the sentence saying what they ask.
+            _n, detail = _value(node, 'description')
         if detail:
             _n, region = _value(node, 'region')
             where_txt = ' in a picked screen region' \
                 if region and region != '[]' else ''
             return ('reads the screen%s for the text "%s"%s'
                     % (where_txt, _clip_text(detail, 120), tail))
-        return ('branches on the condition "%s"%s'
-                % (_clip_text(kind or 'its condition', 120), tail))
-    if ntype in ('sequence', 'web_sequence', 'chain_import'):
+        return ('branches on the condition "%s", whose settings are empty — '
+                're-open the node and pick what it should check%s'
+                % (_clip_text(kind or 'unset', 60), tail))
+    if ntype == 'chain_import':
+        # A chain import IS a chain used as one node, so its sentence is the
+        # imported chain's own purpose — not its file name and a node count.
+        # When that chain says nothing about itself, ``derived`` says what its
+        # steps do (its derived trail, else each node of the file).
+        _what, _derived, _problem = _artifacts.chain_behavior(props)
+        if _what:
+            return _what
+        if _derived:
+            return 'runs its imported chain: %s' % _derived
+        carried = _carried_chain(props)
+        if carried:
+            return 'runs its imported chain: %s' % ' → '.join(carried)
+        return _problem
+    if ntype in ('sequence', 'web_sequence'):
+        # What the recording is FOR comes first when someone wrote it (the
+        # node's ``description`` — the dialog edits it, routing reads it); its
+        # actions follow as the mechanism.  Actions alone say what it performs,
+        # never what it achieves.
+        intent = split_description(_value(node, 'description')[1])[0]
         artifact = _artifacts.describe(ntype, props)
-        return artifact['text'] or artifact['problem']
+        detail = artifact['text']
+        if intent and detail:
+            return '%s — actions: %s' % (_clip_text(intent, 600), detail)
+        return intent or detail or artifact['problem']
     if ntype == 'form_filler':
         _n, instruction = _value(node, 'instruction')
         _n, mode = _value(node, 'mode')
@@ -375,13 +868,24 @@ def acting(node, snapshot=None):
     if ntype == 'code':
         code = props.get('code')
         _n, outs = _value(node, 'output_vars')
+        # An empty JSON list stringifies to "[]", which is not a value it hands
+        # on — it printed `hands on []` on every code node that outputs nothing.
+        if outs.strip(' []') == '':
+            outs = ''
         tail = ('; hands on %s' % _clip_text(outs, 80)) if outs else ''
+        runs = ('runs JavaScript in the shared browser'
+                if code_language(props) == 'js' else 'runs Python')
+        # ``description`` is the words about this code (the dialog edits it, the
+        # describe pass's own answer is stored there) — it LEADS, because the
+        # first line of a program names its imports, not what it does.
+        described = split_description(_value(node, 'description')[1])[0]
         if code:
-            return 'runs Python: %s%s' % (_code_head(code), tail)
+            if described:
+                return '%s — %s%s' % (_clip_text(described, 600), runs, tail)
+            return '%s: %s%s' % (runs, _code_head(code), tail)
         # No code attached: the sentence about the node is all it says.
-        _n, described = _value(node, 'description')
-        return ('runs Python that %s%s' % (_clip_text(described, 130), tail)) \
-            if described else ('runs Python code%s' % tail)
+        return ('%s that %s%s' % (runs, _clip_text(described, 130), tail)) \
+            if described else ('%s code%s' % (runs, tail))
     if ntype == 'handle':
         _n, goal = _value(node, 'goal_description', 'target_description')
         _n, action = _value(node, 'action_type')
@@ -525,6 +1029,8 @@ def wiring_brief(snapshot, node):
         parts.append('hands execution to ' + ', '.join(
             '%s%s' % ({_ports.BRANCH_TRUE: 'true→',
                        _ports.BRANCH_FALSE: 'false→',
+                       _ports.BRANCH_EXHAUSTED: 'exhausted→',
+                       _ports.BRANCH_FALLBACK: 'fallback→',
                        _ports.LOOP_OUT: 'loop→'}.get(e.src_role, '→'), e.dst_id)
             for e in outgoing))
     elif not node.is_passive:
@@ -567,7 +1073,8 @@ def resolve(snapshot, ref):
 def _branch_order(node, edges):
     """Exec edges of one node in walk order (output, true, false, loop)."""
     order = {_ports.EXEC_OUT: 0, _ports.BRANCH_TRUE: 1,
-             _ports.BRANCH_FALSE: 2, _ports.LOOP_OUT: 3}
+             _ports.BRANCH_FALSE: 2, _ports.BRANCH_EXHAUSTED: 3,
+             _ports.LOOP_OUT: 4}
     return sorted(edges, key=lambda e: (order.get(e.src_role, 9),
                                         e.dst_port))
 
@@ -610,6 +1117,8 @@ def walk(snapshot):
                 marker = 'true '
             elif role == _ports.BRANCH_FALSE:
                 marker = 'false '
+            elif role == _ports.BRANCH_EXHAUSTED:
+                marker = 'exhausted '
             elif role == _ports.LOOP_OUT:
                 marker = 'loop '
             for edge in group:
@@ -690,7 +1199,7 @@ def phases(snapshot, order):
     return lines
 
 
-def node_content(snapshot):
+def node_content(snapshot, budget=None):
     """What EVERY node does: its own action, then how it is wired.
 
     A chain can be one node and nothing else — an atomic tool.  Its topology is
@@ -699,18 +1208,41 @@ def node_content(snapshot):
     (llm, conditional, input, code, mcp, handle …) with nothing but its type
     name, which is why a lone node of those types came back as "a stub".
     Every node is described here, from its own settings.
+
+    ``budget`` is the character share this block may take in the digest.  With
+    it, the block ADAPTS instead of dropping nodes: richness gives way (the
+    wiring summary first, then the action's detail) so every node keeps a
+    line.  Losing the last nodes of a long chain to a fixed budget would
+    describe the topology and not the chain — the very defect the budgeted
+    blocks were built to end.
     """
-    rows = []
-    for node in sorted(snapshot.nodes.values(), key=lambda n: n.position):
-        does = does_of(snapshot, node)
-        wires = wiring_brief(snapshot, node)
-        rows.append('  %s [%s] — %s%s'
-                    % (_label(node), node.role or '?', _clip_text(does, 320),
-                       ('  | ' + _clip_text(wires, 260)) if wires else ''))
-    if not rows:
+    nodes = sorted(snapshot.nodes.values(), key=lambda n: n.position)
+    if not nodes:
         return []
-    return ['NODE CONTENT (what each node does — its own settings, then how it '
-            'is wired):'] + rows
+    header = ('NODE CONTENT (what each node does — its own settings, then how '
+              'it is wired):')
+
+    def _rows(does_budget, wires_budget):
+        rows = []
+        for node in nodes:
+            does = does_of(snapshot, node)
+            wires = wiring_brief(snapshot, node) if wires_budget else ''
+            rows.append('  %s [%s] — %s%s'
+                        % (_label(node), node.role or '?',
+                           _clip_text(does, does_budget),
+                           ('  | ' + _clip_text(wires, wires_budget))
+                           if wires else ''))
+        return rows
+
+    if budget is None:
+        return [header] + _rows(320, 260)
+    for does_budget, wires_budget in ((320, 260), (160, 0), (80, 0), (40, 0)):
+        rows = _rows(does_budget, wires_budget)
+        if len(header) + sum(len(r) + 1 for r in rows) <= budget:
+            return [header] + rows
+    # A chain far too long for even the thinnest line: the thinnest block is
+    # returned and the digest clips it, saying how many lines it cut.
+    return [header] + _rows(40, 0)
 
 
 def data_flows(snapshot):
@@ -757,15 +1289,9 @@ def violations(snapshot, visited=None):
                     problems.append('%s has no wire on its %r branch'
                                     % (_label(node), name))
 
-    # Dead ends (an execution node whose outputs go nowhere).
-    for node in snapshot.exec_nodes():
-        if node.role == 'REPORT':
-            continue
-        outs = [p for p in node.outputs if p.role in _ports.EXEC_ROLES]
-        if outs and not snapshot.exec_out_edges(node.id):
-            problems.append('%s is a dead end: nothing follows its %s'
-                            % (_label(node),
-                               '/'.join(p.name for p in outs)))
+    # A step with nothing wired after it is NOT listed here: that is how every
+    # chain finishes (and how a branch exits early).  Calling it a "dead end"
+    # loaded the descriptor with a fix for the normal termination path.
 
     # Unreachable execution nodes / multiple starts / no report.
     roots = snapshot.roots()
@@ -857,7 +1383,8 @@ def overview(snapshot, limit=DIGEST_LIMIT):
             # Which value reaches which port — without it a description guesses
             # that an unwired REPORT is "fed" by the step before it.
             (data_flows(snapshot), DATA_SHARE),
-            (node_content(snapshot), CONTENT_SHARE)):
+            (node_content(snapshot, int(limit * CONTENT_SHARE)),
+             CONTENT_SHARE)):
         clipped = _block(block, int(limit * share))
         if clipped:
             lines.append('')
@@ -1008,6 +1535,18 @@ def node_detail(snapshot, ref, limit=DIGEST_LIMIT):
         lines.append('ARTIFACT: ' + _clip_text(artifact['text'], 600))
     if artifact['problem']:
         lines.append('ARTIFACT DEFECT: ' + _clip_text(artifact['problem'], 400))
+    # FIRST, before CONFIG: this is the list ``edit_node`` accepts as its
+    # "values" keys, and the prompt tells the model to read it here.  Only
+    # values already set were printed before, so the model had to GUESS a
+    # field name for any setting still empty — and every guess was refused.
+    # The description is NOT in it: it is the Describe button's sentence, and
+    # offering it here is how "modify the prompt" became "rewrite the
+    # description".
+    settable = [field for field in fields_of(node.type)
+                if field != 'description']
+    if settable:
+        lines.append('SETTABLE (edit_node "values" keys): %s'
+                     % ', '.join(settable))
     if node.properties:
         lines.append('CONFIG:')
         for name in sorted(node.properties):
@@ -1077,6 +1616,8 @@ def subtree(snapshot, ref, limit=DIGEST_LIMIT):
                         node.role or '?', (' — via %s' % via) if via else ''))
         for edge in _branch_order(node, snapshot.exec_out_edges(node_id_)):
             marker = {_ports.BRANCH_TRUE: 'true', _ports.BRANCH_FALSE: 'false',
+                      _ports.BRANCH_EXHAUSTED: 'exhausted',
+                      _ports.BRANCH_FALLBACK: 'fallback',
                       _ports.LOOP_OUT: 'loop'}.get(edge.src_role, '')
             visit(edge.dst_id, depth + 1, path | {node_id_},
                   marker or None)

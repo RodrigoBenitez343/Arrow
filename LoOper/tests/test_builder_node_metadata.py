@@ -99,8 +99,9 @@ def test_every_node_type_gets_its_own_action_line(qapp):
     assert 'asks the user "What should the reply be about?"' in digest
     assert 'TYPED on the real desktop' in digest
     assert 'writes text with the model "llama3.2:1b"' in digest
-    assert 'decides a code check: "result = ' in digest, digest
-    assert "and sends execution down true or false" in digest
+    assert 'runs a code test "result = ' in digest, digest
+    assert 'and branches on the value it leaves in result' in digest
+    assert 'true → "result"; false → "result"' in digest, digest
     assert 'prints "reply"' in digest
 
 
@@ -130,7 +131,7 @@ def test_read_node_answers_with_does_before_its_wiring(qapp):
     role_at = next(i for i, line in enumerate(lines) if line.startswith("ROLE:"))
     does_at = next(i for i, line in enumerate(lines) if line.startswith("DOES:"))
     assert does_at == role_at + 1, lines[:5]
-    assert "decides a code check" in lines[does_at]
+    assert "runs a code test" in lines[does_at]
 
 
 # ------------------------------------------------------- stored, permanent
@@ -209,32 +210,25 @@ def test_the_digest_keeps_every_node_line_in_a_long_chain():
     assert 'supplies the value "value 19"' in content
 
 
-def test_a_section_note_is_derived_when_none_was_written(qapp):
-    """The box prints the note: a section that only has a title would be drawn
-    as a headline with no body."""
+def test_the_box_note_is_the_summary_or_the_nodes_own_words(qapp):
+    """The box prints the chain's summary (what it is FOR).  Without one, the
+    note falls back to the member nodes' sentences — a box that only has a
+    title is a headline with no body."""
     from player.builder import flow
 
-    graph, nodes = _four_nodes(qapp)
+    graph, _nodes = _four_nodes(qapp)
     snap = _snapshot(graph)
-    boxes = flow.sections(snap, flow.normalise({
-        "sections": [{"title": "ask", "nodes": [nodes["input"].id]},
-                     {"title": "draft", "nodes": [nodes["llm"].id,
-                                                    nodes["conditional"].id]},
-                     {"title": "report", "note": "author's own words",
-                      "nodes": [nodes["output"].id]}],
-    }))
 
-    assert all(section["note"] for section in boxes), boxes
-    assert 'supplies the value "ask"' in boxes[0]["note"]
-    assert 'writes text with the model' in boxes[1]["note"]
-    assert 'decides a code check' in boxes[1]["note"], \
-        'the whole stretch, not just its first node'
-    assert boxes[2]["note"] == "author's own words", \
-        "authored words win over the derived ones"
+    described = flow.sections(snap, flow.normalise({
+        "summary": "Asks the user, drafts a reply and reports it. "
+                   "Runs once per question.",
+    }))[0]
+    assert described["title"] == "Asks the user, drafts a reply and reports it."
+    assert described["note"] == "Runs once per question."
+    assert set(described["nodes"]) == set(snap.nodes), 'the whole chain'
 
-    # the phase fallback (a chain that was never described) carries one too
-    fallback = flow.sections(snap, {})
-    assert fallback and all(section["note"] for section in fallback), fallback
+    derived = flow.sections(snap, {})[0]
+    assert derived["note"], derived
 
 
 def test_the_digest_states_the_data_wiring():

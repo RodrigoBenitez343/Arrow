@@ -26,8 +26,9 @@ from PyQt5.QtWidgets import (QComboBox, QDialog, QDialogButtonBox,
                              QHBoxLayout, QLabel, QPushButton, QVBoxLayout)
 
 from ..constants import ACCENT_COLOR, TEXT_COLOR
-from ..dialogs.engine_options import (engine_id, fill_engine_combo,
-                                      models_for_engine, select_engine)
+from ..dialogs.engine_options import (ARROW_NATIVE, engine_id,
+                                      fill_engine_combo, models_for_engine,
+                                      select_engine)
 from ..i18n import _
 
 logger = logging.getLogger(__name__)
@@ -158,6 +159,10 @@ class AgentModelDialog(QDialog):
         engine = engine_id(self.engine_combo)
         models = models_for_engine(self._all_models, engine)
         current = self._wanted or str(self.model_combo.currentText() or "")
+        # Arrow Native is a native engine: its bundled model is the choice,
+        # selected automatically — there is nothing for the user to pick.
+        if engine == ARROW_NATIVE and not current and models:
+            current = models[0]
         if current and current not in models:
             models.insert(0, current)
         self.model_combo.clear()

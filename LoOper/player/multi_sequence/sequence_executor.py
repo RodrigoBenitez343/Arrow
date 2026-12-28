@@ -11,6 +11,7 @@ import json
 import time
 import re
 import copy
+import threading
 from ..sequence_player import SequencePlayer
 from ..json_cache import get_sequence
 from ..base_bot import SeleniumBot
@@ -108,6 +109,22 @@ class SequenceExecutor:
         # had open (or the GUI browser): close_web_session must then leave it
         # running instead of quitting it.
         self._web_session_released = False
+        # Serializes browser creation: the chain-start pre-warm thread and
+        # the first web node must never launch two Chromes on one run - the
+        # lock makes one of them create/attach and the other reuse it.
+        self._web_driver_lock = threading.Lock()
+        self._web_prewarm_inflight = False
+        # Facts the PLAYER reads after a web sequence node ran: the extracted
+        # page items ({port name: value}) and whether the repeating-element set
+        # ran out (the 'entity_exhausted' branch verdict).  Reset per replay so
+        # a previous web node's values never leak into the next one.
+        self._web_page_data = {}
+        self._web_entity_exhausted = False
+        # Desktop twin: the last sequence run's repeating-set verdict and whether
+        # an action fallback fired - read by the player to pick the sequence
+        # node's 'entity_exhausted' / 'fallback' branch port.
+        self._desktop_entity_exhausted = False
+        self._desktop_fallback_used = False
 
     def _get_expected_app_context_from_sequence(self, sequence_data):
         try:
@@ -1173,6 +1190,10 @@ enablecredsspsupport:i:1
             return False
 
         config = replay_config_from_item(item)
+        # Per-node facts: a previous web node in this chain must not leak its
+        # page data or its exhaustion verdict into this one.
+        self._web_page_data = {}
+        self._web_entity_exhausted = False
         # A repeating element (marked by holding Insert while clicking) turns the
         # node's loop into a cursor over the matching set: each pass clicks the
         # NEXT element of that kind instead of the recorded instance, so dynamic
@@ -1224,7 +1245,7 @@ enablecredsspsupport:i:1
                     return False
 
         # Capture the user-selected page data (toggled in the web sequence
-        # dialog) for the data-only ctx_out port.  ponytail: the item set is
+        # dialog) for the per-item data ports.  ponytail: the item set is
         # fixed here; a new toggle in web_sequence_dialogs.py needs one more
         # elif.  Capture failure degrades to {} — never fails the replay.
         self._web_page_data = {}
@@ -1244,9 +1265,11 @@ enablecredsspsupport:i:1
         except Exception:
             self._web_page_data = {}
 
-        # Repeating-element status is a replay fact, not a page item, so it is
-        # published even when the page capture above failed.  A code or LLM
-        # conditional downstream branches on it when the element set is done.
+        # Repeating-element status is a replay fact, not a page item: the
+        # player routes it to the node's 'entity_exhausted' BRANCH port (when
+        # that toggle is on) instead of the base 'output'.  The value stays in
+        # _web_page_data so the rendered LLM context still states it.
+        self._web_entity_exhausted = bool(entity_exhausted)
         if 'entity_exhausted' in (item.get('extract_items') or []):
             self._web_page_data['entity_exhausted'] = (
                 'true' if entity_exhausted else 'false'
@@ -1301,7 +1324,82 @@ enablecredsspsupport:i:1
     # Shared web browser lifecycle (one Chrome instance per chain run)
     # ------------------------------------------------------------------
 
+    def _driver_lock(self):
+        """The browser-creation lock, created lazily.
+
+        Instances built WITHOUT ``__init__`` (test doubles via ``__new__``,
+        deep copies) would otherwise miss the attribute and crash the
+        wrapper; a fresh lock per instance keeps the serialization intact
+        for every real run.
+        """
+        lock = getattr(self, "_web_driver_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            try:
+                self._web_driver_lock = lock
+            except Exception:  # noqa: BLE001 - a frozen instance still works
+                pass
+        return lock
+
     def _get_or_create_web_driver(self, config):
+        """Return this chain's shared web browser, creating it on first use.
+
+        Serialized by ``_driver_lock()``: the chain-start pre-warm thread
+        and the first web node share ONE launch - whoever takes the lock
+        first creates/attaches the browser, the other reuses the result
+        (a node arriving mid-launch waits only for the remaining launch
+        time, which already started at chain start).
+        """
+        with self._driver_lock():
+            return self._get_or_create_web_driver_locked(config)
+
+    def prewarm_web_browser(self, items):
+        """Start this chain's shared web browser at chain start (background).
+
+        The first web sequence node would otherwise pay the full Chromium
+        launch (~6 s) when it runs; starting the session on a daemon thread
+        overlaps the launch with the chain-start engine warm and the leading
+        non-web nodes.  Isolated/disposable runs keep their disposable
+        browser and are NEVER pre-warmed (playback-while-recording must not
+        inherit a live session); a live or in-flight session makes this a
+        no-op.  Best effort: never raises.
+        """
+        try:
+            if getattr(self, "web_isolated", False):
+                return
+            if not items:
+                return
+            with self._driver_lock():
+                driver = getattr(self, "_web_session_driver", None)
+                if driver is not None and self._web_driver_alive(driver):
+                    return
+                if getattr(self, "_web_prewarm_inflight", False):
+                    return
+                self._web_prewarm_inflight = True
+
+            def _worker():
+                try:
+                    from ..web.engine import replay_config_from_item
+                    config = replay_config_from_item(items[0] or {})
+                    self._get_or_create_web_driver(config)
+                    logger.info(
+                        "Chain-start web browser pre-warm ready "
+                        "(overlapped with chain start)")
+                except Exception as exc:
+                    logger.warning(
+                        "Chain-start web browser pre-warm failed (%s); "
+                        "the first web node will launch the browser itself",
+                        exc)
+                finally:
+                    with self._driver_lock():
+                        self._web_prewarm_inflight = False
+
+            threading.Thread(target=_worker, daemon=True,
+                             name="web-browser-prewarm").start()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Web browser pre-warm skipped: %s", exc)
+
+    def _get_or_create_web_driver_locked(self, config):
         """Return this chain's shared web browser, creating it on first use.
 
         All web sequence nodes of one chain share a single Chrome instance so
@@ -1329,11 +1427,16 @@ enablecredsspsupport:i:1
             return driver
         if driver is not None:
             logger.warning("Shared web browser died mid-chain; relaunching")
+            # A DEAD session cannot be cleaned up by talking to it: its
+            # chromedriver still holds the stuck command, so quit() would
+            # wait out the read timeout and every later run would queue
+            # behind it (the run that "never starts").  Discarding kills the
+            # driver and the browser it drove instead.
             try:
-                from ..web.session import cleanup_session
-                cleanup_session(driver)
-            except Exception:
-                pass
+                from ..web.session import discard_workbench_session
+                discard_workbench_session(driver)
+            except Exception as exc:
+                logger.debug("Dead web session not discarded: %s", exc)
             self._web_session_driver = None
         chain_key = getattr(self, "web_chain_key", None)
         # A web orchestrator with the Headless toggle ON forces an invisible
@@ -1572,6 +1675,13 @@ enablecredsspsupport:i:1
         Returns:
             bool: True if sequence executed successfully
         """
+        # Per-run branch facts the PLAYER reads after a sequence node ran - the
+        # desktop twin of _web_entity_exhausted: did the repeating sibling set
+        # run out ('entity_exhausted'), and did an action's fallback fire
+        # ('fallback').  Reset here so a previous node can never leak into this
+        # one; SequenceNode.update_output_ports decides whether the ports exist.
+        self._desktop_entity_exhausted = False
+        self._desktop_fallback_used = False
         # Extract sequence file from name field if sequence_file not present
         seq_file = item.get('sequence_file')
         if not seq_file:
@@ -1932,9 +2042,34 @@ enablecredsspsupport:i:1
                     except (ValueError, TypeError) as e:
                         logger.warning(f"Invalid action index '{action_idx}' in action_fallbacks: {e}")
                         continue
+
+            # 3. Per-step match strictness (Sequence Properties -> Steps...).
+            # 'exact' allows no fuzzy template match, so a step whose element is
+            # gone fails instead of clicking a lookalike and routes the node's
+            # 'fallback' port.
+            step_match = item.get('step_match') or {}
+            if isinstance(step_match, dict):
+                for action_idx, mode in step_match.items():
+                    try:
+                        action = sequence_data['actions'][int(action_idx)]
+                    except (ValueError, TypeError, IndexError):
+                        logger.warning(f"Invalid step index '{action_idx}' in step_match")
+                        continue
+                    if isinstance(action, dict) and mode:
+                        action['match_mode'] = str(mode)
+
+            # 4. Auto-scroll the repeating set to rows outside the list's
+            # viewport (Sequence Properties toggle).  Injected onto the repeat
+            # actions only: the replay wheels the list instead of stopping at
+            # the rows that happened to be on screen.
+            auto_scroll = item.get('auto_scroll_repeat', True)
+            for action in sequence_data['actions']:
+                if isinstance(action, dict) and action.get('repeat'):
+                    action['auto_scroll_repeat'] = bool(auto_scroll)
         
             # Create fallback callback that handles sequences and aborts current sequence
             def fallback_callback(fallback_seq_name, action_idx):
+                self._desktop_fallback_used = True
                 if stop_flag and stop_flag():
                     logger.info("Fallback execution stopped by user request")
                     return
@@ -2002,6 +2137,17 @@ enablecredsspsupport:i:1
                         set_sandbox_agent_url(app_ctx.get("rdp_agent_url"))
                     
                 player.play_sequence(fallback_callback=fallback_callback, stop_flag=stop_flag)
+                # A step that could not be performed is the node's 'fallback'
+                # branch verdict: either a configured fallback sequence ran
+                # (callback above) or playback aborted with no fallback at all.
+                self._desktop_fallback_used = bool(
+                    self._desktop_fallback_used
+                    or getattr(player, 'action_failed', False))
+                # The repeating set running out is the node's branch verdict:
+                # with the 'entity_exhausted' toggle ON the node routes that
+                # port instead of its base 'output'.
+                self._desktop_entity_exhausted = bool(
+                    getattr(player, 'repeat_exhausted', False))
                 try:
                     if self.fallback_handler is not None:
                         lac = getattr(player, "last_app_context", None)

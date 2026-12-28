@@ -5,6 +5,8 @@ import logging
 import os
 import subprocess
 import sys
+import threading
+import time
 
 import requests
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
@@ -14,6 +16,7 @@ from PyQt5.QtWidgets import (
     QDialogButtonBox,
     QFormLayout,
     QGroupBox,
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -21,19 +24,62 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from ..constants import (ACCENT_COLOR, DARK_GREY, LIGHT_GREY, MEDIUM_GREY, TEXT_COLOR,
+from ..constants import (ACCENT_COLOR, DARK_GREY, LIGHT_GREY, MEDIUM_GREY, TEXT_COLOR, TEXT_SECONDARY, TEXT_MUTED,
                          HAIRLINE, BTN_PRIMARY_TEXT)
 from ..i18n import _
 from .base_dialog import ModernDialog, UserGuideDialog
 from .toggle_switch import ModernToggle
 
 logger = logging.getLogger(__name__)
+
+
+def _pool_api():
+    """``(pool, updater)`` from either layout (source tree or frozen)."""
+    try:
+        import pool
+        import updater
+        return pool, updater
+    except ImportError:
+        pass
+    try:
+        from LoOper import pool, updater
+        return pool, updater
+    except Exception:
+        return None, None
+
+
+def _gigabytes(ram_mb):
+    try:
+        return f"{int(ram_mb) / 1024:.0f} GB"
+    except Exception:
+        return "-"
+
+
+def _hardware_text(entry):
+    """``32 cores · 64 GB · RTX 4090`` for one pool record."""
+    gpu = entry.get("gpu") if isinstance(entry, dict) else None
+    suffix = f" · {gpu.get('name') or 'GPU'}" if gpu else ""
+    return (f"{int((entry or {}).get('cores') or 0)} cores · "
+            f"{_gigabytes((entry or {}).get('ramMb'))}{suffix}")
+
+
+def _models_text(models):
+    """``6: a.gguf, b.gguf (+2 more)`` — names only, never a path list dump."""
+    models = [str(m) for m in (models or [])]
+    if not models:
+        return _("none")
+    shown = ", ".join(models[:4])
+    if len(models) > 4:
+        shown += _(" (+{n} more)").format(n=len(models) - 4)
+    return f"{len(models)}: {shown}"
 
 
 def _byok_module():
@@ -219,6 +265,7 @@ class AISettingsDialog(ModernDialog):
         self.load_settings()
         self._load_byok_into_ui()
         self._load_description_settings()
+        self._load_pool_ui()
 
         # Check API status
         QTimer.singleShot(100, self.check_api_status)
@@ -285,14 +332,8 @@ class AISettingsDialog(ModernDialog):
         self.api_port_edit.setValue(8000)
         local_form.addRow(_("API Port:"), self.api_port_edit)
 
-        self.ollama_host_edit = QLineEdit()
-        self.ollama_host_edit.setPlaceholderText(_("e.g., localhost"))
-        local_form.addRow(_("Ollama Host:"), self.ollama_host_edit)
-
-        self.ollama_port_edit = QSpinBox()
-        self.ollama_port_edit.setRange(1000, 65535)
-        self.ollama_port_edit.setValue(11434)
-        local_form.addRow(_("Ollama Port:"), self.ollama_port_edit)
+        # Ollama is ONE provider among the others now (Providers tab, its own
+        # Server URL): there is no house Ollama host/port on this tab any more.
         local_layout.addLayout(local_form)
 
         server_btn_layout = QHBoxLayout()
@@ -369,6 +410,48 @@ class AISettingsDialog(ModernDialog):
 
         advanced_group.setLayout(advanced_form)
         advanced_layout.addWidget(advanced_group)
+
+        # Engine residency: keep Laya / embedding / generation loaded.
+        residency_group = QGroupBox(_("Engine Residency"))
+        residency_form = QFormLayout()
+        self.keep_engines_toggle = ModernToggle()
+        residency_form.addRow(
+            _("Keep AI engines loaded:"), self.keep_engines_toggle)
+        self.consumption_combo = QComboBox()
+        self.consumption_combo.addItem(
+            _("Low - pure burst (unload between nodes)"), "low")
+        self.consumption_combo.addItem(
+            _("Mid - prefetch 1 node ahead"), "mid")
+        self.consumption_combo.addItem(
+            _("High - prefetch 3 nodes ahead"), "high")
+        self.consumption_combo.addItem(
+            _("Free - preload everything at chain start"), "free")
+        self.consumption_combo.setToolTip(_(
+            "How eagerly a chain keeps AI engines loaded ahead of the node "
+            "that needs them. Mid/High warm the next node(s) while a "
+            "non-AI node executes; Free holds every engine for the whole "
+            "chain (fastest, most RAM). Low is pure burst."))
+        residency_form.addRow(_("Consumption profile:"), self.consumption_combo)
+        residency_help = QLabel(_(
+            "When on, Laya, the embedding server and the generation server stay "
+            "loaded between passes (one cold load per pass instead of per "
+            "field). Use on machines with enough VRAM/RAM; the RAM budget "
+            "gate is bypassed. The consumption profile refines this per chain "
+            "run: Low/Free ignore the toggle, Mid/High add lookahead prefetch."))
+        residency_help.setWordWrap(True)
+        residency_help.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+        residency_form.addRow(residency_help)
+        self._machine_label = QLabel(_("..."))
+        self._machine_label.setWordWrap(True)
+        self._machine_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 13px;")
+        residency_form.addRow(_("This machine:"), self._machine_label)
+        residency_group.setLayout(residency_form)
+        advanced_layout.addWidget(residency_group)
+        self._refresh_gpu_status()
+        self.keep_engines_toggle.stateChanged.connect(self._apply_residency_toggle)
+        self.consumption_combo.currentIndexChanged.connect(
+            self._apply_consumption_profile)
+
         advanced_layout.addStretch()
 
         advanced_tab.setLayout(advanced_layout)
@@ -377,6 +460,10 @@ class AISettingsDialog(ModernDialog):
         # Providers tab: BYOK cloud keys, local servers, CLI tools + the
         # per-capability routing (chat / embeddings / vision).
         tab_widget.addTab(self._build_providers_tab(), _("Providers"))
+
+        # Compute Pool tab: Phase 1 — peers introduce themselves and say what
+        # they hold.  No inference is routed to the pool yet.
+        tab_widget.addTab(self._build_pool_tab(), _("Compute Pool"))
 
         layout.addWidget(tab_widget)
 
@@ -517,6 +604,14 @@ class AISettingsDialog(ModernDialog):
 
         form.addRow(_("Provider:"), self.description_provider_combo)
         form.addRow(_("Model:"), model_row)
+
+        from NGUI.dialogs.engine_options import fill_kv_combo
+        self.description_kv_combo = QComboBox()
+        fill_kv_combo(self.description_kv_combo)
+        self.description_kv_combo.setToolTip(_(
+            "KV cache quantisation for the local llama.cpp engine. "
+            "Blank = engine default."))
+        form.addRow(_("KV cache:"), self.description_kv_combo)
         self.description_provider_combo.currentIndexChanged.connect(
             lambda _index: self._refill_description_models())
 
@@ -556,6 +651,10 @@ class AISettingsDialog(ModernDialog):
             self.description_model_combo.addItem(model)
         self.description_model_combo.setCurrentText(model)
 
+        from NGUI.dialogs.engine_options import set_kv_value
+        set_kv_value(self.description_kv_combo,
+                     str(saved.get("kv_type") or ""))
+
     def _refresh_description_models(self):
         """List the models the SELECTED provider serves (never a merged list)."""
         from player.builder import reasoning as builder_reasoning
@@ -593,9 +692,9 @@ class AISettingsDialog(ModernDialog):
             self.description_model_combo.blockSignals(False)
 
     def _save_description_settings(self):
-        """Persist the two combos into the Builder's settings file."""
+        """Persist the pickers into the Builder's settings file."""
         from player.builder import settings as builder_settings
-        from NGUI.dialogs.engine_options import store_model
+        from NGUI.dialogs.engine_options import kv_value, store_model
 
         engine = str(self.description_provider_combo.currentData() or "")
         # The model is stored in the form the gateway ROUTES: a bare pick under
@@ -603,7 +702,8 @@ class AISettingsDialog(ModernDialog):
         # disagrees (deepseek + a groq model) sent a groq model to DeepSeek.
         model = store_model(engine,
                             self.description_model_combo.currentText().strip())
-        builder_settings.save({"engine": engine, "model": model})
+        builder_settings.save({"engine": engine, "model": model,
+                               "kv_type": kv_value(self.description_kv_combo)})
 
     def _add_provider_row(self, parent_layout, choice):
         """One provider as its own row: enable toggle + its family fields.
@@ -613,7 +713,7 @@ class AISettingsDialog(ModernDialog):
         """
         pid = choice.get("id")
         family = choice.get("family", "cloud")
-        is_engine = pid == "llamacpp"
+        is_engine = pid in ("llamacpp", "arrow-native")
         is_pool = family == "pool"
         is_cloud = family == "cloud"
         is_local = family == "local-server" and not is_engine
@@ -655,9 +755,13 @@ class AISettingsDialog(ModernDialog):
 
         model_combo = refresh_btn = test_btn = None
         if is_pool or is_engine:
-            status_label = QLabel(
-                _("Coming soon") if is_pool
-                else _("Served by the built-in llama.cpp engine."))
+            if is_pool:
+                _status_text = _("Connecting…")
+            elif pid == "llamacpp":
+                _status_text = _("Served by the built-in llama.cpp engine.")
+            else:
+                _status_text = _("Served by the Arrow Native (BitNet) engine.")
+            status_label = QLabel(_status_text)
             status_label.setWordWrap(True)
             if is_pool:
                 status_label.setStyleSheet(f"color: {MEDIUM_GREY};")
@@ -694,6 +798,213 @@ class AISettingsDialog(ModernDialog):
         }
         parent_layout.addWidget(box)
 
+    # ── Compute Pool tab (Phase 1: introductions) ──────────────────────
+
+    def _build_pool_tab(self):
+        """Who is in the pool and what each machine says it holds.
+
+        The pool rides the release peer's own swarm socket (see
+        ``release_peer/lib/pool.js``): no second process, no second socket.
+        What is shown here is read from that peer's heartbeat, so the tab is
+        honest about Phase 1 - it routes no inference.
+        """
+        tab = QWidget()
+        outer = QVBoxLayout(tab)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        host = QWidget()
+        lay = QVBoxLayout(host)
+
+        info = QLabel(_(
+            "Every Arrow install already keeps a peer connection open for "
+            "updates. The pool rides that same socket: peers say hello, "
+            "acknowledge each other, ping for latency and announce what this "
+            "machine holds (cores, memory, GPU, models). Phase 1 is "
+            "introductions only - no inference is routed to another machine "
+            "yet."))
+        info.setWordWrap(True)
+        lay.addWidget(info)
+
+        share = QGroupBox(_("Sharing"))
+        share_form = QFormLayout(share)
+        self.pool_toggle = ModernToggle()
+        self.pool_toggle.toggled.connect(self._on_pool_toggle)
+        share_form.addRow(_("Announce this machine's capacity:"), self.pool_toggle)
+
+        self.pool_status_label = QLabel(_("Starting the peer…"))
+        self.pool_status_label.setWordWrap(True)
+        self.pool_refresh_btn = QPushButton(_("Refresh now"))
+        self.pool_refresh_btn.clicked.connect(self._on_pool_refresh)
+        status_row = QWidget()
+        status_lay = QHBoxLayout(status_row)
+        status_lay.setContentsMargins(0, 0, 0, 0)
+        status_lay.addWidget(self.pool_status_label, 1)
+        status_lay.addWidget(self.pool_refresh_btn)
+        share_form.addRow(_("Status:"), status_row)
+        lay.addWidget(share)
+
+        machine = QGroupBox(_("This machine"))
+        machine_form = QFormLayout(machine)
+        self.pool_self_key = QLabel("-")
+        self.pool_self_hardware = QLabel("-")
+        self.pool_self_models = QLabel("-")
+        self.pool_self_models.setWordWrap(True)
+        machine_form.addRow(_("Peer key:"), self.pool_self_key)
+        machine_form.addRow(_("Cores / memory / GPU:"), self.pool_self_hardware)
+        machine_form.addRow(_("Models held:"), self.pool_self_models)
+        lay.addWidget(machine)
+
+        totals = QGroupBox(_("Pool totals"))
+        totals_form = QFormLayout(totals)
+        self.pool_totals_machines = QLabel("-")
+        self.pool_totals_compute = QLabel("-")
+        self.pool_totals_gpu = QLabel("-")
+        self.pool_totals_models = QLabel("-")
+        totals_form.addRow(_("Machines:"), self.pool_totals_machines)
+        totals_form.addRow(_("Total cores / memory:"), self.pool_totals_compute)
+        totals_form.addRow(_("GPUs:"), self.pool_totals_gpu)
+        totals_form.addRow(_("Distinct models:"), self.pool_totals_models)
+        lay.addWidget(totals)
+
+        self.pool_peers_table = QTableWidget(0, 8)
+        self.pool_peers_table.setHorizontalHeaderLabels([
+            _("Peer"), _("Platform"), _("Cores"), _("Memory"), _("GPU"),
+            _("Models"), _("RTT"), _("Seen")])
+        self.pool_peers_table.verticalHeader().setVisible(False)
+        self.pool_peers_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.pool_peers_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.pool_peers_table.setAlternatingRowColors(True)
+        self.pool_peers_table.setMinimumHeight(150)
+        try:
+            header = self.pool_peers_table.horizontalHeader()
+            header.setSectionResizeMode(1, QHeaderView.Stretch)
+            header.setSectionResizeMode(7, QHeaderView.Stretch)
+        except Exception:
+            pass
+        lay.addWidget(self.pool_peers_table)
+
+        lay.addStretch()
+        scroll.setWidget(host)
+        outer.addWidget(scroll)
+
+        # A dict read every 2 s: the peer broadcasts on its own 10 s beat, so
+        # this only re-renders what it last said.
+        self._pool_timer = QTimer(self)
+        self._pool_timer.timeout.connect(self._render_pool)
+        self._pool_timer.start(2000)
+        return tab
+
+    def _load_pool_ui(self):
+        """The sharing toggle reflects the SAVED setting, not the peer state."""
+        pool_api, _updater = _pool_api()
+        if pool_api is not None:
+            try:
+                self.pool_toggle.blockSignals(True)
+                self.pool_toggle.setChecked(bool(pool_api.enabled()))
+            finally:
+                self.pool_toggle.blockSignals(False)
+        self._render_pool()
+
+    def _on_pool_toggle(self, checked):
+        """Persist the toggle, then (re)announce off the UI thread."""
+        pool_api, updater = _pool_api()
+        if pool_api is None or updater is None:
+            return
+        pool_api.set_enabled(bool(checked))
+        self.pool_status_label.setText(_("Updating the peer…"))
+        threading.Thread(target=lambda: updater.configure_pool(bool(checked)),
+                         daemon=True).start()
+
+    def _on_pool_refresh(self):
+        """Re-send the announcement with fresh capacity (models may be new)."""
+        _api, updater = _pool_api()
+        if updater is None:
+            return
+        self.pool_status_label.setText(_("Refreshing…"))
+        threading.Thread(target=lambda: updater.configure_pool(),
+                         daemon=True).start()
+
+    def _render_pool(self):
+        """Draw the last broadcast: this machine, the pool totals, the peers."""
+        pool_api, updater = _pool_api()
+        if updater is None:
+            self.pool_status_label.setText(
+                _("Pool runtime unavailable in this build."))
+            return
+        try:
+            # The cached state the peer last broadcast - one dict read, which
+            # is what makes a 2 s timer safe.
+            state = (pool_api.snapshot() if pool_api is not None
+                     else updater.pool_state()) or {}
+        except Exception:
+            state = {}
+        mine = state.get("self")
+        peers = list(state.get("peers") or [])
+        totals = state.get("totals") or {}
+        machines = int(totals.get("machines") or 0)
+
+        if not self.pool_toggle.isChecked():
+            text = _("Sharing is off - this machine announces nothing.")
+        elif not state.get("alive"):
+            text = _("Host offline - the background updater is not running.")
+        elif mine is None:
+            text = _("Connecting…")
+        elif machines <= 1:
+            text = _("Announced - no other machine in the pool right now.")
+        else:
+            text = _("{n} machine(s) in the pool.").format(n=machines)
+        self.pool_status_label.setText(text)
+
+        self.pool_self_key.setText(str((mine or {}).get("key") or "-"))
+        self.pool_self_hardware.setText(_hardware_text(mine) if mine else "-")
+        self.pool_self_models.setText(
+            _models_text((mine or {}).get("models")) if mine else "-")
+
+        self.pool_totals_machines.setText(
+            str(machines) if machines else "-")
+        self.pool_totals_compute.setText(
+            (f"{int(totals.get('cores') or 0)} cores · "
+             f"{_gigabytes(totals.get('ramMb'))}") if machines else "-")
+        self.pool_totals_gpu.setText(
+            str(int(totals.get("gpu") or 0)) if machines else "-")
+        self.pool_totals_models.setText(
+            str(int(totals.get("models") or 0)) if machines else "-")
+
+        table = self.pool_peers_table
+        table.setRowCount(len(peers))
+        now_ms = time.time() * 1000.0
+        for row, peer in enumerate(peers):
+            gpu = peer.get("gpu") or {}
+            rtt = peer.get("rtt")
+            try:
+                age = max(0, int((now_ms - float(peer.get("seen") or 0)) / 1000))
+                seen = _("{n} s ago").format(n=age)
+            except Exception:
+                seen = "-"
+            cells = [
+                str(peer.get("key") or "-"),
+                f"{peer.get('platform') or '-'}/{peer.get('arch') or '-'}",
+                str(int(peer.get("cores") or 0)),
+                _gigabytes(peer.get("ramMb")),
+                str(gpu.get("name") or "-") if gpu else "-",
+                str(len(peer.get("models") or [])),
+                f"{int(rtt)} ms" if rtt is not None else "-",
+                seen,
+            ]
+            for column, value in enumerate(cells):
+                table.setItem(row, column, QTableWidgetItem(value))
+
+        # The Providers tab's pool row says the same thing, in one line.
+        provider_row = self.provider_rows.get("pool") or {}
+        if provider_row.get("status") is not None:
+            if not self.pool_toggle.isChecked():
+                provider_row["status"].setText(
+                    _("Sharing off - this machine is not announced."))
+            else:
+                provider_row["status"].setText(
+                    _("{n} peer(s) online - routing not available yet.")
+                    .format(n=machines))
+
     def _load_byok_into_ui(self):
         """Populate every provider row from byok.json (never raises)."""
         byok = _byok_module()
@@ -709,7 +1020,13 @@ class AISettingsDialog(ModernDialog):
                     row["saved"].setText(
                         _("saved") if stored.get("credential_saved") else "")
                 if row["url"] is not None:
-                    row["url"].setText(str(stored.get("url") or ""))
+                    stored_url = str(stored.get("url") or "")
+                    if pid == "ollama" and not stored_url:
+                        # The host/port pair that used to live on the API tab
+                        # is this row's Server URL now: show the saved value so
+                        # the first Save does not reset a custom port.
+                        stored_url = self._saved_ollama_url()
+                    row["url"].setText(stored_url)
                 if row["command"] is not None:
                     row["command"].setText(str(stored.get("command") or ""))
                 if row["model"] is not None:
@@ -861,6 +1178,111 @@ class AISettingsDialog(ModernDialog):
         except Exception:
             pass
 
+    def _refresh_gpu_status(self):
+        """Show this machine's cores / RAM / GPU / llama.cpp devices.
+
+        Mirrors the Compute Pool tab's detection (pool.capacity() +
+        nvidia-smi + the engine's own --list-devices probe) but renders
+        everything locally, without a peer round-trip.
+        """
+        try:
+            import pool as pool_mod
+            capacity = pool_mod.capacity()
+        except Exception:
+            try:
+                from LoOper import pool as pool_mod  # type: ignore
+                capacity = pool_mod.capacity()
+            except Exception:
+                capacity = {}
+
+        cores = int((capacity or {}).get("cores") or 0)
+        ram_mb = int((capacity or {}).get("ramMb") or 0)
+        gpu = (capacity or {}).get("gpu") or {}
+        gpu_name = gpu.get("name") or "-"
+        gpu_mb = int(gpu.get("mb") or 0)
+
+        # llama.cpp-visible devices, exactly what the engine probes.
+        devices_text = ""
+        try:
+            from AI.gpu_probe import devices as _probe_devices
+            from AI.llama_cpp_engine import LlamaCppEngine
+            from AI.config_loader import get_llamacpp_config
+            cfg = get_llamacpp_config() or {}
+            engine = LlamaCppEngine(cfg)
+            exe = engine._find_server_executable() if hasattr(engine, "_find_server_executable") else None
+            if exe:
+                devs = _probe_devices(exe)
+                if devs:
+                    parts = []
+                    for d in devs:
+                        parts.append(
+                            f"{d.get('name') or '?'} {d.get('desc') or ''} "
+                            f"({(d.get('free_mib') or 0) // 1024} GiB free of "
+                            f"{(d.get('total_mib') or 0) // 1024} GiB)")
+                    devices_text = "  |  ".join(parts)
+        except Exception:
+            devices_text = ""
+
+        lines = [
+            _("Cores: {n}").format(n=cores),
+            _("RAM: {gb}").format(gb=_gigabytes(ram_mb)),
+            _("GPU: {name} · {gb}").format(name=gpu_name, gb=_gigabytes(gpu_mb)),
+        ]
+        if devices_text:
+            lines.append(_("llama.cpp devices: {d}").format(d=devices_text))
+        elif not gpu_name or gpu_name == "-":
+            lines.append(_("llama.cpp: CPU only (no usable GPU device)"))
+        self._machine_label.setText(chr(10).join(lines))
+
+    def _apply_residency_toggle(self, state):
+        """Apply the toggle immediately, not on next app start.
+
+        The gateway (AI/api.py) is a SEPARATE process with its own
+        ``_FORCED_RESIDENT``, so the choice is pushed there too -- without
+        the push the gateway keeps falling back to the RAM budget gate and
+        refuses generation holds even when the operator forced them on.
+        Best effort: a gateway that is not running reads the toggle from
+        config at its own startup (api.py ``_apply_residency_toggle_from_config``).
+        """
+        keep = state == Qt.Checked
+        try:
+            from AI.engine_residency import set_resident_mode
+            set_resident_mode(keep)
+        except Exception:
+            pass
+        try:
+            requests.post(
+                "http://127.0.0.1:%d/llamacpp/residency" % self.api_port_edit.value(),
+                json={"keep": keep},
+                timeout=2,
+            )
+        except Exception:
+            pass
+
+    def _apply_consumption_profile(self, _index):
+        """Push the profile choice immediately (local + running gateway).
+
+        Mirrors ``_apply_residency_toggle``: the gateway is a separate
+        process, and the consumption profile decides holds THERE too.  The
+        config file is re-read by both processes on every decision, so the
+        push is an immediacy measure, not the source of truth.
+        """
+        profile = self.consumption_combo.currentData() or "mid"
+        try:
+            from AI.engine_residency import set_profile
+            set_profile(profile)
+        except Exception:
+            pass
+        try:
+            requests.post(
+                "http://127.0.0.1:%d/llamacpp/residency" % self.api_port_edit.value(),
+                json={"keep": self.keep_engines_toggle.isChecked(),
+                      "profile": profile},
+                timeout=2,
+            )
+        except Exception:
+            pass
+
     def load_settings(self):
         """Load settings from config file via config_loader"""
         try:
@@ -875,24 +1297,68 @@ class AISettingsDialog(ModernDialog):
             cfg = load_ai_config()
 
             self.api_port_edit.setValue(int(cfg.get("API_PORT", "8000")))
-            self.ollama_host_edit.setText(cfg.get("OLLAMA_HOST", "localhost"))
-            self.ollama_port_edit.setValue(int(cfg.get("OLLAMA_PORT", "11434")))
             self.timeout_edit.setValue(int(cfg.get("API_TIMEOUT", "30")))
             self.auto_start_checkbox.setChecked(
                 cfg.get("AUTO_START_API", "false").lower() == "true"
             )
+            llamacpp = cfg.get("LLAMA_CPP", {}) or {}
+            keep = llamacpp.get("keep_engines_loaded", None)
+            if keep is not None:
+                self.keep_engines_toggle.blockSignals(True)
+                self.keep_engines_toggle.setChecked(str(keep).strip().lower() in ("true","1","yes","on"))
+                self.keep_engines_toggle.blockSignals(False)
+            profile = str(llamacpp.get("consumption_profile", "") or "").strip().lower()
+            if profile in ("low", "mid", "high", "free"):
+                idx = self.consumption_combo.findData(profile)
+                if idx >= 0:
+                    self.consumption_combo.blockSignals(True)
+                    self.consumption_combo.setCurrentIndex(idx)
+                    self.consumption_combo.blockSignals(False)
         except Exception:
             # Fallback to environment variables
             self.api_port_edit.setValue(int(os.getenv("API_PORT", "8000")))
-            self.ollama_host_edit.setText(os.getenv("OLLAMA_HOST", "localhost"))
-            self.ollama_port_edit.setValue(int(os.getenv("OLLAMA_PORT", "11434")))
             self.timeout_edit.setValue(int(os.getenv("API_TIMEOUT", "30")))
             self.auto_start_checkbox.setChecked(
                 os.getenv("AUTO_START_API", "false").lower() == "true"
             )
 
+    def _saved_ollama_url(self):
+        """The endpoint the gateway would use right now (config, else default)."""
+        host, port = "127.0.0.1", "11434"
+        try:
+            from config_loader import load_ai_config
+            cfg = load_ai_config()
+            host = str(cfg.get("OLLAMA_HOST") or "").strip() or host
+            port = str(cfg.get("OLLAMA_PORT") or "").strip() or port
+        except Exception:
+            pass
+        return f"http://{host}:{port}"
+
+    def _ollama_endpoint(self):
+        """``(host, port)`` from the Ollama provider row's Server URL.
+
+        The gateway (``AI/api.py:get_ollama_base_url``) still reads
+        OLLAMA_HOST/OLLAMA_PORT, so the one URL the user edits on the
+        Providers tab is split back into that pair on save.
+        """
+        url = ""
+        row = self.provider_rows.get("ollama") or {}
+        if row.get("url") is not None:
+            url = str(row["url"].text() or "").strip()
+        host, port = "127.0.0.1", 11434
+        if url:
+            try:
+                from urllib.parse import urlsplit
+                parts = urlsplit(url if "//" in url else "//" + url)
+                host = parts.hostname or host
+                port = int(parts.port or port)
+            except Exception:
+                pass
+        return host, port
+
     def save_settings(self):
         """Save settings to environment variables and config file"""
+        ollama_host, ollama_port = self._ollama_endpoint()
         try:
             # Create a config file to persist settings
             config_path = os.path.join(
@@ -910,13 +1376,22 @@ class AISettingsDialog(ModernDialog):
                     config = json.load(f)
             except Exception:
                 config = {}
+            # Preserve and update the LLAMA_CPP block with the residency toggle.
+            _llamacpp = dict(config.get("LLAMA_CPP") or {})
+            _llamacpp["keep_engines_loaded"] = self.keep_engines_toggle.isChecked()
+            _llamacpp["consumption_profile"] = (
+                self.consumption_combo.currentData() or "mid")
+            config["LLAMA_CPP"] = _llamacpp
+
             config.update({
                 "API_PORT": str(self.api_port_edit.value()),
-                "OLLAMA_HOST": self.ollama_host_edit.text(),
-                "OLLAMA_PORT": str(self.ollama_port_edit.value()),
+                "OLLAMA_HOST": ollama_host,
+                "OLLAMA_PORT": str(ollama_port),
                 "API_TIMEOUT": str(self.timeout_edit.value()),
                 "AUTO_START_API": str(self.auto_start_checkbox.isChecked()).lower(),
             })
+            # Re-apply the LLAMA_CPP block (update() would wipe it otherwise).
+            config["LLAMA_CPP"] = _llamacpp
 
             with open(config_path, "w") as f:
                 json.dump(config, f, indent=2)

@@ -20,6 +20,7 @@ Run:  python -m pytest LoOper/tests/test_builder_atomic.py
 
 import json
 import os
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -136,6 +137,46 @@ def test_an_empty_recording_is_reported(tmp_path):
     assert "holds no actions" in described["problem"]
 
 
+def _desktop(path, actions):
+    """A minimal desktop recording, the shape the desktop recorder writes."""
+    payload = {"metadata": {"total_actions": len(actions),
+                            "mode": "desktop_only"},
+               "actions": actions}
+    with open(str(path), "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=4)
+    return str(path)
+
+
+def test_a_nameless_click_names_the_picture_it_replays(tmp_path):
+    """UIA cannot name every element; the crop it replays says what it is."""
+    from player.builder import artifacts
+
+    path = _desktop(tmp_path / "clicks.json", [
+        {"type": "click", "coordinates": {"x": 1284, "y": 61},
+         "image_caption": "red square with a white X"},
+        {"type": "click", "coordinates": {"x": 10, "y": 10},
+         "element": {"name": "Address and search bar"},
+         "image_caption": "white bar"},
+    ])
+
+    text = artifacts.describe("sequence", {"sequence_file": path})["text"]
+    assert 'clicks the image "red square with a white X"' in text, text
+    # A named element keeps its own words: the caption would say less.
+    assert 'clicks "Address and search bar"' in text, text
+    assert "white bar" not in text, text
+
+
+def test_a_nameless_click_without_a_caption_keeps_its_coordinate(tmp_path):
+    from player.builder import artifacts
+
+    path = _desktop(tmp_path / "bare.json", [
+        {"type": "click", "coordinates": {"x": 1284, "y": 61}},
+    ])
+
+    text = artifacts.describe("sequence", {"sequence_file": path})["text"]
+    assert "clicks at (1284, 61)" in text, text
+
+
 def test_a_chain_import_is_summarised_by_the_chain_it_runs(tmp_path):
     from player.builder import artifacts
 
@@ -148,8 +189,147 @@ def test_a_chain_import_is_summarised_by_the_chain_it_runs(tmp_path):
 
     described = artifacts.describe("chain_import",
                                    {"chain_file_path": str(chain)})
-    assert "tool.json" in described["text"]
-    assert "opens a page" in described["text"]
+    assert described["text"] == "opens a page and reports its title"
+    # A file name is identity, not behaviour: the chain's own words are the
+    # description, so the name has no place in the sentence.
+    assert "tool.json" not in described["text"], described["text"]
+
+
+def test_a_chain_import_says_what_the_imported_chain_is_for(tmp_path):
+    """A chain import IS a chain used as one node: same purpose, same sentence.
+
+    It used to read ``taskmg.json — 0 node(s); 1 node(s): 1 sequence``:
+    identity, then a count that contradicted itself.
+    """
+    from player.builder import artifacts, describe
+
+    chain = tmp_path / "taskmg.json"
+    chain.write_text(json.dumps({
+        "description": "this tool opens the task manager",
+        "sequences": [{"node_id": "0x1", "sequence_file": "x.json"}],
+    }), encoding="utf-8")
+
+    props = {"chain_file_path": str(chain)}
+    text = artifacts.describe("chain_import", props)["text"]
+    assert text == "this tool opens the task manager", text
+    assert "node(s)" not in text and "taskmg.json" not in text, text
+    sentence = describe.acting(SimpleNamespace(
+        type="chain_import", name="taskmg", properties=props))
+    assert sentence == "this tool opens the task manager", sentence
+
+
+def test_the_chain_description_wins_over_the_derived_summary(tmp_path):
+    from player.builder import artifacts
+
+    chain = tmp_path / "tool.json"
+    chain.write_text(json.dumps({
+        "description": "this tool opens the task manager",
+        "flow": {"summary": "opens a page and reports its title"},
+    }), encoding="utf-8")
+
+    text = artifacts.describe("chain_import",
+                              {"chain_file_path": str(chain)})["text"]
+    assert text == "this tool opens the task manager", text
+
+
+def test_a_moved_chain_is_described_from_the_copy_the_node_carries():
+    """The node HOLDS the whole chain, so a moved file does not blind it."""
+    from player.builder import describe
+
+    props = {
+        "chain_file_path": r"C:\gone\taskmg.json",
+        "code_nodes": [{"node_id": "0x1", "code": "result = True"}],
+        "output_nodes": [{"node_id": "0x2", "label": "reply"}],
+    }
+    sentence = describe.acting(SimpleNamespace(
+        type="chain_import", name="taskmg", properties=props))
+    assert sentence.startswith("runs its imported chain: "), sentence
+    assert "result = True" in sentence, sentence
+    assert "not on disk" not in sentence, \
+        "the carried copy answers; the missing file is a separate report"
+
+
+def test_a_carried_chain_never_overrides_the_chains_own_words(tmp_path):
+    from player.builder import describe
+
+    chain = tmp_path / "taskmg.json"
+    chain.write_text(json.dumps({
+        "description": "this tool opens the task manager"}),
+        encoding="utf-8")
+    props = {
+        "chain_file_path": str(chain),
+        "code_nodes": [{"node_id": "0x1", "code": "result = True"}],
+    }
+    sentence = describe.acting(SimpleNamespace(
+        type="chain_import", name="taskmg", properties=props))
+    assert sentence == "this tool opens the task manager", sentence
+
+
+def test_an_import_of_a_silent_chain_with_no_copy_reports_the_missing_file():
+    from player.builder import describe
+
+    props = {"chain_file_path": r"C:\gone\nothing.json"}
+    sentence = describe.acting(SimpleNamespace(
+        type="chain_import", name="nothing", properties=props))
+    assert "not on disk" in sentence, sentence
+
+
+def test_a_live_import_keeps_the_path_its_canvas_property_holds():
+    """A live node stores the path as ``chain_file``, a file as
+    ``chain_file_path``.  The snapshot listed only the file spelling, so every
+    live import reached the describer with no path at all."""
+    from player.builder import node_templates
+
+    class Live:
+        type_ = "chain_import.ChainImportNode"
+
+        def properties(self):
+            return {"id": "0x1", "name": "import", "custom": {
+                "chain_file": r"C:\chains\taskmg.json", "import_mode": "full"}}
+
+    props = node_templates.node_properties(Live())
+    assert props.get("chain_file") == r"C:\chains\taskmg.json", props
+
+
+def test_a_silent_chain_is_described_by_what_its_nodes_do(tmp_path):
+    """No description, no flow: the steps still say what happens.
+
+    The old line counted node kinds (``2 node(s): 1 code, 1 output``), which is
+    the chain's shape, not its work.
+    """
+    from player.builder import artifacts, describe
+
+    chain = tmp_path / "compose.json"
+    chain.write_text(json.dumps({
+        "code_nodes": [{"node_id": "0x1",
+                        "code": "result = fetch(url)"}],
+        "output_nodes": [{"node_id": "0x2", "label": "page"}],
+    }), encoding="utf-8")
+
+    props = {"chain_file_path": str(chain)}
+    text = artifacts.describe("chain_import", props)["text"]
+    assert "node(s)" not in text, text
+    assert "result = fetch(url)" in text, text
+    sentence = describe.acting(SimpleNamespace(
+        type="chain_import", name="compose", properties=props))
+    assert sentence.startswith("runs its imported chain: "), sentence
+
+
+def test_the_derived_trail_of_a_silent_chain_leads_its_sentence(tmp_path):
+    """A chain the Builder already described is quoted in ITS order."""
+    from player.builder import describe
+
+    chain = tmp_path / "tool.json"
+    chain.write_text(json.dumps({
+        "sequences": [{"node_id": "0x1", "sequence_file": "x.json"}],
+        "flow": {"nodes": [{"node": "0x1", "does": "clicks the Apply button"}]},
+    }), encoding="utf-8")
+
+    sentence = describe.acting(SimpleNamespace(
+        type="chain_import", name="tool", properties={
+            "chain_file_path": str(chain)}))
+    assert "clicks the Apply button" in sentence, sentence
+    assert "node(s)" not in sentence, sentence
 
 
 # ---------------------------------------------------------------- digest

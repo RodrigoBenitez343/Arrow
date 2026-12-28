@@ -9,6 +9,9 @@
  *   EchoBackend    — deterministic, model-free default (tests / offline demos).
  *   OpenAIBackend  — calls any OpenAI-compatible model server (local llama.cpp,
  *                    Ollama, or a LoOper inference endpoint).
+ *
+ * `generate(atom, { maxTokens, temperature })` is the single entry point used
+ * by the worker and by local rescue.
  */
 
 class EchoBackend {
@@ -26,7 +29,7 @@ class OpenAIBackend {
     this.system = system;
   }
 
-  async generate(atom) {
+  async generate(atom, { maxTokens = 1024, temperature = 0.2 } = {}) {
     const messages = [];
     if (this.system) messages.push({ role: 'system', content: this.system });
     messages.push({ role: 'user', content: String(atom) });
@@ -35,7 +38,7 @@ class OpenAIBackend {
     const res = await fetch(`${this.baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ model: this.model, messages }),
+      body: JSON.stringify({ model: this.model, messages, max_tokens: maxTokens, temperature }),
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (!res.ok) throw new Error(`backend ${res.status}`);

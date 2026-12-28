@@ -161,13 +161,34 @@ def test_pair_refuses_same_element_or_class_mismatch():
         a, _row(11, cls="other", ancestors=[container])) is None  # class mismatch
 
 
-def test_pair_refuses_missing_runtime_ids_and_depth_mismatch():
-    container = _anc(100, 50008, "list")
+def test_pair_refuses_missing_runtime_ids():
     no_rt = {"control_type": 50007, "class_name": "row", "ancestors": []}
     assert locator.sibling_kind_from_pair(no_rt, no_rt) is None
-    a = _row(1, ancestors=[_row(10), container])
-    b = _row(2, ancestors=[container])   # row sits one level shallower
-    assert locator.sibling_kind_from_pair(a, b) is None
+    assert locator.sibling_kind_from_pair(no_rt, _row(10)) is None
+
+
+def test_marks_at_different_depths_still_pair_their_rows():
+    """One mark lands on a nested span, the other on the row box: both rows are
+    the direct children of the shared container, so the pair IS a sibling set.
+    Refusing it made the recorder save two plain clicks that replayed twice."""
+    container = _anc(100, 50008, "list")
+    a = _row(1, cls="text", ctype=50020,
+             ancestors=[_row(10), _row(20), container])
+    b = _row(2, ancestors=[container])   # row sits two levels shallower
+    kind = locator.sibling_kind_from_pair(a, b)
+    assert kind is not None
+    assert kind["kind"]["control_type"] == 50007
+    assert kind["kind"]["class_name"] == "row"
+
+
+def test_pair_ignores_a_hover_state_token_on_the_class():
+    # Chrome appends a state token to the row the pointer is on (\"row aqw\").
+    container = _anc(100, 50008, "list")
+    a = _row(10, cls="row aqw", ancestors=[container])
+    b = _row(11, cls="row", ancestors=[container])
+    assert locator.sibling_kind_from_pair(a, b) is not None
+    assert locator.sibling_kind_from_pair(
+        a, _row(12, cls="totally other", ancestors=[container])) is None
 
 
 def test_pair_allows_an_empty_shared_class():
@@ -264,9 +285,11 @@ class _Coll:
 class _El:
     """Minimal UIA element: runtime id, box, parent/child wiring."""
 
-    def __init__(self, rt, rect=None, children=()):
+    def __init__(self, rt, rect=None, children=(), class_name=""):
         self._rt = rt
         self._rect = rect
+        self._class_name = class_name
+        self.CurrentIsOffscreen = False
         self.children = list(children)
         self.parent = None
         for child in self.children:
@@ -278,6 +301,10 @@ class _El:
     @property
     def CurrentBoundingRectangle(self):
         return self._rect
+
+    @property
+    def CurrentClassName(self):
+        return self._class_name
 
     def GetParentElement(self, element):
         return element.parent
@@ -314,14 +341,29 @@ class _FakeUia:
         return (left, right)
 
 
+class _HitUia(_FakeUia):
+    """Fake provider that answers the visibility hit test from a point map."""
+
+    def __init__(self, root, hits=None):
+        super().__init__(root)
+        self.hits = dict(hits or {})
+
+    def ElementFromPoint(self, pt):
+        try:
+            key = (int(pt.x), int(pt.y))
+        except Exception:
+            key = (int(pt[0]), int(pt[1]))
+        return self.hits.get(key)
+
+
 def test_container_is_re_derived_from_the_rows_shared_kind(monkeypatch):
     """The recorded container's identity tiers describe WHERE the list sat on
     the recording page and break first; the rows' shared kind does not, so the
     container is re-derived as the parent the marked pair actually shared."""
-    rows = [_El([1], rect=_box(0, 10, 400, 40)),
-            _El([2], rect=_box(0, 50, 400, 80))]
+    rows = [_El([1], rect=_box(0, 10, 400, 40), class_name="row"),
+            _El([2], rect=_box(0, 50, 400, 80), class_name="row")]
     container = _List([101], rect=_box(0, 0, 400, 300), children=rows)
-    stray = _El([3], rect=_box(0, 0, 40, 20))       # a lone same-kind element
+    stray = _El([3], rect=_box(0, 0, 40, 20), class_name="row")       # a lone same-kind element
     stray.parent = _List([202], rect=_box(0, 0, 50, 50))
     uia = _FakeUia(_Root(rows + [stray]))
 
@@ -340,6 +382,129 @@ def test_container_is_re_derived_from_the_rows_shared_kind(monkeypatch):
     assert first["total"] == 2 and first["key"] == "ordinal_0"
     second = locator.enumerate_repeat(desc_repeat, {"ordinal_0"})
     assert second["key"] == "ordinal_1"            # advances, never repeats row 0
+
+
+def test_the_marked_row_state_token_does_not_shrink_the_repeat_set(monkeypatch):
+    """Chrome appends a state token to the class of the row the pointer is on,
+    so the marked row records "Row unread" while its identical siblings report
+    "Row".  Exact class equality matched the marked row ALONE: the set announced
+    itself as 1 row and every replay pass found nothing to click."""
+    assert locator._class_matches("Row unread", "Row")
+    assert locator._class_matches("Row", "Row unread")
+    assert not locator._class_matches("Row unread", "Other")
+
+    marked = _El([1], rect=_box(0, 10, 400, 40), class_name="Row unread")
+    sibling = _El([2], rect=_box(0, 50, 400, 80), class_name="Row")
+    container = _List([101], rect=_box(0, 0, 400, 300), children=[marked, sibling])
+    uia = _FakeUia(_Root([marked, sibling]))
+    desc_repeat = {"container": {"control_type": 50008, "class_name": "list"},
+                   "kind": {"control_type": 50007, "class_name": "Row unread"}}
+
+    monkeypatch.setattr(locator, "_get_uia", lambda: uia)
+    monkeypatch.setattr(locator, "_find_container", lambda *a, **k: None)
+    first = locator.enumerate_repeat(desc_repeat, set())
+    assert first is not None and first["total"] == 2
+    assert first["key"] == "ordinal_0"
+    second = locator.enumerate_repeat(desc_repeat, {"ordinal_0"})
+    assert second["key"] == "ordinal_1"
+
+
+# ------------------------------------------------------- repeat visibility
+
+_REPEAT_DESC = {"container": {"control_type": 50008},
+                "kind": {"control_type": 50007, "class_name": "row"}}
+
+
+def _wire(monkeypatch, uia):
+    monkeypatch.setattr(locator, "_get_uia", lambda: uia)
+    monkeypatch.setattr(locator, "_find_container", lambda *a, **k: None)
+
+
+def test_an_offscreen_row_is_never_clicked(monkeypatch):
+    """UIA can still report a row that is scrolled out of view; clicking its
+    coordinates lands on whatever sits there instead."""
+    shown = _El([1], rect=_box(0, 10, 400, 40), class_name="row")
+    hidden = _El([2], rect=_box(0, 50, 400, 80), class_name="row")
+    hidden.CurrentIsOffscreen = True
+    _List([101], rect=_box(0, 0, 400, 300), children=[shown, hidden])
+    uia = _HitUia(_Root([shown, hidden]), hits={(200, 25): shown, (200, 65): hidden})
+    _wire(monkeypatch, uia)
+
+    first = locator.enumerate_repeat(_REPEAT_DESC, set())
+    assert first["key"] == "ordinal_0"
+    # Only an invisible row is left: report "nothing clickable" so the caller
+    # can route the fallback instead of clicking empty space.
+    assert locator.enumerate_repeat(_REPEAT_DESC, {"ordinal_0"}) is None
+
+
+def test_a_row_scrolled_out_of_the_list_viewport_is_skipped(monkeypatch):
+    shown = _El([1], rect=_box(0, 10, 400, 40), class_name="row")
+    below = _El([2], rect=_box(0, 320, 400, 350), class_name="row")  # outside the list box
+    _List([101], rect=_box(0, 0, 400, 300), children=[shown, below])
+    uia = _HitUia(_Root([shown, below]), hits={(200, 335): below, (200, 25): shown})
+    _wire(monkeypatch, uia)
+
+    assert locator.enumerate_repeat(_REPEAT_DESC, set())["key"] == "ordinal_0"
+    assert locator.enumerate_repeat(_REPEAT_DESC, {"ordinal_0"}) is None
+
+
+def test_a_row_covered_by_another_element_is_skipped(monkeypatch):
+    """The point hit-tests to something else (a toolbar / another window): the
+    click would land there, so the row is left unprocessed."""
+    shown = _El([1], rect=_box(0, 10, 400, 40), class_name="row")
+    covered = _El([2], rect=_box(0, 50, 400, 80), class_name="row")
+    _List([101], rect=_box(0, 0, 400, 300), children=[shown, covered])
+    overlay = _El([7], rect=_box(0, 0, 60, 20), class_name="toolbar")
+    uia = _HitUia(_Root([shown, covered]),
+                  hits={(200, 25): shown, (200, 65): overlay})
+    _wire(monkeypatch, uia)
+
+    assert locator.enumerate_repeat(_REPEAT_DESC, set())["key"] == "ordinal_0"
+    assert locator.enumerate_repeat(_REPEAT_DESC, {"ordinal_0"}) is None
+
+
+def test_a_clicked_child_inside_the_row_keeps_it_clickable(monkeypatch):
+    # ElementFromPoint usually returns a nested span; that is still the row.
+    shown = _El([1], rect=_box(0, 10, 400, 40), class_name="row")
+    other = _El([2], rect=_box(0, 50, 400, 80), class_name="row")
+    span = _El([3], rect=_box(10, 15, 100, 35), class_name="span")
+    _List([101], rect=_box(0, 0, 400, 300), children=[shown, other])
+    span.parent = shown
+    uia = _HitUia(_Root([shown, other]), hits={(200, 25): span})
+    _wire(monkeypatch, uia)
+
+    assert locator.enumerate_repeat(_REPEAT_DESC, set())["key"] == "ordinal_0"
+
+
+# ------------------------------------------------- repeat auto-scroll
+def test_scroll_direction_points_at_the_rows_that_are_out_of_view(monkeypatch):
+    from player.uia_locator import repeat_scroll_direction
+
+    shown = _El([1], rect=_box(0, 10, 400, 40), class_name="row")
+    below = _El([2], rect=_box(0, 320, 400, 350), class_name="row")
+    _List([101], rect=_box(0, 0, 400, 300), children=[shown, below])
+    _wire(monkeypatch, _HitUia(_Root([shown, below])))
+
+    # On-screen row still unclicked: the cursor decides, not a scroll.
+    assert repeat_scroll_direction(_REPEAT_DESC, set()) is None
+    # Only the row below the viewport is left -> wheel down over the list.
+    assert repeat_scroll_direction(_REPEAT_DESC, {"ordinal_0"}) == (
+        "down", (200, 150))
+    # Everything processed -> exhausted, never a scroll.
+    assert repeat_scroll_direction(
+        _REPEAT_DESC, {"ordinal_0", "ordinal_1"}) is None
+
+
+def test_scroll_direction_is_up_when_the_rows_are_above(monkeypatch):
+    from player.uia_locator import repeat_scroll_direction
+
+    above = _El([1], rect=_box(0, -60, 400, -30), class_name="row")
+    shown = _El([2], rect=_box(0, 50, 400, 80), class_name="row")
+    _List([101], rect=_box(0, 0, 400, 300), children=[above, shown])
+    _wire(monkeypatch, _HitUia(_Root([above, shown])))
+
+    assert repeat_scroll_direction(_REPEAT_DESC, {"ordinal_1"}) == (
+        "up", (200, 150))
 
 
 # ------------------------------------------------------- Insert marker key
@@ -565,6 +730,80 @@ def test_right_ctrl_click_records_a_visual_match_without_element():
     assert crops == [None]  # legacy cursor crop, not the element bbox
     assert action["screenshot_data"] == "b64template"
     assert "needs_screenshot" not in action
+    assert recorder._right_ctrl_move_capture is None
+
+
+def test_right_ctrl_drag_records_a_visual_click_of_the_drawn_box():
+    """Right Ctrl + drag draws the template by hand: that box IS the replay
+    template (cropped from a frame grabbed before the box was drawn) and its
+    centre is the click - never also a drag&drop."""
+    rec_mod = pytest.importorskip("recorder.element_recorder")
+    recorder, captured, _crops = _recorder_with_marker(rec_mod, visual=True)
+    recorder.mouse_handler = rec_mod.MouseHandler()
+    regions = []
+
+    class _SM:
+        def capture_region_screenshot(self, region, frame=None):
+            regions.append((region, frame))
+            return "b64box"
+
+        def capture_click_screenshot(self, x, y, element_rect=None):
+            raise AssertionError("the drawn box must be the template")
+
+    recorder.screenshot_manager = _SM()
+    recorder.keyboard_handler.flush_current_string = lambda: None
+    frame = object()
+    recorder.on_mouse_press(400, 300, "left", True)
+    assert recorder.visual_crop_rect() is None       # no box drawn yet
+    recorder._visual_crop["frame"] = frame           # grabbed during the drag
+    recorder.on_mouse_release(520, 340, "left")
+
+    assert len(captured) == 1
+    action = captured[0]
+    assert action["type"] == "click"                # a box is not a drag&drop
+    assert action["match"] == "visual"
+    assert "element" not in action
+    assert action["coordinates"] == {"x": 460, "y": 320}
+    assert action["screenshot_data"] == "b64box"
+    assert regions == [((400, 300, 120, 40), frame)]
+
+
+def test_right_ctrl_press_without_a_drag_keeps_the_legacy_patch():
+    rec_mod = pytest.importorskip("recorder.element_recorder")
+    recorder, captured, crops = _recorder_with_marker(rec_mod, visual=True)
+    recorder.mouse_handler = rec_mod.MouseHandler()
+
+    recorder.on_mouse_press(500, 400, "left", True)
+    recorder.on_mouse_release(502, 401, "left")
+
+    assert len(captured) == 1
+    assert captured[0]["match"] == "visual"
+    assert crops == [None]          # legacy 35px cursor crop, not a box
+
+
+def test_right_ctrl_crop_does_not_also_record_the_hover_gesture():
+    """Right Ctrl + move is the hover gesture; a crop drag must consume it,
+    or replay would click and then move somewhere else."""
+    rec_mod = pytest.importorskip("recorder.element_recorder")
+    recorder, captured, _crops = _recorder_with_marker(rec_mod, visual=True)
+    recorder.mouse_handler = rec_mod.MouseHandler()
+
+    class _SM:
+        def capture_region_screenshot(self, region, frame=None):
+            return "b64box"
+
+    recorder.screenshot_manager = _SM()
+    recorder.keyboard_handler.flush_current_string = lambda: None
+    # Moving with the marker held arms the hover capture (a move_to on right
+    # Ctrl release); the crop gesture must consume it.
+    recorder._right_ctrl_move_capture = {"start": (100, 100), "last": (410, 305)}
+    recorder.on_mouse_press(400, 300, "left", True)
+    assert recorder._right_ctrl_move_capture is None
+    recorder.on_mouse_move(520, 340)
+    recorder.on_mouse_release(520, 340, "left")
+
+    assert len(captured) == 1
+    assert captured[0]["type"] == "click"
     assert recorder._right_ctrl_move_capture is None
 
 

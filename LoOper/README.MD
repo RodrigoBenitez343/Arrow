@@ -71,9 +71,9 @@ This document is the **technical reference** for the current codebase: architect
 | Persistent goals | Wake-driven goal ledger; blocked lifecycle | `player/agentic_ops/goal_ledger.py` |
 | Memory | Turn-based in-run context + SQLite persistence + RAG + consolidation + activity timeline | `port_store.py`, `AI/context_database.py`, `context_ops.py`, `player/agentic_ops/run_memory.py` |
 | Scheduling | once / daily / weekly / interval, JSON-persisted, in-process runs | `NGUI/scheduler_service.py` |
-| RDP sandbox | Run automation inside an isolated Windows session | `sandbox_agent.py`, `setup_rdp_agent.py`, `utils/rdpwrap/` |
+| RDP sandbox | Run automation inside an isolated Windows session | `sandbox_agent.py`, `setup_rdp_agent.py`, `LoOper/utils/rdpwrap/` |
 | Agent export | Compile a workspace agent's pinned brain chain + transitive assets into a standalone exe | `builder/agent_exporter.py`, `builder/agent_standalone_entry.py` |
-| Licensing | Offline HMAC-signed license files bound to hardware | `keygen/` |
+| Licensing | Offline HMAC-signed license files bound to hardware | an offline signer kept off the repository |
 
 ---
 
@@ -169,6 +169,7 @@ Agent runs land in `<workspace>/plans.json` (plan, outcome counters, ask/report 
 |---|---|---|
 | `vision` | torch, torchvision, sentence-transformers, ultralytics (Python < 3.13) | Full vision/ML stack on the MSI |
 | `vision313_win` | torch, torchvision (Python 3.13+, Windows) | Vision support on newer Pythons |
+| `bitnet` | numpy~1.26, sentencepiece, transformers 4.57.6, gguf, protobuf<5 | Build-time GGUF conversion only — excluded from runtime deps (pins conflict) |
 | `overwatch` | FastAPI, LangChain, loguru, pandas… | OverWatch companion service and its utilities |
 
 Web automation dependencies (`selenium`, `undetected-chromedriver`, `keyboard`) are declared in `LoOper/requirements.txt`; everything else is pinned in `pyproject.toml`. The phone client and the agent sidecar carry their own `package.json` files (`LoOper/phone_client/`, `LoOper/agent_sidecar/`).
@@ -244,7 +245,7 @@ flowchart TB
 2. **Player** — the execution engine and all input/output machinery: the workflow interpreter (builder → executor → navigator), the **workspace agent** (`player/agentic_ops/`: catalog → route → plan → learn), the desktop recorder, the web recorder/replay engine, the grounding stack (UIA, template matching, OCR, vision), and the builder core (`player/builder/`: describe / flow / snapshot / ports).
 3. **AI** — the local inference and retrieval stack: a FastAPI server exposing chat/generate/embed over llama.cpp, Ollama and BYOK providers, the embedding server, ComoRAG/GraphRAG retrieval, and the embedded Laya decision engine (the workspace agent's first-choice router).
 
-Around the pillars sit two satellite surfaces: the **agent transport** (aiohttp API + P2P sidecar + Android app) and the **persistence** layer (workspaces, recordings, databases, ledgers).
+Around the pillars sit three satellite surfaces: the **agent transport** (aiohttp API + P2P sidecar + Android app), the **persistence** layer (workspaces, recordings, databases, ledgers), and the **peer auto-updater** (`release_peer/main.js` + `bare.exe` spawned by `updater.py` + `updater_ui.py`: it checks the signed Hyperdrive channel for a newer build and downloads it — the same channel the phone also subscribes to).
 
 ---
 
@@ -252,7 +253,7 @@ Around the pillars sit two satellite surfaces: the **agent transport** (aiohttp 
 
 ```mermaid
 flowchart LR
-    Launcher["LoOper.py / Looper.exe<br/>launcher + interpreter mode"] --> GUI["GUI process<br/>PyQt5 main window"]
+    Launcher["app_entry.py / Looper.exe<br/>launcher + interpreter mode"] --> GUI["GUI process<br/>PyQt5 main window"]
     GUI --> APIp["FastAPI server<br/>in-process or subprocess :8000"]
     GUI --> Llama["llama-server subprocess<br/>GGUF inference :8081"]
     GUI --> Mtmd["llama-mtmd-cli subprocess<br/>vision inference"]
@@ -262,16 +263,19 @@ flowchart LR
     WSS --> Sidecar["Pear/Bare sidecar (Node.js)<br/>hyperdht node, publishes pubkey"]
     Sidecar -. "DHT, by Ed25519 key" .-> Phone["Android phone client<br/>WebView chat UI + worklet"]
     GUI --> Export["Exported agent exe<br/>ARROW_DIRECT_ENGINE=1"]
+    GUI --> Updater["Peer updater<br/>release_peer/main.js + bare.exe"]
+    Updater -. "same Hyperdrive channel" .-> UpdPhone["Android phone client<br/>signed-update handoff"]
 ```
 
-- **Launcher (`LoOper.py`)** — a bootstrap process that can run the GUI, or execute a `.py` argument directly (interpreter mode), which is how the RDP sandbox agent and exported agents are spawned.
+- **Launcher (`LoOper/app_entry.py`)** — a bootstrap process that can run the GUI, or execute a `.py` argument directly (interpreter mode), which is how the RDP sandbox agent and exported agents are spawned.
 - **GUI process** — PyQt5 main window; hosts the graph editor, overlays, builder panel, scheduler thread, recorder listeners, and (by default) the FastAPI server.
 - **llama.cpp subprocess** — the bundled `llama-server.exe` (default port 8081) serves all GGUF inference; engine lifecycle is managed by `AI/llama_cpp_engine.py` (start on demand, health-check, release).
 - **Vision subprocess** — multimodal inference runs through `llama-mtmd-cli` with a GGUF + mmproj projector pair.
 - **Laya engine** — embedded, lazy-launched daemon (`AI/bin/laya.exe` + `AI/models/laya-GGUF/`), `None` on failure; every consumer falls back to LLM paths automatically.
 - **Agent web server** — an aiohttp server (bound to `0.0.0.0`) exposing the agent protocol (`/ws` chat + panels, `/stt`, `/tts`, `/status`). It serves **no HTML** — the chat UI ships inside the phone app.
 - **Pear/Bare sidecar** — a Node.js child process (`agent_sidecar/looper-agent-sidecar.js`) that publishes an Ed25519 public key on the DHT and byte-pipes connected peers to the aiohttp server's local port. Its key persists in `%LOCALAPPDATA%\LoOper\agent-key.json`, so the scannable code stays stable. When the sidecar cannot run, the server falls back to a plain `http://<tailscale-or-lan-ip>:<port>` URL.
-- **Phone client** — the Android app scans the `pear://<pubkey>` QR (or accepts a pasted key), dials the host over hyperdht, and drives the host's API through a loopback pipe (§15).
+- **Phone client** — the Android app scans the `pear://<pubkey>` QR (or accepts a pasted key), dials the host over hyperdht, and drives the host's API through a loopback pipe (§15). It also subscribes to the signed release Hyperdrive and, when a newer APK exists, downloads and hands it to the native shell (`core/update.js`).
+- **Peer updater** — `updater.py` spawns `release_peer/main.js` (bare.exe + Node.js), speaks its line protocol, and downloads a newer signed build for the desktop (channel: `arrow-channel.json`; one channel, both clients).
 - **Exported agents** — standalone executables that embed the app, the workspace agent's pinned brain chain (when one is pinned) and that chain's transitive chains; they run with `ARROW_DIRECT_ENGINE=1` (no external API dependency at all).
 
 ---
@@ -518,6 +522,7 @@ flowchart LR
 | **Ollama** | HTTP :11434 | Alternative provider; model pulled/selected by name |
 | **BYOK providers** | HTTPS (OpenAI-compatible chat completions) / HTTP (local servers) / subprocess (CLI tools) | Your own cloud keys, LM Studio, Claude/Codex CLI — see §10.7 |
 | **llama-mtmd-cli** | subprocess per inference | Multimodal vision (GGUF + mmproj projector) |
+| **Arrow Native (BitNet)** | `llama-server.exe` from the prebuilt bitnet.cpp fork (`ai/bin/bitnet/`), port 8081 | I2_S/TL kernels (stock llama.cpp cannot decode them); `AI/arrow_native.py` — exposed as a BYOK provider (`arrow-native`), not a separate engine |
 
 `AI/model_cache.py` and `AI/model_downloads.py` manage model inventory and downloads; `AI/gguf_model_info.py` inspects GGUF geometry (context limits, layer counts) to size runtime parameters. The engine is authoritative about context size — the app caps requests to the model's training context.
 
@@ -834,7 +839,7 @@ flowchart LR
 
 ### 12.3 The runbook — one source of truth for nodes
 
-`player/builder/runbook.py` is the structured node reference every builder component consumes: what each node is FOR, the ports it exposes (collected from `NGUI/nodes_resources/*.py`), the fields that matter (aligned with `node_templates.NODE_EDIT_FIELDS`), when to use it, and when the builder must ASK the user instead of guessing. `node_templates.py` turns it into the type registry and the per-type edit fields the read tools report; the same source renders `docs/NODE_RUNBOOK.md` (`python -m player.builder.runbook --write`). It no longer drives canvas mutations, because the builder makes none. On-the-fly chain learning (the freeze loop) is a runtime feature of orchestrator mode (§11.3), never a build-time one.
+`player/builder/runbook.py` is the structured node reference every builder component consumes: what each node is FOR, the ports it exposes (collected from `NGUI/nodes_resources/*.py`), the fields that matter (aligned with `node_templates.NODE_EDIT_FIELDS`), when to use it, and when the builder must ASK the user instead of guessing. `node_templates.py` turns it into the type registry and the per-type edit fields the read tools report; the same source renders `LoOper/docs/NODE_RUNBOOK.md` (`python -m player.builder.runbook --write`). It no longer drives canvas mutations, because the builder makes none. On-the-fly chain learning (the freeze loop) is a runtime feature of orchestrator mode (§11.3), never a build-time one.
 
 ---
 
@@ -909,9 +914,10 @@ flowchart TB
 ```
 
 - **How it connects** — the host publishes `pear://<pubkey>` behind its QR code (the sidecar's persistent key lives in `%LOCALAPPDATA%\LoOper\agent-key.json`, so the code stays stable; `AGENT_PEAR_PUBKEY` in `AI/config.json` can pin a specific key). The app scans the QR or accepts a pasted key, stores it, auto-reconnects on the next launch, and starts a worklet running `core/entry.js` with the pubkey; the worklet byte-pipes the stream to `127.0.0.1:<port>`, where the WebView opens `ws://…/ws` — piped to the host's `/ws`. When the sidecar cannot run, the agent-mode panel falls back to a plain `http://<tailscale-or-lan-ip>:<port>` URL (legacy LAN/Tailnet path).
+- **Peer auto-update** — the phone joins the release Hyperdrive (the same channel the desktop updater uses), verifies the signed manifest, and, when a newer APK exists, downloads it and hands it to the native shell for install (`core/update.js` + `core/manifest.js` + `core/update-config.json`).
 - **Notifications + background** — one system notification per agent message / ask prompt; a **foreground service** (`NotifyService`, type `dataSync`) keeps the worklet + pipe alive while the UI is hidden (there is no push server — a P2P link must stay up) and shows an ongoing "Connected" notification. Suppressed while the UI is in the foreground. Permissions at launch: `RECORD_AUDIO` (voice) and, on Android 13+, `POST_NOTIFICATIONS`.
 - **Voice** — text-to-speech: every agent output (and every ask question) is spoken via the host's `/tts`, per message. Speech-to-text: hold (or tap, during an ask) the mic button; audio is captured at the device rate, resampled to 16 kHz, and POSTed to `/stt`.
-- **Layout — one core, many shells** — `core/connect.js` (dial by key, byte-pipe to loopback), `core/entry.js` (read the key from Bare.argv, report readiness over IPC/stdout); `android/` (Kotlin `MainActivity` worklet + WebView + QR, `NotifyService`, manifest); `package.json` (`hyperdht`, `bare-net`, `b4a`); `pear.json` (Pear manifest — `pear .` on desktop works too). Generated build output (gradle wrapper, `bare-kit` prebuild, linked addons, `app.bundle`) is git-ignored and recreated by the build.
+- **Layout — one core, many shells** — `core/connect.js` (dial by key, byte-pipe to loopback), `core/entry.js` (read the key from Bare.argv, report readiness over IPC/stdout), `core/manifest.js` + `core/update.js` (signed release manifest fetch + APK peer-update handoff, pinned by `core/update-config.json`); `android/` (Kotlin `MainActivity` worklet + WebView + QR, `NotifyService`, manifest); `package.json` (`hyperdht`, `bare-net`, `b4a`); `pear.json` (Pear manifest — `pear .` on desktop works too). Generated build output (gradle wrapper, `bare-kit` prebuild, linked addons, `app.bundle`) is git-ignored and recreated by the build.
 - **Current limits** (from the client's own README) — `minSdk = 26`; cleartext HTTP enabled app-wide for the loopback hop; `dataSync` foreground service is capped ~6 h/day on Android 15+ (a permanent link needs `specialUse`); trust-on-first-use key acceptance (an allow-list check against a pinned host key is on the TODO); the iOS shell is not built yet — the same `core/` packs as a worklet + `WKWebView`.
 - **Desktop development run** — `cd LoOper/phone_client && npm install && npm start -- <64-char-host-pubkey>` prints `{"type":"ready","port":8081}`; open `http://127.0.0.1:8081/` in a browser (`bare` must be on PATH).
 
@@ -1078,7 +1084,7 @@ These are the load-bearing design principles the codebase is held to; they expla
 
 ## 20. Testing & verification
 
-- **Framework** — pytest under `LoOper/tests/` (~100 test modules, ~1,900 tests collected as of the current tree) plus standalone unittest harnesses for subsystems with special lifecycles (e.g. execution skip/loop regressions).
+- **Framework** — pytest under `LoOper/tests/` (~186 test modules, ~3,435 tests collected as of the current tree) plus standalone unittest harnesses for subsystems with special lifecycles (e.g. execution skip/loop regressions).
 - **Headless UI** — Qt tests run offscreen (`QT_QPA_PLATFORM=offscreen`) with lightweight fakes for graph views and overlays; overlay/bg-thread flows are exercised with stub web servers and message capture.
 - **Execution semantics** — the skip/loop regression harness covers branch sweeps, convergence, loops, decision routing, and tool-provider gating; graph fixtures are built exactly like the player builds them. The orchestrator suites (node in `tests/test_orchestrator_node.py` — including the propagation packet and the shadow blocks — the derived substrate in `tests/test_action_graph.py`, assets in `tests/test_orchestrator_assets.py`, gating in `tests/test_tool_provider_flag.py`) cover node brains, the `tools`-port gate and fast path, the freeze gates, and a shipped-asset classification sweep; `tests/test_chain_config_encoding.py` pins the chain editor's UTF-8 load/save round-trip (locale-codec reads mojibaked non-ASCII and crashed on bytes cp1252 leaves undefined). Branch-sweep reachability and the loop dead-end guard have focused regressions of their own (`tests/test_conditional_branch_skip_reachability.py`, `tests/test_loop_deadend_guard.py`), and the form-filler suites pin the position-first page scope and the layer-confined element tree.
 - **Workspaces & agent routing** — `tests/test_workspace_agent.py` (registry, migration, derived brief, catalog, short routing labels vs the long brief, refused verdict, planner model per workspace, learned plans/transitions, ask/report), `test_chain_refresh.py` (a stamp blind to ids and order, only a described chain refreshed, one edited node = one rewritten line, unchanged files untouched, broken files reported, the agent's workspace binding triggers the sweep), `test_workspace_gui.py` (a real canvas: migration into workspaces, library gating, workspace switch), `test_chain_brief.py` (the derived line, structural fallback, bounded), `test_simple_agent.py` (workspace dispatch, pinned brain), `test_app_state.py` (resume), `test_canvas_focus.py` (a loaded chain is framed on screen), `test_agent_overlay_agent_model.py` (the MODEL control writes the workspace and follows the selected agent).
@@ -1100,7 +1106,7 @@ python -m pytest LoOper/tests/ -q
 ## 21. Repository layout
 
 ```
-LoOperV2/
+Arrow/
 ├── LoOper/
 │   ├── main.py                  # GUI entry (delegates to NGUI/app.py)
 │   ├── NGUI/                    # PyQt5 UI: editor, dialogs, overlays, panels, scheduler, builder chat
@@ -1115,20 +1121,25 @@ LoOperV2/
 │   │   └── web/                 # CDP recorder, replay engine, handlers, inject scripts
 │   ├── recorder/                # Desktop recorder (mouse/keyboard/scroll/screenshot)
 │   ├── AI/                      # FastAPI server, engines, embeddings, RAG, BYOK, Laya engine, models, bin
+│   │   └── Arrow_inference_pool/  # Distributed probe sweep (pool provider)
 │   ├── agent_sidecar/           # Host-side Pear/Bare P2P transport (Node.js: hyperdht, b4a)
-│   ├── phone_client/            # Android app + Pear core (Kotlin + JS): WebView, worklet, QR, notifications
+│   ├── phone_client/            # Android app + Pear core (Kotlin + JS): WebView, worklet, QR, notifications, peer updater
 │   ├── builder/                 # Standalone agent exporter + standalone entry
+│   ├── release_peer/            # Peer-update release channel (bare.exe + Node.js)
+│   ├── updater.py  updater_ui.py  # Qt-free peer updater driver + GUI bridge
 │   ├── chains/                  # Legacy flat chains folder (migrated into workspaces/ on first launch)
 │   ├── workspaces/              # Per-agent folders: workspace.json + chains/ + plans.json
+│   ├── app_entry.py             # Frozen-build entry point (PyInstaller)
 │   ├── sequences/ web_sequences/ data/  # Recordings, context.db, models, voices, artifacts/
-│   └── tests/                   # Pytest suite (~100 modules)
+│   ├── docs/                    # User guide, NODE_RUNBOOK.md, business analyses, compatibility docs
+│   ├── utils/                   # App-used vendored source: llama.cpp (engine), nano-graphrag, rdpwrap
+│   ├── benchmarks/              # Engine metrics benches + report.py (same engine_metrics.jsonl)
+│   └── tests/                   # Pytest suite (~186 modules) + execution-skip regressions
 ├── build_pipeline/              # PyInstaller spec, WiX MSI generator, APK build, PowerShell scripts
-├── keygen/                      # Offline license generation/validation
-├── utils/                       # Vendored engines and toolkits (llama.cpp, ComoRAG, nano-graphrag,
-│                                #   openjev (checkpoint + archived pre-Laya tools), aider, little-coder, rdpwrap, playwright-mcp, …)
-├── docs/                        # User guide, NODE_RUNBOOK.md, business analyses, compatibility docs
+├── utils/                       # Reference checkouts only (ComoRAG, openjev, aider, little-coder, playwright-mcp,
+│                                #   BitNet, ggmlc, …): cloned to borrow code from, never imported by the app or build
+├── agents/                       # Repo-meta agent files + MCP tooling
 ├── runtime/                     # Runtime shims
-└── tests/                       # Standalone harnesses (execution skip regressions, …)
 ```
 
 ---
@@ -1136,9 +1147,9 @@ LoOperV2/
 ## 22. Licensing & distribution
 
 - Individual use is free: every automation feature and node type, no execution limits.
-- License files are **offline HMAC-signed and hardware-bound** (`keygen/`); no activation servers.
+- License files are **offline HMAC-signed and hardware-bound** by a signer kept off the repository; no activation servers.
 - The enterprise right is **agent export** — compiling a complete agent (the agent's pinned brain chain + transitive assets) into a distributable executable.
-- The packaged MSI installer (WiX) is the recommended path for end users; source runs use `Arrow_setup.bat` (one-shot bootstrap + launcher) or `LoOper.py` (see the root `README.md` for the customer-facing quick start; this file is the technical reference). The Android phone client installs from the APK built by `build_pipeline/build_phone_apk.ps1`.
+- The packaged MSI installer (WiX) is the recommended path for end users; source runs use `Arrow_setup.bat` (one-shot bootstrap + launcher) or `LoOper/app_entry.py` (see the root `README.md` for the customer-facing quick start; this file is the technical reference). The Android phone client installs from the APK built by `build_pipeline/build_phone_apk.ps1`.
 
 ---
 

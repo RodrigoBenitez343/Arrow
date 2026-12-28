@@ -1,18 +1,29 @@
-"""CodeNodePanel part: the flat coding-agent loop (single-file node).
+"""CodeNodePanel part: the coding agent loop.
 
-The agent works on ONE self-contained script (the code node's script.py).
-One request = ONE bounded loop:
+The agent works on ONE self-contained project (the code node's workspace).
+Two protocols, chosen by ``_tools_mode`` (``/classic`` switches back):
 
-- The model produces code (full-block writes or SEARCH/REPLACE hunks) which
-  is applied mechanically and auto-run; a clean run ends the request, a
-  failed run feeds the error back as the next turn.
-- When the model needs to inspect or run the code it replies with a short
-  plain request; the panel routes it through the Needle 2 dev-tool engine
-  (see panel.mixin_tools) which returns structured tool calls that are
-  executed deterministically against the single script.
-- Small-model safeguards: lean system prompt, guidance at the END of the
-  message, bounded ring history, clipped dumps, failure-adaptive sampler,
-  duplicate-code detection, truncation salvage.
+TOOL PROTOCOL (default) - the mechanism the builder's chat already uses:
+
+- A reply is ONE JSON envelope, ``{"reply": ..., "actions": [...]}``: what
+  the model tells the user, plus the tools it calls.  ``agent_tools.py`` owns
+  the catalogue and enforces every call deterministically (a refused edit is
+  a raised error, never a silent no-op).
+- So the model DECIDES per message what the turn is: talk, write or edit
+  files, run the terminal / the node, or ask the user.  Nothing is inferred
+  from the shape of its prose.
+- Laya answers the two runtime questions a small model gets wrong, one
+  encoder pass each: is the request already answered by the tool evidence
+  (stop, or keep going), and which tool a plain-language turn asks for.
+- A batch that wrote files goes through the same post-apply path as a
+  code-block reply: static pre-run check, automatic run, bounded fix loop.
+
+CLASSIC PROTOCOL - the original flat loop, unchanged: the model writes code
+(full block or SEARCH/REPLACE), ``### FILE:`` sections for other files, and
+plain requests routed through the Needle 2 dev tools.  Small-model
+safeguards (lean system prompt, guidance at the END of the message, bounded
+ring history, clipped dumps, failure-adaptive sampler, duplicate detection,
+truncation salvage) apply to both.
 
 App root = the LoOper/ directory (top-level packages NGUI/AI/player).
 """
@@ -35,8 +46,10 @@ from player.code_agent_ops.chat_stream import (
     _adapt_sampler,
     _failure_kind,
 )
+from player.code_agent_ops import agent_tools
 from player.code_agent_ops.constants import (
     MAIN_FILE,
+    MAX_AGENT_ACTIONS,
     MAX_CHAT_TURNS,
     MAX_TOOL_TURNS,
     MAX_WORK_ROUNDS,
@@ -63,12 +76,21 @@ from player.code_agent_ops.parsing import (
     _list_workspace_files,
     _parse_agent_reply,
     _parse_hunks,
+    _resolve_venv_site_packages,
     _safe_join,
     _unresolved_imports,
+    parse_envelope,
+    partial_reply,
 )
 from player.code_agent_ops.prompts import (
     SYSTEM_ANSWER,
-    SYSTEM_EDIT,
+    agent_finish_text,
+    agent_fix_text,
+    agent_prerun_text,
+    agent_results_text,
+    agent_retry_text,
+    agent_system,
+    agent_turn,
     bad_imports_text,
     dup_reply_text,
     edit_retry_text,
@@ -76,8 +98,10 @@ from player.code_agent_ops.prompts import (
     first_turn_text,
     fix_error_text,
     gui_report_text,
+    system_edit,
     truncated_text,
 )
+from player.code_agent_ops.terminal import ShellSession
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +125,42 @@ def _chat_segments(text):
         if s:
             out.append(('code' if i % 2 else 'text', s))
     return out
+
+
+def _live_body(raw, tools_mode):
+    """What the streaming bubble shows for a reply in flight.
+
+    Under the tool protocol the stream is the ENVELOPE: show the ``reply``
+    value as it is written, never the braces and keys.  A model that answers
+    in the classic shape still streams as plain text.
+    """
+    if not tools_mode:
+        return raw or ''
+    shown = partial_reply(raw)
+    if shown:
+        return shown
+    text = str(raw or '')
+    if text.lstrip().startswith('{') or '"reply"' in text:
+        return _('Working') + ' ...'
+    return text
+
+
+def _tool_block_text(name, arguments, output):
+    """One tool call as the chat shows it: the call line, then its output."""
+    args = json.dumps(arguments or {}, ensure_ascii=False)
+    if len(args) > 200:
+        args = args[:200] + '...'
+    return '$ {} {}\n{}'.format(name, args, output)
+
+
+def _tool_transcript(results):
+    """The batch as the model reads it on its next turn."""
+    lines = []
+    for item in results or ():
+        args = json.dumps(item.get('arguments') or {})[:160]
+        lines.append('%s %s ->\n%s' % (item.get('name'), args,
+                                       item.get('text') or ''))
+    return '\n\n'.join(lines)
 
 
 class AgentMixin(object):
@@ -136,7 +196,10 @@ class AgentMixin(object):
         if cmd == '/help':
             self._append_chat('info', '/help — this list\n'
                                       '/run — run the node\n'
-                                      '/clear — clear chat memory')
+                                      '/clear — clear chat memory\n'
+                                      '/classic — reply-shape protocol '
+                                      '(no tools)\n'
+                                      '/tools — tool protocol (default)')
         elif cmd == '/run':
             self._append_chat('info', '/run')
             self._on_run()
@@ -144,6 +207,16 @@ class AgentMixin(object):
             self._chat_history.clear()
             self._chat_clear()
             self._reset_loop()
+        elif cmd == '/tools':
+            self._tools_mode = True
+            self._append_chat('info', _('Tool protocol on: the agent reads, '
+                                        'writes, edits, runs the terminal and '
+                                        'asks you, per its own decision.'))
+        elif cmd == '/classic':
+            self._tools_mode = False
+            self._append_chat('info', _('Classic protocol: replies are code '
+                                        'blocks, FILE sections and plain '
+                                        'tool requests.'))
         else:
             self._append_chat('error',
                               _('Unknown command: {} (try /help)').format(text))
@@ -176,6 +249,9 @@ class AgentMixin(object):
         self._chat_stop_ref = {'flag': False}
         self._stop_btn.setEnabled(True)
         self._run_btn.setEnabled(False)
+        # The toolset works on FILES: put what the editor holds on disk first,
+        # so a read_file/edit_file sees exactly what the user sees.
+        self._flush_main_to_disk()
         self._append_chat('user', text)
         self._chat_history.append({'role': 'user', 'content': text})
         self._chat_history = self._chat_history[-MAX_CHAT_TURNS:]
@@ -212,6 +288,13 @@ class AgentMixin(object):
         self._request_is_question = not bool(verdict)
         self._await_main = bool(verdict)
         if self._request_is_question:
+            self._send_agent_turn(first_turn_text(self._request_goal))
+            return
+        if self._tools_mode:
+            # The toolset writes the files itself (write_file / edit_file) and
+            # verifies with run_node, so the model plans its own modules
+            # instead of the fixed plan-then-module pipeline (kept for
+            # /classic, which still owns that path).
             self._send_agent_turn(first_turn_text(self._request_goal))
             return
         self._start_project_pipeline(self._request_goal)
@@ -333,18 +416,25 @@ class AgentMixin(object):
 
         The template rotates with the request kind (`SYSTEM_EDIT` for work,
         `SYSTEM_ANSWER` for a question) instead of stacking a system prompt, a
-        protocol card and a fix text that repeat the same rules.
+        protocol card and a fix text that repeat the same rules.  Under the
+        tool protocol ONE template covers both, and the envelope reminder is
+        appended to the END of the message (small models read the tail).
         """
         if self._chat_thread is not None and self._chat_thread.isRunning():
             return
-        same_turn = (instruction == self._last_sent)
+        raw = instruction
+        if self._tools_mode:
+            instruction = agent_turn(raw)
+        # The UNWRAPPED instruction identifies the turn, so a retry re-sends it
+        # with exactly one protocol reminder, not a second copy of the first.
+        same_turn = (raw == self._last_sent)
         txt = '\n\n'.join(self._context_parts() + [instruction])
         # Tool output lives for exactly ONE turn: the turn that consumes it.
         # A retry of the same turn keeps it; any new turn starts from the
         # project state instead of re-reading a stale tool dump.
         if not same_turn:
             self._last_tool_results = None
-        self._last_sent = instruction
+        self._last_sent = raw
         self._tok_lbl.setText(f'~{len(txt) // 4} tok')
 
         model, use_llamacpp = self._chat_model()
@@ -368,8 +458,9 @@ class AgentMixin(object):
         worker = _ChatStreamWorker(
             txt, model,
             use_llamacpp=use_llamacpp,
-            system=(SYSTEM_ANSWER if self._request_is_question
-                    else SYSTEM_EDIT),
+            system=(self._agent_system() if self._tools_mode
+                    else (SYSTEM_ANSWER if self._request_is_question
+                          else system_edit(self._language()))),
             max_tokens=_tok,
             temperature=self._steer['temp'],
             repeat_penalty=self._steer['penalty'],
@@ -397,8 +488,15 @@ class AgentMixin(object):
     def _context_parts(self):
         parts = []
         nid = str(getattr(self._node, 'id', '') or '?')
-        parts.append(f'### Code node (id={nid}) - {MAIN_FILE} is the entry '
-                     'script; project files beside it import normally')
+        if self._language() == 'js':
+            parts.append(
+                f'### Code node (id={nid}) - WEB mode: {MAIN_FILE} is ONE '
+                'JavaScript script that runs inside the app\'s shared '
+                'browser page (document, window and the page\'s scripts are '
+                'in scope). There are no modules and nothing asynchronous.')
+        else:
+            parts.append(f'### Code node (id={nid}) - {MAIN_FILE} is the entry '
+                         'script; project files beside it import normally')
         ivars = self._collect_rows(self._in_rows)
         ovars = self._collect_rows(self._out_rows)
         parts.append('### Declared input ports: ' + json.dumps(ivars))
@@ -414,9 +512,10 @@ class AgentMixin(object):
         # The one script, always shown (clipped); longer parts are reachable
         # through the search / read tools.
         body = _clip(self._main_code, _MAX_CODE_CTX)
-        outline = '; '.join(_ast_outline(self._main_code))
         parts.append(f'### {MAIN_FILE} (current code)\n' + body)
-        parts.append('### Code outline: ' + outline)
+        if self._language() != 'js':
+            outline = '; '.join(_ast_outline(self._main_code))
+            parts.append('### Code outline: ' + outline)
 
         # Project files beside the entry script (the run puts this folder on
         # sys.path).  Small helpers are shown outright; the rest is listed so
@@ -527,7 +626,8 @@ class AgentMixin(object):
         self._stream_started = True
         self._stream_text += inc
         if self._live_lbl is not None:
-            self._live_lbl.setText(self._stream_text)
+            self._live_lbl.setText(_live_body(self._stream_text,
+                                              self._tools_mode))
             self._chat_scroll_bottom()
         self._tok_lbl.setText(f'~{len(self._stream_text) // 4} tok')
 
@@ -592,7 +692,8 @@ class AgentMixin(object):
         _adapt_sampler(self._steer, self._last_fail_kind)
         if (self._request_goal and not self._loop_aborted
                 and not self._pending_run):
-            instruction = self._last_sent or empty_reply_text()
+            instruction = (self._last_sent
+                           or empty_reply_text(self._language()))
             self._tool_turns += 1
             if self._tool_turns > MAX_TOOL_TURNS:
                 self._append_chat('error', _('Stopped - the agent did not '
@@ -610,6 +711,22 @@ class AgentMixin(object):
     # ------------------------------------------------------------------
 
     def _on_chat_finished(self, text):
+        # Tool protocol first: {"reply", "actions"} is a whole turn - words
+        # for the user plus deterministic tool calls.  A reply that is NOT the
+        # envelope falls through to the classic code-block path below, so no
+        # model is punished for answering in the other shape.
+        if self._tools_mode:
+            try:
+                turn = parse_envelope(text)
+            except ValueError as exc:
+                self._append_chat('error', _('Malformed tool call: {}')
+                                  .format(str(exc)))
+                self._retry_turn(_('The tool call block was malformed.'),
+                                 agent_retry_text())
+                return
+            if turn is not None:
+                self._on_envelope_turn(turn)
+                return
         clean = self._append_assistant(text)
         if clean:
             self._chat_history.append({'role': 'assistant',
@@ -765,6 +882,8 @@ class AgentMixin(object):
             name, text = problem
             self._append_chat('error', _('Pre-run check failed: {}')
                               .format(name))
+            if self._tools_mode:
+                text = agent_prerun_text(name)
             if self._rounds >= MAX_WORK_ROUNDS:
                 self._append_chat('error', _('Stopped - the code still fails '
                     'after {} rounds.').format(MAX_WORK_ROUNDS))
@@ -778,6 +897,15 @@ class AgentMixin(object):
                 'command, but Code nodes run pure Python. Ask the agent for '
                 'real code, or use the Terminal tab.'))
             self._reset_loop()
+            return
+        if self._language() == 'js':
+            # WEB mode: the script is JavaScript - no window to launch here,
+            # the shared browser is the runtime.
+            self._start_agent_run()
+            if not self._pending_run:
+                self._append_chat('info', _('The change is saved. Press Run to '
+                                            'test it in the browser.'))
+                self._reset_loop()
             return
         if _is_gui_like(self._main_code):
             # A window is never auto-run in-process, but it IS checked: launch
@@ -802,7 +930,11 @@ class AgentMixin(object):
         Catches what the run would catch too late (or never, when the code is
         GUI-like and auto-run is skipped): a syntax error, or imports that
         resolve to nothing - not stdlib, not a project file, not installed.
+        WEB-mode scripts are JavaScript: Python parsing says nothing about
+        them, and the browser run itself reports the page's own error.
         """
+        if self._language() == 'js':
+            return None
         try:
             compile(self._main_code, MAIN_FILE, 'exec')
         except SyntaxError as e:
@@ -859,8 +991,11 @@ class AgentMixin(object):
         tail = _clip(err, _MAX_RUN_STDERR)
         if record.get('mode') == 'gui':
             self._send_agent_turn(gui_report_text(tail))
+        elif self._tools_mode:
+            self._send_agent_turn(agent_fix_text(tail, self._language()))
         else:
-            self._send_agent_turn(fix_error_text(tail))
+            self._send_agent_turn(
+                fix_error_text(tail, self._language()))
 
     # ------------------------------------------------------------------
     # No-code replies: answer, or route to the dev tools
@@ -868,6 +1003,13 @@ class AgentMixin(object):
 
     def _on_no_code_reply(self, clean):
         has_text = bool(str(clean or '').strip())
+        # Tool protocol: a prose turn may still ASK for the tools.  Laya picks
+        # the one the sentence asks for (one encoder pass); with none picked
+        # the text is the answer and closes the request.
+        if (self._tools_mode and has_text and self._request_goal
+                and not self._loop_aborted):
+            self._route_prose_request(clean)
+            return
         # A genuine prose answer to a question ends the request (Laya decided
         # this request IS a question when it started).
         if (has_text and self._request_goal
@@ -891,7 +1033,299 @@ class AgentMixin(object):
             _('No code block in the reply ({} chars). It said: {}')
             .format(len(str(clean or '')),
                     _clip(clean, 300).replace('\n', ' ') or '(nothing)'))
-        self._retry_turn(_('No code in the reply.'), empty_reply_text())
+        self._retry_turn(_('No code in the reply.'),
+                         agent_retry_text() if self._tools_mode
+                         else empty_reply_text(self._language()))
+
+    # ------------------------------------------------------------------
+    # Tool loop (agent_tools.py: the model decides, the panel enforces)
+    # ------------------------------------------------------------------
+
+    def _agent_system(self):
+        """The tool protocol's system prompt for this node's language."""
+        return agent_system(self._language())
+
+    def _flush_main_to_disk(self):
+        """Put the editor's script.py on disk before a tool reads it."""
+        try:
+            with open(os.path.join(self._workspace_root(), MAIN_FILE), 'w',
+                      encoding='utf-8') as handle:
+                handle.write(self._main_code or '')
+            return True
+        except Exception as exc:
+            logger.warning('could not flush %s: %s', MAIN_FILE, exc)
+            return False
+
+    def _sync_from_workspace(self):
+        """Pull the project the tools changed back into the studio."""
+        try:
+            with open(os.path.join(self._workspace_root(), MAIN_FILE), 'r',
+                      encoding='utf-8', errors='replace') as handle:
+                code = handle.read()
+        except Exception as exc:
+            self._append_console(_('Could not read {} back: {}')
+                                 .format(MAIN_FILE, exc))
+            return False
+        if code != self._main_code:
+            self._main_code = code
+            if self._active_file == MAIN_FILE:
+                self._code_edit.blockSignals(True)
+                self._code_edit.setPlainText(code)
+                self._code_edit.blockSignals(False)
+            self._update_file_label()
+            self._persist_node()
+        self._persist_project_files()
+        self._refresh_files()
+        return True
+
+    def _agent_terminal(self):
+        """The agent's own interactive shell (one job at a time)."""
+        session = getattr(self, '_terminal_session', None)
+        if session is None:
+            session = ShellSession()
+            self._terminal_session = session
+        return session
+
+    def _agent_tool_ctx(self):
+        """What ONE tool call may touch - captured on the UI thread.
+
+        Widget state (ports, node config) is read here and frozen into plain
+        values; the batch itself runs on a worker thread and only sees this
+        dict, so no tool ever touches a widget.
+        """
+        ws = self._workspace_root()
+        node = self._current_node_dict(code=self._main_code)
+        player = self._last_player()
+        chain_root = os.path.dirname(os.path.dirname(ws))
+
+        def _run_node():
+            from player.code_agent_ops.execution import _run_node_via
+            return _run_node_via(player, node, {'flag': False},
+                                 chain_root=chain_root)
+
+        site_packages = _resolve_venv_site_packages(player)
+        scripts = (os.path.join(os.path.dirname(site_packages), 'Scripts')
+                   if site_packages else '')
+        return {
+            'workspace': ws,
+            'main_file': MAIN_FILE,
+            'language': self._language(),
+            'path_prefix': scripts if os.path.isdir(scripts) else '',
+            'terminal': self._agent_terminal(),
+            'run_node': _run_node,
+        }
+
+    def _on_envelope_turn(self, turn):
+        """One tool-protocol turn: say the reply, then run its actions."""
+        reply = str(turn.get('reply') or '').strip()
+        if reply:
+            clean = self._append_assistant(reply)
+            self._chat_history.append({'role': 'assistant',
+                                       'content': _clip(clean or reply, 1200)})
+            self._chat_history = self._chat_history[-MAX_CHAT_TURNS:]
+        actions = list(turn.get('actions') or [])[:MAX_AGENT_ACTIONS]
+        if not actions:
+            self._end_turn(reply)
+            return
+        self._start_tool_batch(actions)
+
+    def _end_turn(self, reply):
+        """The model is done: close the request with the right note."""
+        if not str(reply or '').strip():
+            self._append_console(_('The reply was empty.'))
+            self._retry_turn(_('The reply was empty.'), agent_retry_text())
+            return
+        if self._request_is_question:
+            self._append_chat('execution',
+                              _('Question answered - no change requested.'))
+        else:
+            self._append_chat('execution', _('Request complete.'))
+        self._reset_loop()
+
+    def _start_tool_batch(self, actions):
+        """Run the model's actions off the UI thread (terminal / run_node)."""
+        from player.code_agent_ops.execution import _ToolBatchWorker
+        self._tool_turns += 1
+        if self._tool_turns > MAX_TOOL_TURNS:
+            self._append_chat('error', _('Stopped - the agent used its {} tool '
+                'turns without finishing. The Terminal page has every call.')
+                .format(MAX_TOOL_TURNS))
+            self._reset_loop()
+            return
+        self._append_console('\u226b tools   {} call(s)'.format(len(actions)))
+        worker = _ToolBatchWorker(actions, self._agent_tool_ctx(),
+                                  self._chat_stop_ref)
+        worker.token = self._node_token
+        worker.owner_id = self._loaded_node_id
+        worker.action_done.connect(self._on_tool_action)
+        worker.finished_batch.connect(self._on_tool_batch_finished)
+        self._tool_batch = worker
+        self._stop_btn.setEnabled(True)
+        self._run_btn.setEnabled(False)
+        worker.start()
+
+    def _on_tool_action(self, item):
+        """Show one tool call as it lands (chat block + terminal page)."""
+        sender = self.sender()
+        if (sender is not None
+                and getattr(sender, 'token', None) != self._node_token):
+            return                 # call belongs to a switched-away node
+        name = str(item.get('name') or '?')
+        ok = bool(item.get('ok'))
+        body = _tool_block_text(name, item.get('arguments') or {},
+                                item.get('text') or '')
+        self._chat_add_bubble('execution', body, mono=True, caption=name,
+                              label_color=ACCENT_COLOR if ok else DANGER_COLOR)
+        self._chat_log.append(('run', body, name, ok))
+        self._chat_log = self._chat_log[-600:]
+        self._append_console('\u226a {} {}\n{}'.format(
+            name, 'ok' if ok else 'failed', item.get('text') or ''))
+        self._chat_scroll_bottom()
+
+    def _on_tool_batch_finished(self, results):
+        sender = self.sender()
+        if self._tool_batch is sender:
+            self._tool_batch = None
+        if self._is_stale_worker(sender):
+            return                 # batch belongs to a switched-away node
+        results = list(results or [])
+        if self._loop_aborted or not self._request_goal:
+            self._append_console(_('Tool results discarded - request ended.'))
+            return
+        wrote = any(item.get('name') in agent_tools.WRITE_TOOLS
+                    and item.get('ok') for item in results)
+        asked = any(item.get('name') == agent_tools.ASK_TOOL
+                    and item.get('ok') for item in results)
+        self._last_tool_results = _tool_transcript(results)
+        if asked:
+            question = ''
+            for item in results:
+                if item.get('name') == agent_tools.ASK_TOOL:
+                    question = str((item.get('arguments') or {})
+                                   .get('question') or '')
+                    break
+            self._append_chat('info', _('Waiting for your answer: {}').format(
+                question) if question else
+                _('The agent is waiting for your answer.'))
+            self._reset_loop()
+            return
+        if wrote:
+            self._sync_from_workspace()
+            # Same post-apply path as a code-block reply: the static pre-run
+            # check and the automatic run, so a broken edit is fixed here.
+            self._handle_applied_main()
+            return
+        self._ask_laya_done()
+
+    # -- Laya: the runtime decisions the small model gets wrong ---------
+
+    def _start_laya(self, job, on_verdict):
+        """One Laya verdict off the UI thread (*job* returns it; None = down)."""
+        from player.code_agent_ops.execution import _LayaVerdictWorker
+        worker = _LayaVerdictWorker(job)
+        worker.token = self._node_token
+        worker.finished_verdict.connect(on_verdict)
+        self._laya_worker = worker
+        worker.start()
+
+    def _ask_laya_done(self):
+        """Is the request already answered by the tool evidence?
+
+        Laya answers in one encoder pass (no prose, no model call).  This is
+        the loop's stop signal: without it a small model spends every tool
+        turn re-reading what it already has.
+        """
+        goal = str(self._request_goal or '')
+        transcript = str(self._last_tool_results or '')
+        try:
+            from AI import laya_hooks
+        except Exception:
+            self._continue_after_tools(None)
+            return
+        if not goal or not transcript:
+            self._continue_after_tools(None)
+            return
+        self._start_laya(lambda: laya_hooks.work_done(goal, transcript),
+                         self._on_done_verdict)
+
+    def _on_done_verdict(self, verdict):
+        sender = self.sender()
+        if self._laya_worker is sender:
+            self._laya_worker = None
+        if self._is_stale_worker(sender):
+            return
+        if self._loop_aborted or not self._request_goal:
+            return
+        if verdict:
+            self._append_console(_('Laya: the tool evidence already answers '
+                                   'the request.'))
+        self._continue_after_tools(verdict)
+
+    def _continue_after_tools(self, done):
+        """Hand the results back to the model (finish when Laya says so)."""
+        if self._loop_aborted or not self._request_goal:
+            return
+        self._await_main = False
+        if done:
+            self._send_agent_turn(agent_finish_text())
+            return
+        self._send_agent_turn(agent_results_text(self._tool_turns >= 3))
+
+    def _route_prose_request(self, text):
+        """A prose turn while tools are on: Laya picks the tool it asks for.
+
+        The model talked instead of calling a tool.  The sentence is often
+        still actionable ("search for 'result'"), so one encoder pass picks
+        the tool and the panel runs it - the answer comes back as evidence
+        instead of the turn dying as a stall.
+        """
+        self._prose_text = str(text or '')
+        try:
+            from AI import laya_hooks
+        except Exception:
+            self._prose_text = ''
+            self._finish_prose_turn(text)
+            return
+        self._start_laya(
+            lambda: laya_hooks.tool_route(self._prose_text,
+                                          agent_tools.route_criteria()),
+            self._on_route_verdict)
+
+    def _on_route_verdict(self, picked):
+        sender = self.sender()
+        if self._laya_worker is sender:
+            self._laya_worker = None
+        if self._is_stale_worker(sender):
+            return
+        text = getattr(self, '_prose_text', '')
+        self._prose_text = ''
+        if self._loop_aborted or not self._request_goal:
+            return
+        if not picked or picked == agent_tools.ROUTE_ANSWER:
+            self._finish_prose_turn(text)
+            return
+        arguments = agent_tools.route_arguments(picked, text)
+        if arguments is None:
+            self._append_console(_('Laya routed to {}, but the sentence '
+                'carries nothing usable - treating it as the answer.')
+                .format(picked))
+            self._finish_prose_turn(text)
+            return
+        self._append_chat('execution', _('Routing the request to {} ...')
+                          .format(picked))
+        self._start_tool_batch([{'name': picked, 'arguments': arguments}])
+
+    def _finish_prose_turn(self, text):
+        """The prose turn IS the answer (nothing actionable in it)."""
+        if not str(text or '').strip():
+            self._stall_no_code(text)
+            return
+        if self._request_is_question:
+            self._append_chat('execution',
+                              _('Question answered - no change requested.'))
+        else:
+            self._append_chat('execution', _('No change requested.'))
+        self._reset_loop()
 
     # ------------------------------------------------------------------
     # Retry plumbing
@@ -916,6 +1350,16 @@ class AgentMixin(object):
 
     def _reset_loop(self, clear_abort=True):
         """End the current agent request."""
+        # A worker from a node we switched away from (the token is bumped
+        # BEFORE this reset) must not be destroyed while running: it joins the
+        # orphan list, and its handlers already drop results whose token no
+        # longer matches.
+        for attr in ('_tool_batch', '_laya_worker'):
+            worker = getattr(self, attr, None)
+            if (worker is not None and worker.isRunning()
+                    and getattr(worker, 'token', None) != self._node_token):
+                self._detach_worker(worker)
+                setattr(self, attr, None)
         self._tasks_finish()
         self._request_goal = None
         self._request_is_question = False
@@ -928,6 +1372,10 @@ class AgentMixin(object):
         self._await_main = False
         self._last_sent = None
         self._chat_stop_ref = None
+        # The agent's terminal must not outlive the request that opened it.
+        session = getattr(self, '_terminal_session', None)
+        if session is not None:
+            session.close()
         self._steer = {'penalty': STEER_PENALTY_BASE,
                        'temp': STEER_TEMP_BASE, 'steers': 0,
                        'maxtok': 1.0, 'tries': 0}

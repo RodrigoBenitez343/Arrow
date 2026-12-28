@@ -567,6 +567,117 @@ def test_carry_without_any_source_still_fails_for_non_handle_consumers():
 
 
 # ---------------------------------------------------------------------------
+# Decision context: information inserted on the 'data' input port
+# ---------------------------------------------------------------------------
+
+
+def _wire_context(h, from_node='llm1', text='the page says: budget 500'):
+    """Publish an upstream value on the 'context' output port (an LLM's)."""
+    h.port_store.set_output('in_test', from_node, 'context', text)
+    return [{'from_node': from_node, 'output_type': 'context',
+             'input_port': 'data'}]
+
+
+def test_decision_judges_the_wired_context_not_just_its_own_value():
+    """A decision Input gates on information inserted on its 'data' input —
+    a passthrough Input's 'data' or an LLM's 'context' output."""
+    h = _make(['true'])
+    h.set_variable('_ask_user_callback', lambda q: 'yes')
+    node = _input_node(
+        decision_mode=True,
+        decision_criterion='the budget fits',
+        user_prompt='proceed?',
+        question_mode='yes_no',
+        default_value='',
+    )
+    node['inputs'] = _wire_context(h)
+    h._execute_input_node(node, lambda: False)
+    prompt = h.llm_prompts[0]
+    assert 'budget 500' in prompt, 'the wired information must reach the model'
+    assert 'yes' in prompt, "the node's own value is still judged"
+    assert node['_branch_result'] is True
+
+
+def test_decision_on_wired_context_alone_reaches_the_model_once():
+    """Pure carry: the wired value IS the node's value — it is not repeated."""
+    h = _make(['true'])
+    node = _input_node(
+        decision_mode=True,
+        decision_criterion='the budget fits',
+        default_value='',
+    )
+    node['inputs'] = _wire_context(h)
+    h._execute_input_node(node, lambda: False)
+    prompt = h.llm_prompts[0]
+    assert prompt.count('budget 500') == 1
+    assert 'CONTEXT:' not in prompt
+    assert node['_branch_result'] is True
+
+
+# ---------------------------------------------------------------------------
+# Decision gating in the dependency graph
+# ---------------------------------------------------------------------------
+
+
+def _dep_graph(decision=True):
+    return {
+        'LLM': {
+            'type': 'llm', 'data': {}, 'inputs': [],
+            'connections': {'context': [{'node_id': 'DEC'}]},
+        },
+        'DEC': {
+            'type': 'input',
+            'data': {'decision_mode': decision},
+            'inputs': [{'from_node': 'LLM', 'output_type': 'context',
+                        'input_port': 'data'}],
+            'connections': {'output': []},
+        },
+        'PLAIN': {
+            'type': 'input',
+            'data': {},
+            'inputs': [{'from_node': 'LLM', 'output_type': 'context',
+                        'input_port': 'data'}],
+            'connections': {'output': []},
+        },
+    }
+
+
+def _dep_executor(decision=True):
+    from player.multi_sequence.worflow_interpreter_modules.executor_modules.core import (  # noqa: E501
+        WorkflowExecutor,
+    )
+
+    class _LLM:
+        variables = {}
+        workflow_graph = None
+
+        def get_variable(self, name, default=None):
+            return self.variables.get(name, default)
+
+        def set_variable(self, name, value):
+            self.variables[name] = value
+
+        def get_all_variables(self):
+            return dict(self.variables)
+
+    return WorkflowExecutor(_dep_graph(decision), None, _LLM(), None)
+
+
+def test_decision_input_waits_for_the_wired_context():
+    """The decision cannot run before the info on its 'data' input exists."""
+    ex = _dep_executor()
+    assert ex._are_all_dependencies_satisfied('DEC', set()) is False
+    assert ex._are_all_dependencies_satisfied('DEC', {'LLM'}) is True
+    assert 'DEC' in ex._find_newly_ready_nodes('LLM', {'LLM'})
+
+
+def test_plain_input_keeps_data_edges_data_only():
+    """Every other node keeps today's rule: named ports never gate."""
+    ex = _dep_executor()
+    assert ex._are_all_dependencies_satisfied('PLAIN', set()) is True
+
+
+# ---------------------------------------------------------------------------
 # Provider-prefixed decision model self-routes (engine selectors)
 # ---------------------------------------------------------------------------
 

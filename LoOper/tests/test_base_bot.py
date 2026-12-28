@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+from player import human_cursor
 from player.base_bot import SeleniumBot
 
 
@@ -236,11 +237,32 @@ def test_take_screenshot_permanent_writes_file(bot, monkeypatch, tmp_path):
     assert len(files) == 1
 
 
+def test_human_mouse_move_walks_the_path_instead_of_bursting_it(bot, monkeypatch):
+    """The path is stepped over the travel time: a burst delivered the whole
+    curve in a few ms, so the app arrow (a 60 Hz poll) only saw two samples of
+    it and turned in jerks."""
+    monkeypatch.setattr("pyautogui.position", lambda: (0, 0))
+    calls = []
+    monkeypatch.setattr("pyautogui.moveTo",
+                        lambda x, y, **kw: calls.append((x, y, kw)))
+    slept = []
+    monkeypatch.setattr("player.base_bot.time.sleep", slept.append)
+
+    bot.human_mouse_move(400, 0)
+    assert len(slept) >= 10                       # one paced slot per waypoint
+    assert all(s > 0 for s in slept)
+    # The slots add up to the same travel time the web glide uses.
+    assert abs(sum(slept) - human_cursor.duration_for(400)) < 1e-6
+    # pyautogui sleeps 0.1 s after every call unless told not to - that stacked
+    # into 6.4 s per move (measured live) on top of the slots.
+    assert all(kw.get("_pause") is False for _x, _y, kw in calls)
+
+
 def test_human_mouse_move_records_history(bot, monkeypatch):
     monkeypatch.setattr("pyautogui.position", lambda: (0, 0))
     moves = []
     monkeypatch.setattr("pyautogui.moveTo",
-                        lambda x, y, duration=0: moves.append((x, y)))
+                        lambda x, y, **kw: moves.append((x, y)))
     bot.human_mouse_move(100, 50)
     assert len(moves) >= 2  # bezier points + final
     assert moves[-1] == (100, 50)

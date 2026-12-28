@@ -15,12 +15,13 @@ agent may route to.
 import logging
 import os
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, pyqtSignal, QSize
 from PyQt5.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFrame,
                              QHBoxLayout, QLabel, QLineEdit, QPushButton,
                              QVBoxLayout)
 
 from ..constants import ACCENT_COLOR, HAIRLINE, SIDE_PANEL_BG, TEXT_COLOR
+from ..icons import tabler_qicon
 from ..i18n import _
 from player import workspace as ws
 
@@ -120,6 +121,10 @@ class WorkspaceBar(QFrame):
         self._combo = QComboBox(self)
         self._combo.setMinimumHeight(24)
         self._combo.setMinimumWidth(180)
+        # Capped: the combo's own hint grows with the longest workspace name
+        # ("name · agent"), and an oversized picker left no room in the top row
+        # for the dock, the collection sub-dock and the action buttons.
+        self._combo.setMaximumWidth(240)
         self._combo.setStyleSheet(
             'QComboBox { background: rgba(255,255,255,0.04); color: %s;'
             ' border: 1px solid %s; border-radius: 6px; padding: 2px 8px; }'
@@ -128,14 +133,12 @@ class WorkspaceBar(QFrame):
         self._combo.currentIndexChanged.connect(self._on_pick)
         layout.addWidget(self._combo)
 
-        self._add_btn = QPushButton('+', self)
-        self._add_btn.setFixedSize(24, 24)
-        self._add_btn.setToolTip(_("New workspace (one agent + its own chains)"))
-        self._add_btn.setStyleSheet(
-            'QPushButton { background: rgba(255,255,255,0.06); color: %s;'
-            ' border: 1px solid %s; border-radius: 6px; font-weight: 700; }'
-            'QPushButton:hover { border-color: %s; }'
-            % (TEXT_COLOR, HAIRLINE, ACCENT_COLOR))
+        from .hover_button import HoverGlowToolButton
+        self._add_btn = HoverGlowToolButton(
+            "", size=24, icon=14, parent=self,
+            tooltip=_("New workspace (one agent + its own chains)"))
+        self._add_btn.setIcon(tabler_qicon('PLUS', 14, TEXT_COLOR))
+        self._add_btn.setIconSize(QSize(14, 14))
         self._add_btn.clicked.connect(self.create_workspace)
         layout.addWidget(self._add_btn)
 

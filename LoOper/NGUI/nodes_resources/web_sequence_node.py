@@ -8,6 +8,7 @@ from ..constants import (
     FALLBACK_COLOR,
     INPUT_PORT_COLOR,
     OUTPUT_PORT_COLOR,
+    PORT_TRUE_COLOR,
     UNIVERSAL_PORT_TYPE
 )
 
@@ -16,6 +17,15 @@ class WebSequenceNode(BaseNode):
 
     __identifier__ = 'web_sequence'
     NODE_NAME = 'Web Sequence'
+
+    #: Dialog toggles that put a DATA output port on the node.  The port
+    #: carries the extracted page value under its own name and drives no
+    #: execution.
+    DATA_PORT_ITEMS = ('page_text', 'page_html', 'title', 'url')
+    #: Dialog toggles that put an EXECUTION branch port on the node.  Only
+    #: 'entity_exhausted' exists today: when the repeating-element set runs
+    #: out the node routes here instead of its base 'output'.
+    BRANCH_PORT_ITEMS = ('entity_exhausted',)
 
     def __init__(self):
         super(WebSequenceNode, self).__init__()
@@ -38,13 +48,19 @@ class WebSequenceNode(BaseNode):
         in_rgb = tuple(int(INPUT_PORT_COLOR.strip('#')[i:i+2], 16) for i in (0, 2, 4))
         out_rgb = tuple(int(OUTPUT_PORT_COLOR.strip('#')[i:i+2], 16) for i in (0, 2, 4))
 
+        self._out_rgb = out_rgb
+        self._branch_rgb = tuple(
+            int(PORT_TRUE_COLOR.strip('#')[i:i+2], 16) for i in (0, 2, 4))
+
         in_port = _add_multi_input(self, 'input', in_rgb, True, data_type=UNIVERSAL_PORT_TYPE)
         out_port = self.add_output('output', color=out_rgb, display_name=True, multi_output=True)
-        # Data-only output port: carries the user-selected page data (toggled
-        # in the properties dialog) to downstream nodes WITHOUT driving
-        # execution — same semantics as Context/Input node ctx_out.
-        ctx_out_port = self.add_output('ctx_out', color=out_rgb, display_name=True, multi_output=True)
-        for p in [in_port, out_port, ctx_out_port]:
+        # NO always-on data port: each extraction toggle in the properties
+        # dialog adds ITS OWN output port (see update_output_ports) - the
+        # toggles would otherwise dump one opaque dict on a single 'ctx_out'
+        # port.  Untoggled = the port does not exist and the node continues on
+        # its base 'output' alone.
+        self._toggle_ports = []
+        for p in [in_port, out_port]:
             try:
                 p.set_multi_connection(True)
             except Exception:
@@ -64,11 +80,13 @@ class WebSequenceNode(BaseNode):
         # 'per_element' = once for each matching element of the session's
         # entity-marked (Insert) repeating element.
         self.create_property('repeat_mode', 'count')
-        # JSON list of page items to extract onto the ctx_out port after replay
-        # (e.g. ["page_text", "page_html", "title", "url"]); empty = none.
+        # JSON list of the toggles that are ON (e.g. ["page_text", "url"]);
+        # each item names the output port it puts on the node.  empty = none.
         self.create_property('extract_items', '[]')
         # Human-readable: what this web session DOES (orchestrator routing).
         self.create_property('description', '')
+
+        self.update_output_ports()
 
         # Visual indicator for editable nodes (border accent)
         try:
@@ -129,6 +147,8 @@ class WebSequenceNode(BaseNode):
         self.set_property('speed', str(speed_val if speed_val is not None else 1.0))
         self.set_property('native_actions', 'true' if self._as_bool(native_actions) else 'false')
         self.set_property('repeat_mode', str(repeat_mode or 'count'))
+        # The toggles decide which output ports exist.
+        self.update_output_ports()
 
         has_fallbacks = any(key.startswith(f"{sequence_idx}_") for key in self.action_fallbacks.keys())
         if has_fallbacks:
@@ -160,6 +180,87 @@ class WebSequenceNode(BaseNode):
             return float(value)
         except (TypeError, ValueError):
             return None
+
+    def update_output_ports(self):
+        """Morph the dynamic output ports to match the extraction toggles.
+
+        One port per toggled item: the page items ('page_text', 'page_html',
+        'title', 'url') become data ports, 'entity_exhausted' becomes a BRANCH
+        port (coloured like a conditional branch) that execution follows
+        instead of the base 'output' once the repeating-element set is done.
+        An untoggled item has no port at all.
+
+        Existing ports are kept as they are, so re-editing a node never drops
+        the wiring of a toggle that stayed ON.  Turning a branch toggle OFF
+        moves its wires to the base 'output' first - that edge is exactly the
+        path an untoggled node takes, so the continuation survives.
+        """
+        try:
+            wanted = [
+                key for key in self._parse_extract_items(
+                    self.get_property('extract_items'))
+                if key in self.DATA_PORT_ITEMS or key in self.BRANCH_PORT_ITEMS
+            ]
+            ports = {p.name(): p for p in self.output_ports()}
+            base_out = ports.get('output')
+
+            # Drop the ports whose toggle went away.
+            for name in [n for n in self._toggle_ports if n not in wanted]:
+                port = ports.get(name)
+                if port is not None and name in self.BRANCH_PORT_ITEMS \
+                        and base_out is not None:
+                    for dst in list(port.connected_ports()):
+                        try:
+                            port.disconnect_from(dst, push_undo=False)
+                            base_out.connect_to(dst, push_undo=False)
+                        except Exception:
+                            pass
+                if port is not None:
+                    self._delete_output_port(port)
+                self._toggle_ports = [n for n in self._toggle_ports if n != name]
+
+            # Add the ports whose toggle just came ON.
+            for name in wanted:
+                if name in ports or name in self._toggle_ports:
+                    continue
+                color = self._branch_rgb if name in self.BRANCH_PORT_ITEMS \
+                    else self._out_rgb
+                try:
+                    port = self.add_output(
+                        name, color=color, display_name=True, multi_output=True)
+                except Exception:
+                    continue
+                try:
+                    port.set_multi_connection(True)
+                except Exception:
+                    try:
+                        setattr(port, '_multi_connection', True)
+                    except Exception:
+                        pass
+                self._toggle_ports.append(name)
+        except Exception:
+            pass
+
+    def _delete_output_port(self, port):
+        """Remove one output port, with the deletion permission NodeGraphQt
+        requires (otherwise delete_output silently refuses and the port of an
+        OFF toggle would stay on the node)."""
+        try:
+            allowed = self.port_deletion_allowed()
+        except Exception:
+            allowed = True
+        try:
+            if not allowed:
+                self.set_port_deletion_allowed(True)
+            self.delete_output(port)
+        except Exception:
+            pass
+        finally:
+            if not allowed:
+                try:
+                    self.set_port_deletion_allowed(False)
+                except Exception:
+                    pass
 
     def get_web_sequence_config(self):
         """Get the current web sequence configuration from the node"""

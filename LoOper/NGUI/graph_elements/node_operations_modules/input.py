@@ -53,6 +53,7 @@ class InputOperationsMixin:
                 'decision_criterion': node.get_property('decision_criterion') or '',
                 'decision_evaluator': str(node.get_property('decision_evaluator') or 'llm'),
                 'decision_model': node.get_property('decision_model') or '',
+                'decision_kv_type': node.get_property('decision_kv_type') or '',
                 'decision_default': bool(node.get_property('decision_default')),
                 'question_mode': str(node.get_property('question_mode') or 'text'),
                 'choices': node.get_property('choices') or '[]',
@@ -86,6 +87,7 @@ class InputOperationsMixin:
             node.set_property('decision_criterion', config.get('decision_criterion', ''))
             node.set_property('decision_evaluator', config.get('decision_evaluator', 'llm'))
             node.set_property('decision_model', config.get('decision_model', ''))
+            node.set_property('decision_kv_type', config.get('decision_kv_type', '') or '')
             node.set_property('decision_default', bool(config.get('decision_default', False)))
             node.set_property('question_mode', config.get('question_mode', 'text'))
             node.set_property('choices', config.get('choices', '[]'))
@@ -111,16 +113,24 @@ class InputOperationsMixin:
                 )
             elif hasattr(node, 'rebuild_decision_ports'):
                 node.rebuild_decision_ports()
-            # Edit-time hint: while routing is enabled the true/false ports own
-            # the flow; a leftover 'output' wiring is ignored at runtime.
+            # Edit-time hint: the base 'output' keeps driving the next node
+            # whenever the true/false branches are NOT wired.  Wiring both the
+            # branches and 'output' makes the continuation ambiguous (the
+            # executor follows the branches), so flag it.
             try:
                 if config.get('decision_mode') or config.get('route_on_answer'):
-                    _out_port = node.output_ports().get('output') if hasattr(node, 'output_ports') else None
-                    if _out_port is not None and _out_port.connected_ports():
+                    _ports = node.output_ports() if hasattr(node, 'output_ports') else {}
+                    _out_port = _ports.get('output')
+                    _branch_wired = any(
+                        bool(_ports.get(p) is not None and _ports[p].connected_ports())
+                        for p in ('true', 'false')
+                    )
+                    if (_branch_wired and _out_port is not None
+                            and _out_port.connected_ports()):
                         logger.warning(
-                            "Input %s routes on true/false but its 'output' port "
-                            "still has connections — they are ignored while "
-                            "routing is enabled", node.id,
+                            "Input %s has both true/false branches and 'output' "
+                            "wired — the branches own the flow, the 'output' "
+                            "wires are ignored", node.id,
                         )
             except Exception:
                 pass

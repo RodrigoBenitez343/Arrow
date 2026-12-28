@@ -1,16 +1,21 @@
 """float_dock.py — the compact dock row that opens the canvas panels.
 
-The overlay bars are no longer edge-docked: a single floating row of three
-toggle buttons sits where the top bar used to be, and each button slides its
-panel down from under the row (see ``UIComponents.toggle_panel``). One panel
-open at a time, so the canvas stays readable and the builder chat keeps its
-column.
+The overlay bars are no longer edge-docked: a single floating row of toggle
+buttons sits where the top bar used to be, and each button slides its panel
+down from under the row (see ``UIComponents.toggle_panel``). One panel open at
+a time, so the canvas stays readable and the builder chat keeps its column.
+
+The action buttons (record / load / save / run / copy / paste / undo / redo)
+are NOT here: they live as a plain bar in the same row, always visible, so the
+most-used commands are never a click away inside a dropdown.
 """
 
 import logging
 
 from PyQt5.QtCore import Qt, QSize, pyqtSignal
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QToolButton, QWidget
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QWidget
+
+from .hover_button import HoverGlowToolButton
 
 from ..constants import ACCENT_COLOR, SIDE_PANEL_BG
 from ..i18n import _
@@ -18,9 +23,9 @@ from ..icons import tabler_qicon
 
 logger = logging.getLogger(__name__)
 
-#: (key, icon, label) for the panels the dock opens.
+#: (key, icon, label) for the panels the dock opens. The actions bar is not a
+#: panel: it rides the top row on its own (see UIComponents._floating_bars).
 DOCK_ITEMS = (
-    ('actions', 'ADJUSTMENTS', _("Actions")),
     ('library', 'LIBRARY', _("Library")),
     ('nodes', 'PUZZLE', _("Nodes")),
 )
@@ -70,13 +75,9 @@ class FloatDockBar(QWidget):
 
         self._buttons = {}
         for key, icon_name, label in items:
-            btn = QToolButton(self._content_frame)
-            btn.setCheckable(True)
-            btn.setFixedSize(BUTTON_SIZE, BUTTON_SIZE)
+            btn = HoverGlowToolButton("", size=BUTTON_SIZE, icon=BUTTON_ICON, parent=self._content_frame)
             ico = None
             if node_icons:
-                # Wear the exact icon the node type uses (get_node_icon), so a
-                # list's switcher and the nodes inside it are the same family.
                 try:
                     from .collapsible_toolbar import get_node_icon
                     ico = get_node_icon(icon_name, BUTTON_ICON)
@@ -89,22 +90,6 @@ class FloatDockBar(QWidget):
                 btn.setIconSize(QSize(BUTTON_ICON, BUTTON_ICON))
             btn.setToolTip(label)
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setStyleSheet(
-                f"""
-                QToolButton {{
-                    background-color: {SIDE_PANEL_BG};
-                    border: 1px solid rgba(255, 255, 255, 0.08);
-                    border-radius: 10px;
-                }}
-                QToolButton:checked {{
-                    background-color: {ACCENT_COLOR};
-                    border-color: {ACCENT_COLOR};
-                }}
-                QToolButton:hover {{
-                    border-color: {ACCENT_COLOR};
-                }}
-                """
-            )
             btn.clicked.connect(lambda _c=False, k=key: self.panel_requested.emit(k))
             lay.addWidget(btn)
             self._buttons[key] = btn
@@ -119,7 +104,7 @@ class FloatDockBar(QWidget):
             btn.setChecked(k == key)
 
 
-class CanvasSideButton(QToolButton):
+class CanvasSideButton(HoverGlowToolButton):
     """A checkable icon button pinned to the canvas edge.
 
     Used for the Builder chat toggle: same surface family as the dock row,
@@ -127,29 +112,9 @@ class CanvasSideButton(QToolButton):
     """
 
     def __init__(self, icon_name, tooltip, parent=None):
-        super().__init__(parent)
-        self.setCheckable(True)
-        # Same size as the dock row's buttons so the row and this float match.
-        self.setFixedSize(BUTTON_SIZE, BUTTON_SIZE)
+        super().__init__("", size=BUTTON_SIZE, icon=BUTTON_ICON,
+                         parent=parent, tooltip=tooltip)
         ico = tabler_qicon(icon_name, BUTTON_ICON)
         if ico is not None and not ico.isNull():
             self.setIcon(ico)
             self.setIconSize(QSize(BUTTON_ICON, BUTTON_ICON))
-        self.setToolTip(tooltip)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setStyleSheet(
-            f"""
-            QToolButton {{
-                background-color: {SIDE_PANEL_BG};
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 10px;
-            }}
-            QToolButton:checked {{
-                background-color: {ACCENT_COLOR};
-                border-color: {ACCENT_COLOR};
-            }}
-            QToolButton:hover {{
-                border-color: {ACCENT_COLOR};
-            }}
-            """
-        )

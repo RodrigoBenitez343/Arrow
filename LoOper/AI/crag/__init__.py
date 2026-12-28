@@ -10,7 +10,7 @@ Every runtime stage of `utils/crag` is here, in the order the paper runs it:
     generate  -> generate.py    (format_prompt / postprocess)
 
 ``README.md`` maps every upstream script to its port and names the two
-deliberate substitutions (Laya as the retrieval evaluator, the context pool
+deliberate substitutions (embeddings as the retrieval evaluator, the context pool
 as the external store).  ``offline/`` holds the torch-side tooling (dataset
 building, evaluator fine-tuning, inference, evaluation, calibration) that is
 run as scripts, never imported at runtime.
@@ -19,7 +19,7 @@ run as scripts, never imported at runtime.
 from .decompose import (StripPlanner, decompose, extract_strips_from_psg,
                         select_relevants)
 from .evaluator import (AMBIGUOUS, CORRECT, INCORRECT, CRAGUnavailable,
-                        EmbeddingEvaluator, LayaEvaluator, LLMEvaluator,
+                        EmbeddingEvaluator, LLMEvaluator,
                         RetrievalEvaluator, cache, classify, make_evaluator,
                         process_flag)
 from .external import (ChunkStore, CRAGExternalKnowledge, ExternalStore,
@@ -35,7 +35,6 @@ __all__ = [
     "INCORRECT",
     "CRAGUnavailable",
     "RetrievalEvaluator",
-    "LayaEvaluator",
     "EmbeddingEvaluator",
     "LLMEvaluator",
     "make_evaluator",

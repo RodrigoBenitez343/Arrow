@@ -74,9 +74,12 @@ _VISUAL_MARKER_SIDES = frozenset(("ctrl_r",))
 class KeyboardHandler:
     """Handles keyboard events and modifier key tracking."""
 
-    def __init__(self):
+    def __init__(self, on_activity=None):
         self.modifiers = {side: False for side in _MODIFIER_SIDE_KEYS}
         self.current_string = ""
+        # Live UI feedback only: printable text is buffered for replay, so this
+        # reports the growing buffer without emitting extra recorded actions.
+        self._on_activity = on_activity
         # Keys currently held down (repeat dedupe + stuck-key flush).
         self._down_keys = set()
         # Held PLAIN special keys (Enter/Tab/arrows/Insert/...) recorded as the
@@ -227,6 +230,7 @@ class KeyboardHandler:
             # --- Typing: printable chars without Ctrl/Alt/Cmd modifiers ---
             if has_printable and not combo_mods:
                 self.current_string += str(char)
+                self._notify_activity()
                 return None
 
             # --- Printable char with modifiers: text vs. shortcut ---
@@ -234,6 +238,7 @@ class KeyboardHandler:
                 if not str(char).isascii():
                     # AltGr-style text input (e.g. 'ñ') -- treat as typing
                     self.current_string += str(char)
+                    self._notify_activity()
                     return None
                 string_action = self.flush_current_string()
                 event = self._record_key_event(name, "down", now, mods)
@@ -339,6 +344,16 @@ class KeyboardHandler:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _notify_activity(self):
+        """Report the pending text length without exposing the typed value."""
+        callback = self._on_activity
+        if callback is None:
+            return
+        try:
+            callback({"type": "typing", "count": len(self.current_string)})
+        except Exception:
+            pass
 
     def _record_key_event(self, name, state, now, mods):
         """Record a raw key event action and track held state."""

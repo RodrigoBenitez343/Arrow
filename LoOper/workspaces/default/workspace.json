@@ -6,11 +6,11 @@
   "name": "Default",
   "avatar": 0,
   "model": "",
-  "legacy_brain": "",
+  "legacy_brain": "D:\\Arrow\\LoOper\\workspaces\\default\\chains\\default.brain.json",
   "policy": {
    "max_steps": 6
   }
  },
- "updated": "2026-10-30T14:03:33",
+ "updated": "2026-11-22T22:02:09",
  "created": "2026-10-30T14:03:33"
 }

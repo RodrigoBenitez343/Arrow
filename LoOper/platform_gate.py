@@ -50,11 +50,19 @@ if IS_WINDOWS:
         _user32.GetWindowRect.argtypes = [
             _wt.HWND, ctypes.POINTER(_wt.RECT)]
         _user32.IsWindowVisible.argtypes = [_wt.HWND]
+        # SetWindowPos takes pointers: WITHOUT argtypes ctypes passes the HWND
+        # as a 32-bit int, truncates it on a 64-bit build and the call fails.
+        _user32.SetWindowPos.argtypes = [
+            _wt.HWND, _wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_uint]
+        _user32.SetWindowPos.restype = _wt.BOOL
+        _HWND_TOPMOST = _wt.HWND(-1)
         _WNDENUMPROC = ctypes.WINFUNCTYPE(
             _wt.BOOL, _wt.HWND, _wt.LPARAM)
     except Exception:  # pragma: no cover - non-wintypes ctypes build
         _wt = None
         _WNDENUMPROC = None
+        _HWND_TOPMOST = None
 
     def _win_title(handle) -> str:
         try:
@@ -227,6 +235,30 @@ if IS_WINDOWS:
             _user32.keybd_event(0x12, 0, 0, 0)     # ALT down: releases the lock
             _user32.keybd_event(0x12, 0, 2, 0)     # ALT up
             return bool(_user32.SetForegroundWindow(handle))
+        except Exception:
+            return False
+
+    _SWP_NOSIZE = 0x0001
+    _SWP_NOMOVE = 0x0002
+    _SWP_NOACTIVATE = 0x0010
+    _SWP_NOOWNERZORDER = 0x0200
+
+    def raise_topmost(handle) -> bool:
+        """Re-raise *handle* to the top of Windows' topmost band.
+
+        WS_EX_TOPMOST (Qt's WindowStaysOnTopHint) only puts a window IN the
+        band: any other topmost window - another app's popup, a modal dialog,
+        the shell - can still land above it, which is how an always-on-top
+        overlay ends up occluded.  SetWindowPos(HWND_TOPMOST) re-raises it, so
+        a slow timer can keep it really on top without stealing focus.
+        """
+        if _HWND_TOPMOST is None:
+            return False
+        try:
+            return bool(_user32.SetWindowPos(
+                _wt.HWND(int(handle)), _HWND_TOPMOST, 0, 0, 0, 0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE
+                | _SWP_NOOWNERZORDER))
         except Exception:
             return False
 
@@ -577,6 +609,12 @@ elif IS_LINUX:
         """X11 has no foreground lock: the EWMH activate request is enough."""
         return activate_window(handle)
 
+    def raise_topmost(handle) -> bool:
+        """X11: nothing to re-assert - an override-redirect window (what Qt
+        makes of a frameless always-on-top tool) already floats above tiled
+        ones, and Qt's raise_() handles the rest."""
+        return False
+
     def set_pointer_visible(visible: bool) -> bool:
         """Hide/show the X pointer with the XFixes extension.
 
@@ -723,6 +761,7 @@ else:
     window_pid = window_rect = is_window_visible = activate_window = _unsupported
     move_window = error_box = _unsupported
     screenshot = force_foreground = set_pointer_visible = _unsupported
+    raise_topmost = _unsupported
     _start_audio = stop_audio = _unsupported
 
     def clipboard_check():

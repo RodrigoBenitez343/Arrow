@@ -476,6 +476,14 @@ class ConfigManager:
 
             if file_path and os.path.exists(file_path):
                 logger.debug(f"Loading configuration from: {file_path}")
+                # The per-node sentences are DERIVED, so bring them up to date
+                # with the describer that ships today BEFORE the canvas reads
+                # them: a reopened chain otherwise showed wording a newer
+                # Builder would never write (a check that named its target read
+                # as "the element it was picked for this check").  No model, no
+                # canvas, and only a stale description is rewritten.
+                from player import chain_refresh
+                chain_refresh.refresh_file(file_path)
                 # UTF-8 with or without BOM: the locale codec (cp1252 on
                 # Windows) silently MOJIBAKES a real em dash and CRASHES on the
                 # bytes it leaves undefined (measured 2026-09-24: a chain with
@@ -861,6 +869,20 @@ class ConfigManager:
                 ),
                 "click_drift_min": float(node.get_property("click_drift_min") or 5.0),
                 "click_drift_max": float(node.get_property("click_drift_max") or 10.0),
+                # Branch-port toggles (entity_exhausted / fallback): saved with
+                # the node, or the dialog checkboxes would reset to none on
+                # every reload while the saved edges to those ports went stale.
+                "branch_items": self._parse_branch_items(
+                    node.get_property("branch_items")),
+                # Per-step match strictness (Sequence Properties -> Steps...):
+                # without this, every reload would reset all steps to the
+                # default 'high' and silently re-loosen exact steps.
+                "step_match": self._parse_step_match(
+                    node.get_property("step_match")),
+                # Auto-scroll a repeating set to the rows scrolled out of view.
+                "auto_scroll_repeat": (
+                    str(node.get_property("auto_scroll_repeat") or "true")
+                    .strip().lower() in ("true", "1", "yes", "y", "on")),
                 "actions": node.get_property("actions") or [],
                 "node_id": node.id,
                 "position": node.pos(),  # pos() returns [x, y] list directly
@@ -939,6 +961,24 @@ class ConfigManager:
         except Exception:
             return []
 
+    def _parse_branch_items(self, value):
+        """Parse a sequence node's branch_items property into a list."""
+        try:
+            parsed = json.loads(value or '[]')
+            return parsed if isinstance(parsed, list) else []
+        except Exception:
+            return []
+
+    def _parse_step_match(self, value):
+        """Parse a sequence node's step_match property into a dict."""
+        if isinstance(value, dict):
+            return value
+        try:
+            parsed = json.loads(value or '{}')
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
     def _safe_get_int(self, node, prop_name, default):
         """Safely get an integer property from a node."""
         try:
@@ -976,7 +1016,17 @@ class ConfigManager:
             image_data = node.get_property("image_data") or ""
             if not image_data and image_path and os.path.exists(image_path):
                 try:
-                    from ...player.image_utils import read_image_to_base64
+                    # This module is imported both as LoOper.NGUI... and as
+                    # NGUI... (LoOper/ on sys.path), so `...player` climbs
+                    # beyond the top-level package in the latter case and the
+                    # image was never embedded into the chain JSON.
+                    try:
+                        from ...player.image_utils import read_image_to_base64
+                    except ImportError:
+                        try:
+                            from LoOper.player.image_utils import read_image_to_base64
+                        except ImportError:
+                            from player.image_utils import read_image_to_base64
                     b64 = read_image_to_base64(image_path)
                     if b64:
                         image_data = b64
@@ -987,6 +1037,10 @@ class ConfigManager:
             conditional_data = {
                 "condition_type": node.get_property("condition_type") or "presence",
                 "image_path": image_path,
+                # What the image SHOWS (vision caption).  Part of the check's
+                # identity, not bookkeeping: the describer reads it to name the
+                # target, and a new caption must invalidate the flow stamp.
+                "image_caption": str(node.get_property("image_caption") or ""),
                 "image_data": image_data,
                 "threshold": self._safe_get_float(node, "threshold", 0.8),
                 "wait_time": self._safe_get_float(node, "wait_time", 5),
@@ -1022,11 +1076,12 @@ class ConfigManager:
 
             # LLM conditional properties — must be serialized so runtime can evaluate
             if conditional_data.get('condition_type') == 'llm':
-                conditional_data['llm_engine'] = node.get_property('llm_engine') or 'ollama'
+                conditional_data['llm_engine'] = node.get_property('llm_engine') or 'llamacpp'
                 conditional_data['llm_model'] = node.get_property('llm_model') or ''
                 conditional_data['llm_prompt'] = node.get_property('llm_prompt') or ''
                 conditional_data['llm_timeout'] = self._safe_get_float(node, 'llm_timeout', 10.0)
                 conditional_data['llm_use_vision'] = str(node.get_property('llm_use_vision') or 'false').strip().lower() in ('true', '1', 'yes')
+                conditional_data['llm_kv_type'] = node.get_property('llm_kv_type') or ''
 
             # Web-mode conditional fields — serialized so the runtime can
             # evaluate a live-browser condition (player/.../web_conditions.py).
@@ -1039,9 +1094,10 @@ class ConfigManager:
                 conditional_data['web_target_text'] = node.get_property('web_target_text') or ''
                 conditional_data['web_case_sensitive'] = str(node.get_property('web_case_sensitive') or 'false').strip().lower() in ('true', '1', 'yes')
                 conditional_data['web_js'] = node.get_property('web_js') or ''
-                conditional_data['web_llm_engine'] = node.get_property('web_llm_engine') or 'ollama'
+                conditional_data['web_llm_engine'] = node.get_property('web_llm_engine') or 'llamacpp'
                 conditional_data['web_llm_model'] = node.get_property('web_llm_model') or ''
                 conditional_data['web_llm_prompt'] = node.get_property('web_llm_prompt') or ''
+                conditional_data['web_llm_kv_type'] = node.get_property('web_llm_kv_type') or ''
                 conditional_data['web_llm_timeout'] = self._safe_get_float(node, 'web_llm_timeout', 10.0)
                 conditional_data['web_layout_locator'] = node.get_property('web_layout_locator') or ''
                 for _k in ('web_layout_x', 'web_layout_y', 'web_layout_w', 'web_layout_h'):
@@ -1086,6 +1142,7 @@ class ConfigManager:
                 node.get_llm_config() if hasattr(node, "get_llm_config") else {}
             )
             llm_data = {
+                "engine": llm_config.get("engine", ""),
                 "prompt": llm_config.get("prompt", ""),
                 "model": llm_config.get("model", ""),
                 "system_message": llm_config.get("system_message", ""),
@@ -1142,6 +1199,7 @@ class ConfigManager:
                 "llamacpp_gpu_layers": llm_config.get("llamacpp_gpu_layers", 0),
                 "llamacpp_threads": llm_config.get("llamacpp_threads", -1),
                 "llamacpp_context_size": llm_config.get("llamacpp_context_size", 0),
+                "llamacpp_kv_type": llm_config.get("llamacpp_kv_type", ""),
                 "node_id": node.id,
                 "position": node.pos(),
                 "connections": self._get_node_connections(node),
@@ -1281,11 +1339,23 @@ class ConfigManager:
             code_data = {
                 "type": "code",
                 "code": config.get("code", ""),
+                # Script language is an EXECUTION property, not a studio-only
+                # one: without it in the chain file the runtime re-creates the
+                # node as Python and a WEB-mode script never reaches the
+                # shared browser.
+                "code_language": config.get("code_language") or "python",
                 "file_path": config.get("file_path", ""),
                 "execute_on_input": config.get("execute_on_input", True),
                 "output_variable": config.get("output_variable", "result"),
                 "timeout": config.get("timeout", 30),
                 "description": config.get("description", ""),
+                # Code-generation LLM choice (studio dialog) — persists so the
+                # node keeps its model + KV cache level across save/load.
+                "gen_model": config.get("gen_model", ""),
+                "gen_prompt": config.get("gen_prompt", ""),
+                "use_llamacpp": config.get("use_llamacpp", False),
+                "llamacpp_model_path": config.get("llamacpp_model_path", ""),
+                "llamacpp_kv_type": config.get("llamacpp_kv_type", ""),
                 "input_vars": config.get("input_vars", []),
                 "output_vars": config.get("output_vars", []),
                 "project_files": config.get("project_files", {}),
@@ -1342,6 +1412,7 @@ class ConfigManager:
                 "max_history": config.get("max_history", 0),
                 "persistent": config.get("persistent", True),
                 "clear_on_finish": config.get("clear_on_finish", False),
+                "index_ephemeral": config.get("index_ephemeral", False),
                 "scope": config.get("scope", "local"),
                 "shared_context_chain_file": config.get("shared_context_chain_file", ""),
                 "shared_context_node_id": config.get("shared_context_node_id", ""),
@@ -1378,6 +1449,7 @@ class ConfigManager:
                 "decision_criterion": config.get("decision_criterion", ""),
                 "decision_evaluator": config.get("decision_evaluator", "llm"),
                 "decision_model": config.get("decision_model", ""),
+                "decision_kv_type": config.get("decision_kv_type", ""),
                 "decision_default": bool(config.get("decision_default", False)),
                 "question_mode": config.get("question_mode", "text"),
                 "choices": config.get("choices", "[]"),
@@ -1776,6 +1848,26 @@ class ConfigManager:
                     node.set_property(
                         "click_drift_max", str(seq_data.get("click_drift_max", 10.0))
                     )
+                    # Branch ports must exist BEFORE connections are restored,
+                    # or the saved edges to 'entity_exhausted'/'fallback' would
+                    # be skipped as stale.
+                    node.set_property(
+                        "branch_items",
+                        json.dumps(seq_data.get("branch_items") or []),
+                    )
+                    node.set_property(
+                        "step_match",
+                        json.dumps(seq_data.get("step_match") or {}),
+                    )
+                    node.set_property(
+                        "auto_scroll_repeat",
+                        "true" if bool(seq_data.get("auto_scroll_repeat", True))
+                        else "false",
+                    )
+                    try:
+                        node.update_output_ports()
+                    except Exception:
+                        pass
                     node.set_property(
                         "description", str(seq_data.get("description") or "")
                     )
@@ -1867,13 +1959,20 @@ class ConfigManager:
                     node.set_property("loop_count", str(ws_data.get("loop_count", 1)))
                     node.set_property("extra_delay", str(ws_data.get("extra_delay", 1.0)))
                     node.set_property("repeat_mode", str(ws_data.get("repeat_mode", "count")))
-                    # Restore the ctx_out extraction toggles (page_text/url/… plus
-                    # the repeating-element status); without this the dialog
+                    # Restore the extraction toggles (page_text/url/… plus
+                    # the repeating-element branch); without this the dialog
                     # checkboxes silently reset to none on every chain reload.
                     node.set_property(
                         "extract_items",
                         json.dumps(ws_data.get("extract_items") or []),
                     )
+                    # A port exists only while its toggle is ON: rebuild them
+                    # BEFORE connections are restored, or the saved edges to
+                    # 'page_text'/'entity_exhausted' would be skipped as stale.
+                    try:
+                        node.update_output_ports()
+                    except Exception:
+                        pass
                     node.set_property(
                         "description", str(ws_data.get("description") or "")
                     )
@@ -1921,6 +2020,7 @@ class ConfigManager:
                     # Set properties
                     node.set_property("condition_type", condition_type)
                     node.set_property("image_path", cond_data.get("image_path", ""))
+                    node.set_property("image_caption", cond_data.get("image_caption", ""))
                     image_data = cond_data.get("image_data", "")
                     if image_data:
                         try:
@@ -1976,9 +2076,10 @@ class ConfigManager:
                         node.set_property("web_target_text", cond_data.get("web_target_text", ""))
                         node.set_property("web_case_sensitive", str(cond_data.get("web_case_sensitive", False)).lower())
                         node.set_property("web_js", cond_data.get("web_js", ""))
-                        node.set_property("web_llm_engine", cond_data.get("web_llm_engine", "ollama"))
+                        node.set_property("web_llm_engine", cond_data.get("web_llm_engine", "llamacpp"))
                         node.set_property("web_llm_model", cond_data.get("web_llm_model", ""))
                         node.set_property("web_llm_prompt", cond_data.get("web_llm_prompt", ""))
+                        node.set_property("web_llm_kv_type", cond_data.get("web_llm_kv_type", ""))
                         node.set_property("web_llm_timeout", str(cond_data.get("web_llm_timeout", 10.0)))
                         node.set_property("web_layout_locator", cond_data.get("web_layout_locator", ""))
                         for _wk in ("web_layout_x", "web_layout_y", "web_layout_w", "web_layout_h"):
@@ -2018,11 +2119,12 @@ class ConfigManager:
                     )
                     # LLM conditional properties
                     if condition_type == 'llm':
-                        node.set_property('llm_engine', cond_data.get('llm_engine', 'ollama'))
+                        node.set_property('llm_engine', cond_data.get('llm_engine', 'llamacpp'))
                         node.set_property('llm_model', cond_data.get('llm_model', ''))
                         node.set_property('llm_prompt', cond_data.get('llm_prompt', ''))
                         node.set_property('llm_timeout', str(cond_data.get('llm_timeout', 10.0)))
                         node.set_property('llm_use_vision', str(cond_data.get('llm_use_vision', 'false')).lower())
+                        node.set_property('llm_kv_type', cond_data.get('llm_kv_type', ''))
                     # Set descriptive name matching the condition type (matches GUI behavior)
                     _cond_names = {
                         'code': 'Code Condition',
@@ -2089,6 +2191,7 @@ class ConfigManager:
                     "llm.LLMNode", name="LLM"
                 )
                 if node:
+                    node.set_property("engine", llm_data.get("engine", ""))
                     node.set_property("prompt", llm_data.get("prompt", ""))
                     node.set_property("model", llm_data.get("model", ""))
                     node.set_property(
@@ -2164,6 +2267,13 @@ class ConfigManager:
                     )
                     try:
                         node.rebuild_orchestrator_ports()
+                    except Exception:
+                        pass
+                    # Orchestrator ON repaints teal (and names the node); the
+                    # reload skipped that, so a saved orchestrator came back
+                    # looking like a vanilla LLM node.
+                    try:
+                        node.refresh_visual_state()
                     except Exception:
                         pass
                     node.set_property(
@@ -2247,6 +2357,9 @@ class ConfigManager:
                     node.set_property(
                         "llamacpp_context_size",
                         str(llm_data.get("llamacpp_context_size", 0)),
+                    )
+                    node.set_property(
+                        "llamacpp_kv_type", llm_data.get("llamacpp_kv_type", "")
                     )
                     # ----------------------------------------
                     position = llm_data.get("position", [0, 0])
@@ -2479,6 +2592,9 @@ class ConfigManager:
                 if node:
                     # Set properties
                     node.set_property("code", code_data.get("code", ""))
+                    node.set_property(
+                        "code_language", code_data.get("code_language") or "python"
+                    )
                     node.set_property("file_path", code_data.get("file_path", ""))
                     node.set_property(
                         "execute_on_input",
@@ -2489,6 +2605,11 @@ class ConfigManager:
                     )
                     node.set_property("timeout", str(code_data.get("timeout", 30)))
                     node.set_property("description", code_data.get("description", ""))
+                    node.set_property("gen_model", code_data.get("gen_model") or "llama3.2:latest")
+                    node.set_property("gen_prompt", code_data.get("gen_prompt") or "")
+                    node.set_property("use_llamacpp", "true" if code_data.get("use_llamacpp") else "false")
+                    node.set_property("llamacpp_model_path", code_data.get("llamacpp_model_path") or "")
+                    node.set_property("llamacpp_kv_type", code_data.get("llamacpp_kv_type") or "")
                     # Custom IO ports
                     node.set_property("input_vars", json.dumps(code_data.get("input_vars", [])))
                     node.set_property("output_vars", json.dumps(code_data.get("output_vars", [])))
@@ -2622,6 +2743,10 @@ class ConfigManager:
                     node.set_property(
                         "clear_on_finish", _cof
                     )
+                    node.set_property(
+                        "index_ephemeral",
+                        bool(context_data.get("index_ephemeral", False))
+                    )
                     node.set_property("scope", str(context_data.get("scope", "local")))
                     node.set_property("shared_context_chain_file", str(context_data.get("shared_context_chain_file", "")))
                     node.set_property("shared_context_node_id", str(context_data.get("shared_context_node_id", "")))
@@ -2680,6 +2805,7 @@ class ConfigManager:
                     node.set_property("decision_criterion", input_data.get("decision_criterion", "") or "")
                     node.set_property("decision_evaluator", str(input_data.get("decision_evaluator", "llm") or "llm"))
                     node.set_property("decision_model", input_data.get("decision_model", "") or "")
+                    node.set_property("decision_kv_type", input_data.get("decision_kv_type", "") or "")
                     node.set_property("decision_default", bool(input_data.get("decision_default", False)))
                     node.set_property("question_mode", str(input_data.get("question_mode", "text") or "text"))
                     node.set_property("choices", input_data.get("choices", "[]") or "[]")
@@ -2687,10 +2813,14 @@ class ConfigManager:
                     node.set_property("accept_text", bool(input_data.get("accept_text", True)))
                     node.set_property("accept_images", bool(input_data.get("accept_images", False)))
                     node.set_property("accept_documents", bool(input_data.get("accept_documents", False)))
-                    # Decision routing ports must exist before connections restore.
-                    if input_data.get("decision_mode") or input_data.get("route_on_answer"):
-                        if hasattr(node, "rebuild_decision_ports"):
-                            node.rebuild_decision_ports()
+                    # Mode-owned ports must exist before connections restore:
+                    # routing inputs expose true/false (no 'output'), plain
+                    # inputs expose 'output'.  Always run — it also REMOVES the
+                    # ports the current mode does not use.
+                    try:
+                        node.rebuild_decision_ports()
+                    except Exception:
+                        pass
                     node.set_property("tts_enabled", bool(input_data.get("tts_enabled", False)))
                     node.set_property("tts_text", input_data.get("tts_text", "") or "")
                     node.set_property("tts_language", input_data.get("tts_language", "en") or "en")
@@ -2698,9 +2828,14 @@ class ConfigManager:
                     node.set_property("tts_speed", input_data.get("tts_speed", 1.0))
                     node.set_property("tts_speaker_id", input_data.get("tts_speaker_id"))
 
-                    # Apply passthrough colour if enabled
-                    if input_data.get("passthrough") and hasattr(node, "set_passthrough"):
-                        node.set_passthrough(True)
+                    # Repaint from the saved toggles (passthrough teal >
+                    # decision teal > default).  Only the passthrough path used
+                    # to repaint, so a reloaded decision-routing node came back
+                    # in the default colour and looked like a plain Input.
+                    try:
+                        node.refresh_visual_state()
+                    except Exception:
+                        pass
 
                     # Update name if label is provided
                     label = input_data.get("label", "")

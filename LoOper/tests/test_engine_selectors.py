@@ -22,34 +22,35 @@ def qapp():
 #  The shared engine list
 # --------------------------------------------------------------------------- #
 
-def test_engine_items_cover_providers_and_disable_the_pool():
+def test_engine_items_cover_providers_and_enable_the_pool():
     from NGUI.dialogs.engine_options import engine_items
 
     items = {eid: (label, enabled) for eid, label, enabled in engine_items()}
-    # Legacy engines keep their exact labels (existing comparisons rely on it).
+    # The bundled engine is first now: llama.cpp is the house default and
+    # Ollama is one provider among the others, never the principal one.
+    assert engine_items()[0][0] == "llamacpp"
     assert items["llamacpp"][0] == "llama.cpp"
     assert items["ollama"][0] == "Ollama"
-    # BYOK providers are present and enabled; the P2P pool is listed disabled.
+    # BYOK providers are present and enabled; the P2P pool is now selectable.
     assert items["openai"][0].startswith("OpenAI") and items["openai"][1] is True
-    assert items["pool"][1] is False
+    assert items["pool"][1] is True
 
 
-def test_combo_roundtrip_and_pool_unpickable(qapp):
+def test_combo_roundtrip_and_pool_selectable(qapp):
     from NGUI.dialogs.engine_options import (
         engine_id, fill_engine_combo, select_engine)
 
     combo = QComboBox()
     fill_engine_combo(combo)
-    # Defaults to Ollama (first item), like the old two-item combos.
-    assert engine_id(combo) == "ollama"
+    # Defaults to the bundled llama.cpp engine (first item), not Ollama.
+    assert engine_id(combo) == "llamacpp"
 
     select_engine(combo, "openai")
     assert engine_id(combo) == "openai"
 
-    # The pool entry is visible but disabled.
-    pool_row = next(i for i in range(combo.count())
-                    if combo.itemData(i) == "pool")
-    assert not combo.model().item(pool_row).isEnabled()
+    # The pool entry is visible and selectable now.
+    select_engine(combo, "pool")
+    assert engine_id(combo) == "pool"
 
 
 def test_store_and_resolve_engine_from_model_prefix():
@@ -63,6 +64,8 @@ def test_store_and_resolve_engine_from_model_prefix():
     assert store_model("ollama", "llama3.2:1b") == "llama3.2:1b"
     assert engine_from_config("", True, "m.gguf") == "llamacpp"
     assert engine_from_config("ollama", False, "") == "ollama"
+    # A stored chain with no engine at all now means the bundled engine.
+    assert engine_from_config("", False, "") == "llamacpp"
     # An already-prefixed model keeps its own prefix.
     assert store_model("openai", "groq:llama-3.3") == "groq:llama-3.3"
 

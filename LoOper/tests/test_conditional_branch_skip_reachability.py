@@ -166,3 +166,66 @@ def test_real_chain_fill_leg_keeps_form_filler_import():
     ex._mark_skipped('0x13b3e955850', 'false', 'true')
     assert '0x13b39209390' not in ex.skipped_nodes
     assert '0x13b3e8faa10' in ex.skipped_nodes
+
+
+# ---------------------------------------------------------------------------
+# Loop-back reset: the decision is cleared so the conditional re-reads the
+# screen and decides again.  Neither branch may run until it has.  Report:
+# an Output on the unchosen 'false' branch spoke on every iteration of an
+# allow-loop chain because the stale verdict (or its absence) armed it.
+# ---------------------------------------------------------------------------
+def _loop_graph():
+    """COND(true) -> T_OUT, COND(false) -> F_OUT, one exec input each."""
+    return {
+        'COND': _node('conditional', {
+            'true': [{'node_id': 'T_OUT', 'input_port': 'input'}],
+            'false': [{'node_id': 'F_OUT', 'input_port': 'input'}],
+        }),
+        'T_OUT': _node('output', {}, [{'from_node': 'COND', 'input_port': 'input'}]),
+        'F_OUT': _node('output', {}, [{'from_node': 'COND', 'input_port': 'input'}]),
+    }
+
+
+def test_reset_conditional_blocks_both_branches_until_it_decides():
+    graph = _loop_graph()
+    ex = WorkflowExecutor(graph, None, _FakeLLM(), None)
+    ex._pending_decisions.add('COND')
+    assert ex._are_all_dependencies_satisfied('T_OUT', set()) is False
+    assert ex._are_all_dependencies_satisfied('F_OUT', set()) is False
+
+
+def test_both_branches_arm_only_after_the_fresh_decision():
+    graph = _loop_graph()
+    ex = WorkflowExecutor(graph, None, _FakeLLM(), None)
+    ex._pending_decisions.add('COND')
+    graph['COND']['chosen_branch_node'] = 'T_OUT'
+    graph['COND']['last_conditional_result'] = True
+    assert ex._are_all_dependencies_satisfied('T_OUT', {'COND'}) is True
+    assert ex._are_all_dependencies_satisfied('F_OUT', {'COND'}) is False
+    assert 'COND' not in ex._pending_decisions, "a decided conditional releases its hold"
+
+
+def test_node_whose_only_driver_was_skipped_is_not_ready():
+    """A wired node must not run on its own turn when the node that fed it was
+    settled as skipped (that is how an Output on the unchosen branch fired)."""
+    graph = _loop_graph()
+    graph['AFTER'] = _node('output', {}, [{'from_node': 'F_OUT', 'input_port': 'input'}])
+    ex = WorkflowExecutor(graph, None, _FakeLLM(), None)
+    ex.skipped_nodes.add('F_OUT')
+    assert ex._are_all_dependencies_satisfied('AFTER', set()) is False
+    assert ex._is_dead_branch_node('AFTER', set()) is True, (
+        "with its only driver skipped the node is a dead end, not a stall"
+    )
+
+
+def test_screen_conditional_pass_is_a_retry_not_a_dead_end():
+    graph = _loop_graph()
+    graph['COND']['data'] = {'condition_type': 'presence'}
+    ex = WorkflowExecutor(graph, None, _FakeLLM(), None)
+    assert ex._loop_pass_is_dead_end('COND') is False, (
+        "a presence loop-back must re-iterate: the next pass may see the image"
+    )
+    graph['COND']['data'] = {'condition_type': 'code'}
+    assert ex._loop_pass_is_dead_end('COND') is True, (
+        "a code-only decision ladder with no work node is still a dead end"
+    )

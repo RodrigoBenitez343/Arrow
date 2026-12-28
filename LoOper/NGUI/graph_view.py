@@ -3,8 +3,8 @@
 import os
 import sys
 import logging
-from PyQt5.QtWidgets import QWidget
-from PyQt5.QtCore import QRectF, pyqtSignal, QTimer
+from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtCore import QPoint, QRectF, Qt, pyqtSignal, QTimer
 from PyQt5.QtGui import QCursor
 from .constants import *
 from .node_context_menu import NodeContextMenuManager
@@ -473,20 +473,44 @@ class GraphViewWidget(QWidget):
             node = selected_nodes[0] if selected_nodes else None
             if node:
                 logger.debug(f"Context menu for node: {node.name()}")
-            # Convert position to global coordinates
-            global_pos = self.view.mapToGlobal(pos)
-            # Capture scene position for paste anchoring
+            # ``pos`` arrives in the coordinates of the widget that carries the
+            # CustomContextMenu policy (``node_graph.widget``), so it has to be
+            # mapped to screen through THAT widget.  QCursor.pos() is not a
+            # substitute: under Qt 5 high-DPI scaling it reports the wrong
+            # global point on a non-primary monitor, which opened the menu on
+            # the main screen while the window sat on another display.
+            _sv = self._scene_view()
+            src = getattr(getattr(self.graph_manager, "node_graph", None),
+                          "widget", None)
+            if src is None or not (src is self or self.isAncestorOf(src)):
+                src = self
+            global_pos = src.mapToGlobal(QPoint(pos))
             try:
-                _sv = self._scene_view()
-                self._last_context_scene_pos = (
-                    _sv.mapToScene(pos) if _sv is not None else None
-                )
+                if _sv is not None:
+                    self._last_context_scene_pos = _sv.mapToScene(
+                        _sv.mapFromGlobal(global_pos))
             except Exception:
                 self._last_context_scene_pos = None
+            # Empty canvas: the radial node menu (the toolbar's special-node
+            # cards fanned around the cursor) replaces the flat QMenu.  A
+            # right-click on a NODE still gets its own menu, and Shift keeps
+            # the old canvas menu, which still carries what the node bar does
+            # not (Container, New Web Sequence record).
+            if node is None and not (QApplication.keyboardModifiers() & Qt.ShiftModifier):
+                self._show_radial_node_menu(global_pos)
+                return
             self.context_menu_manager.show_context_menu(global_pos, node)
             logger.debug("Context menu displayed successfully")
         except Exception as e:
             logger.error(f"Error showing context menu: {str(e)}", exc_info=True)
+
+    def _show_radial_node_menu(self, anchor=None):
+        """Popup the radial node menu with the hub under *anchor* (global coords)."""
+        from .widgets.radial_node_menu import RadialNodeMenu
+        tip = anchor if anchor is not None else QCursor.pos()
+        scene_pos = self._last_context_scene_pos
+        self._radial_menu = RadialNodeMenu(self, scene_pos)
+        self._radial_menu.show_at(tip)
 
 
 
@@ -1181,10 +1205,10 @@ class GraphViewWidget(QWidget):
             raise
 
     def _show_stored_flow(self):
-        """Draw the chain's own section boxes as soon as the canvas holds it.
+        """Draw the chain's own box as soon as the canvas holds it.
 
-        The metadata lives in the chain file, so the boxes are why it exists —
-        requiring the user to ask the builder before seeing them is a bug.  A
+        The metadata lives in the chain file, so the box is why it exists —
+        requiring the user to ask the builder before seeing it is a bug.  A
         description that cannot be drawn (it names nodes an older build wrote)
         must not stop the chain from opening: it is logged, and the builder can
         re-describe the chain.
@@ -1212,7 +1236,8 @@ class GraphViewWidget(QWidget):
             # whatever happened to sit in between.  Draw nothing and say so.
             boxes = ([] if had_sections and not flow.get('sections')
                      else bflow.sections(snap, flow))
-            self.flow_overlay().show_sections(boxes)
+            self.flow_overlay().show_sections(
+                boxes, node_texts=bflow.node_texts(flow, snap))
             logger.info("Stored flow metadata drawn: %d section(s)", len(boxes))
         except Exception:
             logger.warning(
@@ -1438,13 +1463,73 @@ class GraphViewWidget(QWidget):
             logger.error(f"Error deleting action node: {str(e)}", exc_info=True)
 
     def record_new_sequence(self):
-        """Record a new sequence of actions"""
+        """Record a new sequence of actions.
+
+        Returns True only when recording actually started (the user can still
+        cancel the name prompt).
+        """
         logger.debug("Recording new sequence")
         try:
-            self.node_operations.record_new_sequence()
+            started = self.node_operations.record_new_sequence()
             logger.info("New sequence recorded successfully")
+            return bool(started)
         except Exception as e:
             logger.error(f"Error recording new sequence: {str(e)}", exc_info=True)
+            return False
+
+    def record_sequence_at(self, position=None):
+        """Record a desktop sequence that lands ON THE CANVAS at *position*.
+
+        The node is inserted when the recording ends (ESC) — see
+        ``finish_recorded_sequence``, called by the main window then — so the
+        user gets the sequence where they asked for it instead of having to
+        add it afterwards.
+        """
+        try:
+            self._pending_sequence_insert_pos = self._resolve_creation_pos(position)
+        except Exception:
+            self._pending_sequence_insert_pos = None
+        if not self.record_new_sequence():
+            # Cancelled at the name prompt: nothing was recorded to insert.
+            self._pending_sequence_insert_pos = None
+            return False
+        return True
+
+    def cancel_pending_sequence_insert(self):
+        """Drop a pending 'place the recorded sequence here' request (a
+        recording that failed must not land on a later one)."""
+        self._pending_sequence_insert_pos = None
+
+    def finish_recorded_sequence(self, sequence_name=None):
+        """Insert the sequence file that was JUST recorded at the pending spot.
+
+        A recording started anywhere else has no pending spot and inserts
+        nothing, so the toolbar's Record button keeps its old behaviour.
+        """
+        pos = getattr(self, '_pending_sequence_insert_pos', None)
+        self._pending_sequence_insert_pos = None
+        if pos is None:
+            return None
+        path = ''
+        try:
+            if sequence_name:
+                candidate = os.path.join(self.sequences_folder,
+                                         f"{sequence_name}.json")
+                if os.path.exists(candidate):
+                    path = candidate
+            if not path:
+                files = [os.path.join(self.sequences_folder, f)
+                         for f in os.listdir(self.sequences_folder)
+                         if f.endswith('.json')]
+                path = max(files, key=os.path.getmtime) if files else ''
+        except Exception as e:
+            logger.error(f"Could not resolve the recorded sequence file: {e}")
+        if not path:
+            logger.warning("Recording finished but no sequence file was found")
+            return None
+        node = self.node_operations.add_sequence_from_file(path, pos)
+        logger.info(f"Inserted recorded sequence {os.path.basename(path)} at {pos}")
+        return node
 
     
 

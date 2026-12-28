@@ -31,6 +31,42 @@ def _parse_region(value):
     return None
 
 
+def _reconcile_image_caption(node, previous):
+    """Caption a visual check's image when it was newly attached.
+
+    The canvas sentence must name what the check looks for, and a captured
+    trigger is saved as ``trigger_<epoch_ms>.png`` — a timestamp that described
+    nothing.  The caption itself lives in ``AI/vision_caption.py`` (the same
+    call the Describe button makes for every image check without one); here it
+    runs while the author is still in the dialog, once per new image.
+    """
+    try:
+        try:
+            from AI import vision_caption
+        except ImportError:
+            from LoOper.AI import vision_caption
+        # One 450M vision run, ~3-5 s: show the wait cursor so the pause reads
+        # as work rather than a frozen dialog.
+        busy = False
+        try:
+            from PyQt5.QtCore import Qt
+            from PyQt5.QtWidgets import QApplication
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            busy = True
+        except Exception:
+            pass
+        try:
+            vision_caption.caption_node(node, previous_path=previous[0])
+        finally:
+            if busy:
+                try:
+                    QApplication.restoreOverrideCursor()
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.warning(f"Failed to caption conditional image: {e}")
+
+
 class ConditionalOperationsMixin:
     def add_conditional_node(self, pos=None):
         """Add a new conditional node."""
@@ -89,7 +125,8 @@ class ConditionalOperationsMixin:
                     'model': node.get_property('llm_model') or '',
                     'prompt': node.get_property('llm_prompt') or '',
                     'timeout': float(node.get_property('llm_timeout') or node.get_property('timeout') or 10.0),
-                    'use_vision': str(node.get_property('llm_use_vision') or 'false').strip().lower() in ('true', '1', 'yes')
+                    'use_vision': str(node.get_property('llm_use_vision') or 'false').strip().lower() in ('true', '1', 'yes'),
+                    'kv_type': node.get_property('llm_kv_type') or ''
                 }
             if condition_type == 'layout_match' and node.get_property('image_path'):
                 cfg = {
@@ -191,6 +228,12 @@ class ConditionalOperationsMixin:
                 # Get the configuration from the dialog
                 config = dialog.get_config()
 
+                # The image this check already had: a NEW one gets a caption
+                # once the branches below have stored it.
+                _prev_image = (
+                    str(node.get_property('image_path') or ''),
+                    str(node.get_property('image_caption') or ''))
+
                 # Description is node-level (branch-agnostic): what this check does.
                 try:
                     node.set_property('description', str(config.get('description') or ''))
@@ -233,6 +276,7 @@ class ConditionalOperationsMixin:
                     node.set_property('llm_prompt', str(condition_data.get('prompt', '')))
                     node.set_property('llm_timeout', str(float(condition_data.get('timeout', 10.0))))
                     node.set_property('llm_use_vision', str(bool(condition_data.get('use_vision', False))).lower())
+                    node.set_property('llm_kv_type', str(condition_data.get('kv_type', '')))
                     node.set_name('LLM Conditional')
                 elif 'layout_match_conditionals' in config and config['layout_match_conditionals']:
                     condition_type = 'layout_match'
@@ -332,6 +376,9 @@ class ConditionalOperationsMixin:
                     loop_type = condition_data.get('type', 'while_present')
                     node.set_name(f'{loop_type.title()} Loop')
 
+                # Name the picture the check looks for (once per new image).
+                _reconcile_image_caption(node, _prev_image)
+
                 # Morph the node ports: file-loop conditionals expose a single
                 # 'output' port (loop continuation) instead of true/false branches.
                 try:
@@ -384,6 +431,7 @@ class ConditionalOperationsMixin:
             'llm_engine': node.get_property('web_llm_engine') or 'ollama',
             'llm_model': node.get_property('web_llm_model') or '',
             'llm_prompt': node.get_property('web_llm_prompt') or '',
+            'llm_kv_type': node.get_property('web_llm_kv_type') or '',
             'llm_timeout': _f('web_llm_timeout', 10.0),
             'layout_locator': node.get_property('web_layout_locator') or '',
             'layout_x': node.get_property('web_layout_x') or '',
@@ -409,6 +457,7 @@ class ConditionalOperationsMixin:
         node.set_property('web_llm_engine', str(web_condition.get('llm_engine') or 'ollama'))
         node.set_property('web_llm_model', str(web_condition.get('llm_model') or ''))
         node.set_property('web_llm_prompt', str(web_condition.get('llm_prompt') or ''))
+        node.set_property('web_llm_kv_type', str(web_condition.get('llm_kv_type') or ''))
         node.set_property('web_llm_timeout', str(float(web_condition.get('llm_timeout', 10.0) or 10.0)))
         node.set_property('web_layout_locator', str(web_condition.get('layout_locator') or ''))
         for key in ('layout_x', 'layout_y', 'layout_w', 'layout_h'):

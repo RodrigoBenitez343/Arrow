@@ -12,7 +12,7 @@ _ROUTER_INPUT_PORTS = {
 }
 # Connection buckets that drive execution order.  Data buckets (data, ctx_out,
 # trace, error, context, named data ports) never count as execution edges.
-_EXEC_BUCKETS = ('output', 'true', 'false', 'route')
+_EXEC_BUCKETS = ('output', 'true', 'false', 'route', 'entity_exhausted')
 
 
 def _exec_edge_pairs(node):
@@ -155,33 +155,37 @@ class WorkflowGraphBuilder:
         # Add web sequence nodes to graph
         for i, web_sequence in enumerate(self.web_sequences):
             # Web sequences share the sequence node shape: config dict with
-            # id/node_id + connections (or legacy bare data).
-            if isinstance(web_sequence, dict) and ('id' in web_sequence or 'node_id' in web_sequence):
-                node_id = self._resolve_node_id(web_sequence, 'web_sequence', i)
-                # Separate execution ('output') from data ('ctx_out') connections
-                output_connections = []
-                ctx_out_connections = []
-                if 'outputs' in web_sequence:
-                    output_connections = web_sequence.get('outputs', {}).get('output', []) or []
-                    ctx_out_connections = web_sequence.get('outputs', {}).get('ctx_out', []) or []
-                elif 'connections' in web_sequence:
-                    for conn in web_sequence.get('connections', []):
-                        target = {
-                            'node_id': str(conn['target_node_id']),
-                            'input_port': conn.get('input_port')
-                        }
-                        if conn.get('output_port') == 'ctx_out':
-                            ctx_out_connections.append(target)
-                        else:
-                            output_connections.append(target)
-            else:
-                node_id = self._resolve_node_id(web_sequence, 'web_sequence', i)
-                output_connections = []
-                ctx_out_connections = []
-
-            conns = {'output': output_connections}
-            if ctx_out_connections:
-                conns['ctx_out'] = ctx_out_connections
+            # id/node_id + connections (or legacy bare data).  EVERY declared
+            # output port keeps its own bucket: 'output' carries the base flow
+            # and 'entity_exhausted' is a BRANCH port the executor routes on
+            # (folding it into 'output' made both branches run).
+            node_id = self._resolve_node_id(web_sequence, 'web_sequence', i)
+            conns = {}
+            if isinstance(web_sequence, dict):
+                if isinstance(web_sequence.get('outputs'), dict):
+                    for port_name, entries in web_sequence['outputs'].items():
+                        for c in (entries or []):
+                            if not isinstance(c, dict):
+                                continue
+                            tid = c.get('node_id') or c.get('target_node_id')
+                            if tid:
+                                conns.setdefault(str(port_name), []).append({
+                                    'node_id': str(tid),
+                                    'input_port': c.get('input_port'),
+                                })
+                for conn in (web_sequence.get('connections') or []):
+                    if not isinstance(conn, dict):
+                        continue
+                    tid = conn.get('target_node_id') or conn.get('node_id')
+                    if not tid:
+                        continue
+                    conns.setdefault(
+                        str(conn.get('output_port') or 'output'), []
+                    ).append({
+                        'node_id': str(tid),
+                        'input_port': conn.get('input_port'),
+                    })
+            conns.setdefault('output', [])
             graph[node_id] = {
                 'type': 'web_sequence',
                 'data': web_sequence,

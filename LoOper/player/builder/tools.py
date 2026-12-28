@@ -16,6 +16,8 @@ The chain's own flow metadata is READ here (``stored_flow``); writing it is
 the panel's job, on the GUI thread, against the open chain file.
 """
 
+import re
+
 from . import describe as _describe
 from . import node_templates as _templates
 from . import ports as _ports
@@ -97,6 +99,124 @@ def selected_ids(ctx):
     if not callable(getter):
         return []
     return [str(i) for i in (getter() or []) if str(i).strip()]
+
+
+#: Fields the chat NEVER writes: the node's description is the Describe
+#: button's own text (and the node dialog's box).  A 3B model asked to
+#: "modify the prompt" answered "description" and rewrote the node's summary
+#: sentence while the prompt stood still.
+NO_CHAT_FIELDS = ('description',)
+
+#: What a user SAYS when they mean a field the name does not spell.  Checked
+#: before the field names, so "system prompt" cannot fall through to `prompt`.
+FIELD_ALIASES = (
+    ('system prompt', 'system_message'),
+    ('system message', 'system_message'),
+    ('sys prompt', 'system_message'),
+    ('user prompt', 'prompt'),
+)
+
+#: Words of a message: ``prompting`` -> ``prompting`` (never punctuation).
+_WORD = re.compile(r'[a-z0-9_]+')
+
+
+def _names_field(text, field):
+    """True when *text* names *field* (``prompt``, ``prompting``, ``web mode``)."""
+    phrase = field.replace('_', ' ')
+    if re.search(r'(?<![a-z0-9_])%s(?![a-z0-9_])' % re.escape(phrase), text):
+        return True
+    return any(word.startswith(phrase) for word in _WORD.findall(text))
+
+
+def _writable_fields(node_type):
+    """The declared fields the chat may write (never the description)."""
+    return [field for field in _templates.fields_of(node_type)
+            if field not in NO_CHAT_FIELDS]
+
+
+def named_field(ctx, snapshot, query):
+    """``(node id, field)`` the user NAMED, or None (named none, or several).
+
+    The user's own words choose the setting; the model only writes the VALUE.
+    Field choice is exactly what the small model got wrong, and a name the
+    user typed is not a guess.  Ambiguity (two selected nodes with the same
+    field) yields None, so the caller keeps its own path.
+    """
+    text = ' '.join(str(query or '').lower().split())
+    if not text:
+        return None
+    hits = []
+    for node_id in selected_ids(ctx)[:3]:
+        try:
+            node = _describe.resolve(snapshot, node_id)
+        except BuilderCanvasError:
+            continue
+        writable = _writable_fields(node.type)
+        named = ''
+        for said, field in FIELD_ALIASES:
+            if field in writable and said in text:
+                named = field
+                break
+        if not named:
+            # Longest first: `prompt` must win over nothing, `web_mode` over
+            # the bare word "mode" if both were declared.
+            for field in sorted(writable, key=len, reverse=True):
+                if _names_field(text, field):
+                    named = field
+                    break
+        if named:
+            hits.append((node.id, named))
+    return hits[0] if len(hits) == 1 else None
+
+
+def selection_menu(ctx, snapshot):
+    """``- <id> <type> "<name>" — fields: a, b, …`` for up to three selected.
+
+    The one line a small model needs to name a node and a field.  Used by the
+    change skeleton AND by the intent card, so both quote the same ids.
+    """
+    ids = selected_ids(ctx)
+    if not ids:
+        return ''
+    lines = []
+    for node_id in ids[:3]:
+        try:
+            node = _describe.resolve(snapshot, node_id)
+        except BuilderCanvasError:
+            continue
+        fields = _writable_fields(node.type)
+        menu = ', '.join(fields) or 'none'
+        if len(menu) > 240:
+            menu = menu[:240].rsplit(', ', 1)[0] + ', …'
+        lines.append('- %s %s "%s" — fields: %s'
+                     % (node.id, node.type, node.name[:40], menu))
+    return '\n'.join(lines)
+
+
+def change_hint(ctx, snapshot):
+    """The action skeleton for a change request, printed just above the query.
+
+    A 3B local model answered "modify the prompt of this node" with prose and
+    no action, every time: the tool schema sat in the system prompt, the node
+    id in the selection report, and the field names behind a read_node round
+    trip it never took.  Printed LAST, they are one thing to copy.  Nothing is
+    inferred from the message — a bare selection is the whole condition.
+    """
+    ids = selected_ids(ctx)
+    menu = selection_menu(ctx, snapshot)
+    if not (ids and menu):
+        return ''
+    lines = [
+        'TO CHANGE WHAT IS SELECTED, reply with the ACTION, never prose:',
+        '{"reply": "<what you changed>", "actions": [{"name": "edit_node", '
+        '"arguments": {"node": "<id>", "values": {"<field>": <new value>}}}]}',
+        menu,
+    ]
+    if len(ids) == 2:
+        lines.append('Two nodes selected: the wire between them is wire_nodes '
+                     '{"from": "%s", "to": "%s", "action": '
+                     '"connect|disconnect"}.' % (ids[0], ids[1]))
+    return '\n'.join(lines)
 
 
 def selection_text(ctx, snapshot=None, limit=5000):
