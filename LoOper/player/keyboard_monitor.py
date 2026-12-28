@@ -8,6 +8,8 @@ Provides real-time abort functionality for automation sequences.
 
 import threading
 import time
+from contextlib import contextmanager
+
 from pynput import keyboard
 
 
@@ -23,6 +25,9 @@ class KeyboardMonitor:
         self.listener = None
         self.monitor_thread = None
         self._lock = threading.Lock()
+        # monotonic deadline until which ESC events are IGNORED (the
+        # synthetic-input guard, see suppress_esc).  0.0 = never suppressed.
+        self._esc_suppressed_until = 0.0
         
     def start_monitoring(self):
         """
@@ -69,14 +74,37 @@ class KeyboardMonitor:
             return self.stop_requested
     
     def reset_stop_flag(self):
-        """
-        Resets the stop flag to False.
+        """Resets the stop flag to False.
         Useful when starting a new operation after a previous abort.
         """
         with self._lock:
             self.stop_requested = False
             self.stop_event.clear()
             logger.debug("Stop flag reset")
+
+    @contextmanager
+    def suppress_esc(self, seconds=0.5):
+        """Ignore ESC presses for *seconds* around synthetic input (G).
+
+        Automation injects keystrokes with SendInput (pyautogui, pynput's own
+        Controller), and this module's low-level hook cannot tell an injected
+        key from a real one: the desktop form filler's dropdown-dismiss ESC
+        aborted the very run that sent it (live 2026-12-28 - "STOPPED BY USER
+        (ESC)" with no user anywhere near the keyboard).  Wrap a synthetic
+        keystroke BURST in this window so only real user presses set the stop
+        flag.  Keep the window tight - a genuine ESC inside it is missed, and
+        the flag is never latched for later.
+        """
+        seconds = max(0.0, float(seconds))
+        with self._lock:
+            previous = self._esc_suppressed_until
+            self._esc_suppressed_until = max(
+                previous, time.monotonic() + seconds)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._esc_suppressed_until = previous
     
     @staticmethod
     def _stop_tts_audio():
@@ -101,6 +129,14 @@ class KeyboardMonitor:
                 try:
                     if key == keyboard.Key.esc:
                         with self._lock:
+                            if time.monotonic() < self._esc_suppressed_until:
+                                # An injected keystroke inside a synthetic-input
+                                # suppression window: NOT a user abort.  Keep
+                                # listening (return None, not False).
+                                logger.debug(
+                                    "ESC ignored - inside a synthetic-input "
+                                    "suppression window")
+                                return None
                             if not self.stop_requested:
                                 self.stop_requested = True
                                 self.stop_event.set()

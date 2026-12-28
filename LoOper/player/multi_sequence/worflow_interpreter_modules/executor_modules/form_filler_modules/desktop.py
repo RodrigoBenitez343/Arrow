@@ -11,18 +11,25 @@ Three control families, one write rail each:
 * ``text``   - an editable Edit: click, clear, type; ValuePattern reads it back;
 * ``choice`` - a list-backed control (ComboBox, or a hidden / read-only
   react-select input): click to OPEN it, diff the UIA tree for the option rows
-  that appeared below the control, click the option the answer names, then read
-  the value the control now displays; a RADIO group is the same rail with its
-  options already on screen;
+  that appeared, commit the named option through SelectionItemPattern when its
+  row exposes it (else click its box), then read the value the control now
+  displays.  Dismissal is KEYLESS - ExpandCollapsePattern.Collapse(), else a
+  guarded re-click of the anchor - because a synthetic ESC trips this app's own
+  keyboard monitor and aborts the run that sent it (live 2026-12-28); this is
+  the desktop twin of the web rail's blur() popup close.  A RADIO group is the
+  same rail with its options already on screen;
 * ``switch`` - a CheckBox: TogglePattern says whether it is on, the answer says
   whether it should be, one click settles the difference.
 
-Why not vision: LFM2.5-VL-450M reads a form screenshot's LABELS correctly but
-returns the SAME box for every field (probed on a synthetic form: five fields,
-one shared box), and LocateAnything costs ~90 s per field through the mtmd-cli
-fallback because the gateway answers it with an empty response.  UIA is exact,
-instant, needs neither - and it reports a react-select's option list (probed:
-four options with boxes) which a pixel model could not ground.
+Why not vision as the PRIMARY rail: LFM2.5-VL-450M reads a form screenshot's
+LABELS correctly but returns the SAME box for every field (probed on a synthetic
+form: five fields, one shared box), and LocateAnything costs ~90 s per field
+through the mtmd-cli fallback because the gateway answers it with an empty
+response.  UIA is exact, instant, needs neither - and it reports a react-select's
+option list (probed: four options with boxes) which a pixel model could not
+ground.  A budgeted LAST RESORT remains for a list UIA cannot see at all (a
+canvas-drawn option list): one grounded screenshot + an OCR pass per field,
+hard-capped - see ``_ff_visual_options_fallback``.
 
 ponytail: an app that draws its form on a canvas (no UIA tree) still yields no
 fields - the VLM + grounding path would have to come back for that.
@@ -57,6 +64,13 @@ _SCOPE_CHILDREN = 2
 _SCOPE_DESCENDANTS = 4
 _VALUE_PATTERN = 10002
 _TOGGLE_PATTERN = 10015
+# Pattern ids verified against the comtypes UIAutomationClient typelib
+# (UIA_SelectionItemPatternId / UIA_ExpandCollapsePatternId; ExpandCollapseState
+# Collapsed=0, Expanded=1).  Hardcoded like the ids above so the node never
+# depends on the generated module at import time.
+_SELECTION_ITEM_PATTERN = 10010
+_EXPAND_COLLAPSE_PATTERN = 10005
+_EXPANDED = 1
 
 # A top-level window smaller than this is a palette/tooltip, not a form.
 _MIN_WINDOW_W = 300
@@ -69,12 +83,66 @@ _HIDDEN_INPUT_W = 40
 _OPEN_TIMEOUT_S = 2.0     # an option list must appear within this
 _OPTION_GAP_PX = 6        # an option row starts at/below the control's top
 
+# The budgeted visual last resort (F) for a list UIA cannot see: a hard ceiling
+# for the WHOLE pass (grounding + OCR), the app's API gateway and the same
+# LocateAnything model the Handle node grounds with (handle_ops).
+_VISUAL_BUDGET_S = 25.0
+_VISUAL_GATEWAY_URL = "http://127.0.0.1:8000"
+_VISUAL_LOCATE_MODEL = "LocateAnything-3B-Q8_0.gguf"
+
 # A browser announces state changes to screen readers inside the SAME tree
 # ('option Pasaporte, selected.' / '... 4 results available.').  Such a line is
 # not an option and must never be listed or picked.
 _ANNOUNCEMENT_RE = re.compile(
     r"^(option|radio|checkbox|item)\b.*\b(selected|focused|checked|available)\b",
     re.IGNORECASE)
+
+
+# ---------------------------------------------------------------- row shape
+# An option row is ``(name, rect[, control_type[, element]])`` - the type lets
+# the diff tell a real ListItem/MenuItem row from a TEXT reflow/announcement,
+# and the element lets the write rail commit it through SelectionItemPattern.
+# Legacy 2-tuples (name, rect) stay readable so callers and tests keep working.
+
+def _ff_row_name(row):
+    return str(row[0] or "")
+
+
+def _ff_row_rect(row):
+    return row[1] or []
+
+
+def _ff_row_ctype(row):
+    return int(row[2]) if len(row) > 2 else _TEXT
+
+
+def _ff_row_element(row):
+    return row[3] if len(row) > 3 else None
+
+
+def _ff_esc_suppression(seconds=0.5):
+    """Context manager: briefly ignore ESC around synthetic input (G).
+
+    Belt-and-braces over the filler's own keystroke-free dismissal: when some
+    future rail DOES inject a key, the app's keyboard monitor must not read its
+    own injection as a user abort.  A no-op when the monitor is unreachable.
+    """
+    import contextlib
+    get_monitor = None
+    try:  # LoOper/ on sys.path: the app and the test suite both run that way
+        from player.keyboard_monitor import get_keyboard_monitor as get_monitor
+    except ImportError:
+        try:
+            from LoOper.player.keyboard_monitor import (
+                get_keyboard_monitor as get_monitor)
+        except ImportError:
+            get_monitor = None
+    if get_monitor is None:
+        return contextlib.nullcontext()
+    try:
+        return get_monitor().suppress_esc(seconds)
+    except Exception:
+        return contextlib.nullcontext()
 
 
 def _ff_uia():
@@ -256,16 +324,22 @@ def _ff_visible_texts(uia, scope):
             continue
         name = _ff_prop(element, "CurrentName")
         if name:
-            rows.append((name[:120], rect))
+            # Full name, never truncated: the evaluation needs the option's
+            # whole text (a long option's answer can sit past any fixed cut).
+            rows.append((name, rect))
     return rows
 
 
 def _ff_option_texts(uia, scope):
-    """Visible option-ish rows of *scope* as ``[(name, rect)]``.
+    """Visible option-ish rows of *scope* as ``[(name, rect, ctype, element)]``.
 
     A react-select renders its rows as ARIA options; Chromium exposes those as
     TEXT nodes (probed), a native popup as ListItem/MenuItem - all three are
     read, and the caller diffs them against what was there before the click.
+    The control type travels with the row (the diff spares ListItem/MenuItem
+    rows from the below-the-control geometry rule - a drop-up list opens ABOVE
+    the control), and the element lets the write rail Select() the row without
+    a pixel click.
     """
     rows = []
     for element in _ff_find(scope, uia, _TEXT, _LIST_ITEM, _MENU_ITEM):
@@ -274,28 +348,89 @@ def _ff_option_texts(uia, scope):
             continue
         name = _ff_prop(element, "CurrentName")
         if name:
-            rows.append((name[:120], rect))
+            # Full name, never truncated: the evaluation needs the option's
+            # whole text (a long option's answer can sit past any fixed cut).
+            try:
+                ctype = int(element.CurrentControlType)
+            except Exception:
+                ctype = _TEXT
+            rows.append((name, rect, ctype, element))
     return rows
 
 
-def _ff_new_options(before, after, control_rect):
-    """The option rows that appeared BELOW the control after it was opened.
+def _ff_new_options(before, after, control_rect, ignore_geometry=False):
+    """The option rows that appeared after the control was opened.
 
-    The geometric filter is what separates the list from the screen-reader
-    ANNOUNCEMENTS a browser emits on the same keystroke ('option Pasaporte
-    focused, 1 of 4. 4 results available.'), which sit at/above the control.
+    Two filters separate the list from the screen-reader ANNOUNCEMENTS a
+    browser emits on the same keystroke ('option Pasaporte focused, 1 of 4.
+    4 results available.'):
+
+    * the announcement/placeholder regexes - type-agnostic;
+    * geometry - a plain TEXT row counts only at/below the control's top
+      (announcements and page reflow sit ABOVE it).  ListItem/MenuItem rows
+      are option rows WHATEVER their position, so a list that opens upward
+      (a drop-up) is read like any other - the geometry rule spares them (D).
+
+    ``ignore_geometry`` is the attempt-parity probe (E): 'did ANYTHING new
+    appear' - asked before a retry click that would toggle an already-open
+    list shut.  Accepted rows pass through in their original shape
+    (2/3/4-tuples), so legacy callers and tests keep working.
     """
-    seen = {name for name, _rect in before}
+    seen = {_ff_row_name(r) for r in before}
     top = (control_rect or (0, 0, 0, 0))[1] - _OPTION_GAP_PX
     out = []
-    for name, rect in after:
-        if name in seen or rect[3] <= top:
+    for row in after:
+        name = _ff_row_name(row)
+        if name in seen:
             continue
         if (_ff_placeholder_like(name) or _ANNOUNCEMENT_RE.match(name)
                 or "results available" in name.lower()):
             continue
-        out.append((name, rect))
+        if (not ignore_geometry and _ff_row_ctype(row) == _TEXT
+                and _ff_row_rect(row)[3] <= top):
+            continue
+        out.append(row)
     return out
+
+
+def _ff_visual_ground(prompt, image_b64, timeout, img_w, img_h):
+    """One LocateAnything grounding pass through the app's API gateway (F).
+
+    Mirrors HandleMixin._call_llamacpp_api's payload (same gateway, same
+    LocateAnything model, the Qwen2.5-VL ground_gui template in *prompt*) and
+    parses the <ref>/<box> special tokens with the shared parser.  Returns the
+    grounded CENTER in the image's pixel space, or None.  Never raises.
+    """
+    try:
+        import requests
+        from ..handle_ops import parse_locate_anything_output
+        payload = {
+            "model": _VISUAL_LOCATE_MODEL,
+            "prompt": prompt,
+            "system": "",
+            "temperature": 0.1,
+            "max_tokens": 256,
+            "stream": False,
+            "use_llamacpp": True,
+            "gpu_layers": 0,
+            "threads": -1,
+            "context_size": 0,
+            "kv_type": "",
+            "images": [image_b64],
+        }
+        resp = requests.post(_VISUAL_GATEWAY_URL + "/llamacpp/generate",
+                             json=payload, timeout=timeout)
+        if resp.status_code != 200:
+            logger.debug("[FORM] visual grounding: gateway answered %s",
+                         resp.status_code)
+            return None
+        text = str((resp.json() or {}).get("response") or "")
+        if not text.strip():
+            return None
+        return parse_locate_anything_output(text, img_w, img_h)
+    except Exception as exc:
+        logger.debug("[FORM] visual grounding failed: %s", exc)
+        return None
 
 
 def _ff_row_text(uia, scope, rect):
@@ -625,11 +760,31 @@ class FormFillerDesktopMixin:
                     and not field.get("option_boxes")):
                 options = self._ff_desktop_options(field, stop_flag)
                 if options:
-                    field["options"] = [name for name, _rect in options]
+                    field["options"] = [_ff_row_name(r) for r in options]
+                    # B: keep the peek's boxes and the anchor they were taken
+                    # against, so the write can still aim at a row its own open
+                    # comes up short on.  The open itself can NOT be skipped -
+                    # a row is only clickable while the list is ON screen - but
+                    # the cache removes stale-rect mis-aims.
+                    anchor = self._ff_click_anchor(field)
+                    if anchor:
+                        field["_peek_cache"] = {
+                            "boxes": {_ff_row_name(r): list(_ff_row_rect(r))
+                                      for r in options},
+                            "anchor": [int(v) for v in anchor[:4]],
+                        }
         return fields
 
     def _ff_open_options(self, field, stop_flag):
-        """Open *field*'s list and return the rows that appeared, list OPEN."""
+        """Open *field*'s list and return the rows that appeared, list OPEN.
+
+        Rows are ``(name, rect, ctype, element)`` - the element lets the write
+        rail commit an option through SelectionItemPattern instead of a pixel
+        click.  Attempt parity (E): before the retry CLICK, a loose probe asks
+        whether rows appeared that the strict filter rejected (a drop-up list,
+        an overlay away from the control) - re-clicking an open list would
+        toggle it SHUT and the second attempt would then see nothing.
+        """
         state = self._ff_desktop_state()
         scope = state.get("scope")
         anchor = self._ff_click_anchor(field)
@@ -640,6 +795,12 @@ class FormFillerDesktopMixin:
         for _attempt in range(2):
             if self._ff_halt(stop_flag):
                 return []
+            if _attempt:
+                loose = _ff_new_options(
+                    before, _ff_option_texts(uia, scope), None,
+                    ignore_geometry=True)
+                if loose:
+                    return loose
             self._ff_desktop_click(anchor, stop_flag)
             deadline = time.time() + _OPEN_TIMEOUT_S
             while time.time() < deadline:
@@ -653,22 +814,185 @@ class FormFillerDesktopMixin:
         return []
 
     def _ff_desktop_options(self, field, stop_flag):
-        """``[(option, box)]`` of a list-backed control (peek: closes it again)."""
+        """``[(name, rect, ctype, element)]`` of a list-backed control.
+
+        Peek: opens the list, reads its rows, then dismisses it KEYLESSLY -
+        never with the old synthetic ESC, which the app's keyboard monitor
+        reads as a user abort and kills the run (live 2026-12-28).  When UIA
+        sees no rows at all, the budgeted visual fallback (F) gets one chance.
+        """
         if field.get("option_boxes"):
-            return [(name, tuple(box))
+            return [(name, tuple(box), _LIST_ITEM, None)
                     for name, box in field["option_boxes"].items()]
         options = self._ff_open_options(field, stop_flag)
-        if options:
-            self._ff_press_escape()
+        visual = False
+        if not options:
+            options = self._ff_visual_options_fallback(field, stop_flag)
+            visual = bool(options)
+        if options and not visual:
+            self._ff_close_options(field, stop_flag, open_rows=options)
+        elif visual:
+            # A canvas list has no UIA state to verify a dismissal against and
+            # a blind toggle could reopen it; the next field's own click
+            # dismisses it (blur closes most list widgets) - leave it be.
+            pass
         return options
 
-    @staticmethod
-    def _ff_press_escape():
+    def _ff_close_options(self, field, stop_flag, open_rows=None):
+        """Dismiss an open option list WITHOUT a keystroke (A).
+
+        The web rail closes a combo popup with blur() and never Escape - an
+        Escape keydown is a dialog-dismiss (a LinkedIn <dialog> closed itself
+        that way; suite_web).  Desktop's twins, in order:
+        1. ExpandCollapsePattern.Collapse() when the control implements it and
+           says the list is EXPANDED;
+        2. else a re-click of the anchor - the toggle a user performs - but
+           ONLY while the option rows are still visible: a list that already
+           closed on its own must not be toggled back OPEN.
+        """
+        if self._ff_halt(stop_flag):
+            return
+        control = self._ff_desktop_control(field)
+        if control is not None:
+            try:
+                pattern = _ff_cast(
+                    control.GetCurrentPattern(_EXPAND_COLLAPSE_PATTERN),
+                    "IUIAutomationExpandCollapsePattern")
+                if int(pattern.CurrentExpandCollapseState) == _EXPANDED:
+                    pattern.Collapse()
+                    time.sleep(0.15)
+                    return
+            except Exception:
+                pass
+        if not open_rows:
+            return
+        state = self._ff_desktop_state()
+        uia, scope = state.get("uia"), state.get("scope")
+        if uia is None or scope is None:
+            return
         try:
-            import pyautogui
-            pyautogui.press("escape")
+            now = {_ff_row_name(r) for r in _ff_option_texts(uia, scope)}
         except Exception:
-            pass
+            return
+        names = {_ff_row_name(r) for r in open_rows}
+        if not (names & now):
+            return          # the list already closed on its own - leave it
+        anchor = self._ff_click_anchor(field)
+        if anchor:
+            self._ff_desktop_click(anchor, stop_flag)
+            time.sleep(0.15)
+
+    def _ff_visual_options_fallback(self, field, stop_flag):
+        """F: the budgeted last resort for a list UIA cannot see.
+
+        A canvas-drawn option list has no UIA rows, so the strict open reads
+        nothing and the field would fail blind.  This pass grounds the region
+        below the control with LocateAnything-3B (the same model and gateway
+        the Handle node uses) to confirm a list is actually painted - one
+        anchor click between grounds covers the open/close parity a UIA-blind
+        list cannot report - then OCRs the crop into rows.  Hard-capped at
+        _VISUAL_BUDGET_S, stop-flag aware, never raises: [] leaves the field
+        to the harness exactly as a failed open would.
+        """
+        label = field.get("label") or ""
+        deadline = time.time() + _VISUAL_BUDGET_S
+        try:
+            import base64
+            import io
+
+            import pyautogui
+            anchor = self._ff_click_anchor(field)
+            if not anchor:
+                return []
+            screen_w, screen_h = pyautogui.size()
+            left = max(0, int(anchor[0]) - 40)
+            top = max(0, int(anchor[3]) - 4)
+            right = min(int(screen_w), int(anchor[2]) + 40)
+            bottom = min(int(screen_h), int(anchor[3]) + 700)
+            if right - left < 40 or bottom - top < 40:
+                return []
+            region = (left, top, right - left, bottom - top)
+            prompt = ("Locate the region that matches the following "
+                      "description: the open dropdown list of option rows "
+                      "below the combobox.")
+            shot = pyautogui.screenshot(region=region)
+            point = None
+            for attempt in range(2):
+                if self._ff_halt(stop_flag):
+                    return []
+                remaining = deadline - time.time()
+                if remaining <= 1.0:
+                    return []
+                buf = io.BytesIO()
+                shot.save(buf, format="PNG")
+                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                point = _ff_visual_ground(
+                    prompt, b64,
+                    timeout=max(2.0, min(15.0, remaining)),
+                    img_w=shot.width, img_h=shot.height)
+                if point is not None:
+                    break       # the list IS painted - read its rows
+                if attempt == 0:
+                    # Nothing grounded: the list is closed (or a prior click
+                    # toggled it shut) - open it once and re-shoot.
+                    self._ff_desktop_click(anchor, stop_flag)
+                    time.sleep(0.6)
+                    shot = pyautogui.screenshot(region=region)
+            if point is None:
+                logger.debug(
+                    "[FORM] visual fallback for '%s': no painted list found",
+                    label)
+                return []
+            # The grounded point only CONFIRMS the list; the row TEXT comes
+            # from the OCR pass over the same crop.
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return []
+            try:  # LoOper/ on sys.path: the app and the test suite both run that way
+                from player import ocr_engine
+            except ImportError:
+                from LoOper.player import ocr_engine
+            elements = ocr_engine.extract_text_elements(
+                shot, min_confidence=0.55)
+            rows = []
+            seen = set()
+            for el in elements or []:
+                el = el or {}
+                name = str(el.get("text") or "").strip()
+                box = (el.get("bbox") or el.get("box") or el.get("rect"))
+                if not name or name in seen:
+                    continue
+                if (_ff_placeholder_like(name) or _ANNOUNCEMENT_RE.match(name)
+                        or "results available" in name.lower()):
+                    continue
+                if not box or len(box) != 4:
+                    continue
+                try:
+                    rect = (left + int(box[0]), top + int(box[1]),
+                            left + int(box[2]), top + int(box[3]))
+                except (TypeError, ValueError):
+                    continue
+                if rect[2] <= rect[0] or rect[3] <= rect[1]:
+                    continue
+                cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+                if (anchor[0] <= cx <= anchor[2]
+                        and anchor[1] <= cy <= anchor[3]):
+                    continue    # the control's own painted value, not a row
+                seen.add(name)
+                rows.append((name, rect, _TEXT, None))
+            rows.sort(key=lambda r: (r[1][1], r[1][0]))
+            if rows:
+                log_block(
+                    logger, logging.INFO, "Form Choice (visual fallback)",
+                    "UIA saw no option tree for '%s' - the painted list was "
+                    "grounded and OCR-read as %d row(s): %s"
+                    % (label[:80], len(rows),
+                       ", ".join(r[0][:40] for r in rows[:8])))
+            return rows
+        except Exception as exc:
+            logger.debug("[FORM] visual option fallback for '%s' failed: %s",
+                         label, exc)
+            return []
 
     def _ff_desktop_click(self, box, stop_flag):
         """Activate the target window, then click the box's centre."""
@@ -709,7 +1033,12 @@ class FormFillerDesktopMixin:
                 return False
             import pyautogui
             try:
-                pyautogui.hotkey("ctrl", "a")  # clear existing content
+                # G: the injected hotkey stays inside a suppression window so
+                # no stray synthetic key can latch the stop flag.  The typing
+                # below is NOT wrapped: it cannot inject an ESC, and a blind
+                # window would hide a real user abort during a long type.
+                with _ff_esc_suppression(0.5):
+                    pyautogui.hotkey("ctrl", "a")  # clear existing content
             except Exception:
                 pass
             ah.handle_type_string_action(0, {
@@ -726,7 +1055,7 @@ class FormFillerDesktopMixin:
             return False
 
     def _ff_write_choice(self, field, value, stop_flag):
-        """Click the option the answer names (opening the list when needed)."""
+        """Commit the option the answer names (opening the list when needed)."""
         label = field.get("label") or ""
         boxes = field.get("option_boxes") or {}
         if boxes:
@@ -739,28 +1068,55 @@ class FormFillerDesktopMixin:
                 return False
             self._ff_desktop_click(boxes[pick], stop_flag)
             return True
+        anchor = self._ff_click_anchor(field)
         opened = self._ff_open_options(field, stop_flag)
+        visual = False
+        if not opened:
+            # B: the peek-time boxes, geometry-guarded.  The list must be ON
+            # screen for its rows to be clickable, so open it before aiming.
+            opened = self._ff_cached_rows(field)
+            if opened and anchor:
+                self._ff_desktop_click(anchor, stop_flag)
+                time.sleep(0.4)
+        if not opened:
+            # F: last resort for a list UIA cannot see at all.
+            opened = self._ff_visual_options_fallback(field, stop_flag)
+            visual = bool(opened)
         if not opened:
             logger.warning("[FORM] Desktop choice '%s': the control opened no "
                            "option list - nothing to pick", label)
             return False
-        names = [name for name, _rect in opened]
+        names = [_ff_row_name(r) for r in opened]
         pick = (_ff_option_match(value, names)
                 or self._ff_pick_option_semantically(label, value, names))
         if not pick:
             self._ff_log_unmatched(label, value, names)
-            self._ff_press_escape()
+            if not visual:
+                self._ff_close_options(field, stop_flag, open_rows=opened)
             return False
-        target = dict(opened).get(pick)
-        self._ff_desktop_click(target, stop_flag)
+        target = next((r for r in opened if _ff_row_name(r) == pick), None)
+        # C: commit through SelectionItemPattern when the row exposes it - no
+        # pixel, no stale rect; the loop's read-back verifies the commit.
+        if (target is not None
+                and self._ff_select_option_element(target, stop_flag)):
+            if not visual:
+                self._ff_close_options(field, stop_flag, open_rows=opened)
+            return True
+        # Pixel rail: the fresh row's box, else the peek-time box when the
+        # control's geometry still holds (B).
+        rect = _ff_row_rect(target) if target is not None else None
+        if not rect or _ff_area(rect) < 16:
+            rect = self._ff_cached_box(field, pick)
+        if not rect:
+            logger.warning("[FORM] Desktop choice '%s': option '%s' has no "
+                           "usable box to click", label, pick)
+            return False
+        self._ff_desktop_click(rect, stop_flag)
         time.sleep(0.3)
-        # Only dismiss a list that is STILL open: ESC on a modal form is not
-        # free (it can close the dialog), so it is never sent blind.
-        state = self._ff_desktop_state()
-        still = {name for name, _rect in
-                 _ff_option_texts(state["uia"], state.get("scope"))}
-        if all(name in still for name in names):
-            self._ff_press_escape()
+        if not visual:
+            # Dismiss only what is STILL open, keylessly (A) - the old
+            # synthetic ESC aborted the run itself via the keyboard monitor.
+            self._ff_close_options(field, stop_flag, open_rows=opened)
         return True
 
     @staticmethod
@@ -779,6 +1135,62 @@ class FormFillerDesktopMixin:
         if index is not None and 0 <= index < len(names):
             return names[index]
         return ""
+
+    def _ff_select_option_element(self, row, stop_flag):
+        """C: commit an option row through SelectionItemPattern - no pixel.
+
+        Chromium exposes listbox rows with the pattern; Select() commits the
+        option even when its rect is stale or the list virtualises.  False
+        when the row carries no element or no pattern (canvas rows, quirky
+        providers): the caller falls back to the pixel click.
+        """
+        element = _ff_row_element(row)
+        if element is None or self._ff_halt(stop_flag):
+            return False
+        try:
+            pattern = _ff_cast(
+                element.GetCurrentPattern(_SELECTION_ITEM_PATTERN),
+                "IUIAutomationSelectionItemPattern")
+            pattern.Select()
+            time.sleep(0.25)
+            return True
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------ peek cache
+
+    def _ff_cached_boxes(self, field):
+        """B: the peek-time option boxes, when the control still sits put.
+
+        The peek (enumeration) and the write used to be two independent opens
+        with the peek's rects thrown away; the cache keeps them, and the
+        anchor-equality guard rejects boxes taken from a page that has since
+        moved.  A cached row is only aimed at AFTER the list is re-opened over
+        the same spot - the boxes say WHERE, not THAT, the row is visible.
+        """
+        cache = field.get("_peek_cache") or {}
+        anchor = self._ff_click_anchor(field) or []
+        old = cache.get("anchor") or []
+        if len(anchor) < 4 or len(old) < 4:
+            return None
+        if max(abs(int(a) - int(b)) for a, b in
+               zip(anchor[:4], old[:4])) > 12:
+            return None          # the control moved: cached boxes are stale
+        return cache.get("boxes") or None
+
+    def _ff_cached_box(self, field, name):
+        boxes = self._ff_cached_boxes(field) or {}
+        return boxes.get(name)
+
+    def _ff_cached_rows(self, field):
+        """The cached boxes as option rows (no elements - pixel rail only)."""
+        boxes = self._ff_cached_boxes(field)
+        if not boxes:
+            return []
+        rows = [(name, tuple(rect), _TEXT, None)
+                for name, rect in boxes.items() if rect]
+        rows.sort(key=lambda r: (r[1][1], r[1][0]))
+        return rows
 
     def _ff_write_switch(self, field, value, stop_flag):
         """Settle a CheckBox: click only when it disagrees with the answer."""

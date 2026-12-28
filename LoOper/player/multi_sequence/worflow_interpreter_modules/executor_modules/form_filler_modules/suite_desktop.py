@@ -77,6 +77,41 @@ def test_new_options_ignores_rows_that_were_already_there():
     assert _ff_new_options(before, after, (348, 243, 750, 263)) == []
 
 
+def test_dropup_listitem_rows_are_options_whatever_their_position():
+    """D: a list that opens UPWARD still yields its rows.
+
+    ListItem/MenuItem rows are option rows anywhere on screen; only plain
+    TEXT above the control is screen-reader reflow/announcement noise.  The
+    old below-the-control rule made a drop-up list unreadable - the control
+    then 'opened no option list' and the field failed.
+    """
+    before = [("Tipo de documento", (348, 207, 483, 226))]
+    control = (348, 300, 750, 320)
+    after = before + [
+        ("Pasaporte", (360, 240, 428, 259), 50007, None),     # ListItem ABOVE
+        ("Documento de identidad", (360, 265, 528, 284), 50007, None),
+        ("reflow text", (360, 250, 500, 269), 50020, None),   # TEXT above -> no
+    ]
+    assert [r[0] for r in _ff_new_options(before, after, control)] == [
+        "Pasaporte", "Documento de identidad"]
+
+
+def test_loose_probe_sees_rows_the_strict_filter_rejects():
+    """E: the attempt-parity probe asks 'did ANYTHING new appear'.
+
+    When attempt 1 opened a list whose rows the strict geometry filter
+    rejects (TEXT rendered above the control), the retry click must be
+    skipped - clicking an open list toggles it SHUT and attempt 2 would then
+    see nothing.  The loose probe is what tells the opener it is already open.
+    """
+    before = [("Control", (348, 243, 750, 263))]
+    after = before + [("Pasaporte", (360, 180, 428, 199), 50020, None)]
+    control = (348, 243, 750, 263)
+    assert _ff_new_options(before, after, control) == []   # strict: TEXT above
+    loose = _ff_new_options(before, after, None, ignore_geometry=True)
+    assert [r[0] for r in loose] == ["Pasaporte"]
+
+
 # -------------------------------------------------------------------- answers
 
 def test_placeholder_is_not_an_answer():
