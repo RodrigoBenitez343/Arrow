@@ -738,10 +738,16 @@ class LlamaCppEngine:
             )
             output = result.stdout.strip()
             if not output:
+                # TAIL, not head: llama.cpp stderr opens with load noise
+                # (CUDA init, backend probes, GGUF metadata dump) and the
+                # real failure line (e.g. "clip_init: failed to load model
+                # ...: unknown projector type") is at the END.  A head
+                # slice hid exactly the line that explains the failure.
                 _eng_logger.warning(
-                    "mtmd-cli produced empty output. returncode=%d, stderr: %s",
+                    "mtmd-cli produced empty output. returncode=%d, "
+                    "stderr (tail): %s",
                     result.returncode,
-                    result.stderr[:2000] if result.stderr else "(empty)",
+                    result.stderr[-4000:] if result.stderr else "(empty)",
                 )
             return {
                 "response": _sanitize_response(output),
