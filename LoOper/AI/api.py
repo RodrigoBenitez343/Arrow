@@ -2461,8 +2461,10 @@ async def llamacpp_residency(request: Request):
     HERE -- the gateway is a separate subprocess with its own
     ``_FORCED_RESIDENT``.  The dialog pushes the checkbox state to this
     endpoint; ``{"keep": null}`` hands the decision back to the RAM budget
-    gate.  A gateway that is not running picks the toggle up from config at
-    its own startup instead.
+    gate.  The dialog also pushes the consumption profile (low/mid/high/
+    free) here via ``{"profile": ...}`` -- an absent key leaves it untouched.
+    A gateway that is not running picks both up from config on its own
+    (``load_ai_config`` re-reads the file, so saves need no restart).
     """
     try:
         body = await request.json()
@@ -2471,9 +2473,13 @@ async def llamacpp_residency(request: Request):
     keep = body.get("keep", None) if isinstance(body, dict) else None
     from AI.engine_residency import (
         resident_allowed, resident_forced, set_resident_mode,
+        set_profile, consumption_profile,
     )
     set_resident_mode(None if keep is None else bool(keep))
-    return {"forced": resident_forced(), "allowed": resident_allowed()}
+    if isinstance(body, dict) and "profile" in body:
+        set_profile(body.get("profile"))
+    return {"forced": resident_forced(), "allowed": resident_allowed(),
+            "profile": consumption_profile()}
 
 
 @app.post("/llamacpp/release")

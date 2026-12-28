@@ -2,7 +2,8 @@
 
 The AI Settings dialog can also force the resident set on or off via the
 ``keep_engines_loaded`` toggle in the LLAMA_CPP config block; when set, the
-toggle wins over the RAM budget gate.
+toggle wins over the RAM budget gate.  The newer ``consumption_profile``
+setting (low/mid/high/free) wins over BOTH: see :func:`consumption_profile`.
 
 Laya (encoder) and the embedding server are burst resources: both are loaded
 on first use and stopped once their burst ends, because a resident engine
@@ -85,8 +86,83 @@ def resident_forced():
 def resident_allowed() -> bool:
     """True when the burst engines may be held loaded between requests.
 
-    Returns the AI Settings toggle when set, otherwise the RAM-budget gate.
+    The consumption profile decides first (low = never hold, free = always
+    hold); mid/high fall through to the AI Settings toggle when set, else the
+    RAM-budget gate.
     """
+    profile = consumption_profile()
+    if profile == "low":
+        return False
+    if profile == "free":
+        return True
     if _FORCED_RESIDENT is not None:
         return _FORCED_RESIDENT
     return residents_allowed()
+
+
+# ── Consumption profiles (low / mid / high / free) ───────────────────────
+# The middle ground between the two toggle poles: how eagerly the chain
+# executor may keep engines loaded AHEAD of the node that needs them.  The
+# ladder depth per profile lives here so the executor and the settings dialog
+# agree on one vocabulary.
+PROFILES = ("low", "mid", "high", "free")
+
+#: How many ladder steps ahead mid/high prefetch; low is pure burst (0) and
+#: free preloads at chain start instead (its own path, depth 0).
+LOOKAHEAD_STEPS = {"low": 0, "mid": 1, "high": 3, "free": 0}
+
+_PROFILE_OVERRIDE = None
+
+
+def set_profile(profile):
+    """Force the consumption profile at runtime (dialog push to a process).
+
+    An unknown/empty value clears the override so config decides again.
+    """
+    global _PROFILE_OVERRIDE
+    cleaned = str(profile or "").strip().lower()
+    _PROFILE_OVERRIDE = cleaned if cleaned in PROFILES else None
+
+
+def profile_forced() -> bool:
+    """True when a runtime override is in effect (config would lose)."""
+    return _PROFILE_OVERRIDE is not None
+
+
+def consumption_profile() -> str:
+    """The active consumption profile: always one of :data:`PROFILES`.
+
+    Resolution order: runtime override → ``LLAMA_CPP.consumption_profile`` in
+    config → the legacy ``keep_engines_loaded`` toggle (True=free, False=low)
+    → ``mid`` (the safe middle: lookahead only, holds still gated by RAM).
+    """
+    if _PROFILE_OVERRIDE is not None:
+        return _PROFILE_OVERRIDE
+    try:
+        try:
+            from AI.config_loader import get_consumption_profile
+        except ImportError:
+            from config_loader import get_consumption_profile
+        profile = get_consumption_profile()
+        if profile in PROFILES:
+            return profile
+    except Exception:  # noqa: BLE001 - config is optional at this layer
+        pass
+    try:
+        try:
+            from AI.config_loader import get_keep_engines_loaded
+        except ImportError:
+            from config_loader import get_keep_engines_loaded
+        keep = get_keep_engines_loaded()
+        if keep is True:
+            return "free"
+        if keep is False:
+            return "low"
+    except Exception:  # noqa: BLE001
+        pass
+    return "mid"
+
+
+def lookahead_steps() -> int:
+    """How many ladder steps ahead the executor prefetches for this profile."""
+    return LOOKAHEAD_STEPS.get(consumption_profile(), 1)

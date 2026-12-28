@@ -559,11 +559,12 @@ def run_app():
     # Apply the AI Settings engine-residency toggle before any chain runs.
     try:
         from AI.config_loader import get_keep_engines_loaded
-        from AI.engine_residency import set_resident_mode
+        from AI.engine_residency import consumption_profile, set_resident_mode
         _keep = get_keep_engines_loaded()
         if _keep is not None:
             set_resident_mode(_keep)
             logger.info("Engine residency toggle: keep_engines_loaded=%s", _keep)
+        logger.info("Consumption profile: %s", consumption_profile())
     except Exception:
         pass
 

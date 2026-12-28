@@ -276,3 +276,19 @@ def get_keep_engines_loaded() -> Optional[bool]:
     if s in ("false", "0", "no", "off"):
         return False
     return None
+
+
+def get_consumption_profile() -> Optional[str]:
+    """The AI Settings consumption profile: low/mid/high/free, else None.
+
+    None means "not configured": the caller falls back to the legacy
+    ``keep_engines_loaded`` toggle (True=free, False=low) and finally to the
+    safe default ``mid``.  An unrecognised value is treated as absent - a
+    typo must never silently pin a machine to the burst policy.
+    """
+    cfg = get_llamacpp_config() or {}
+    raw = cfg.get("consumption_profile", None)
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    return s if s in ("low", "mid", "high", "free") else None

@@ -11,6 +11,7 @@ import json
 import time
 import re
 import copy
+import threading
 from ..sequence_player import SequencePlayer
 from ..json_cache import get_sequence
 from ..base_bot import SeleniumBot
@@ -108,6 +109,11 @@ class SequenceExecutor:
         # had open (or the GUI browser): close_web_session must then leave it
         # running instead of quitting it.
         self._web_session_released = False
+        # Serializes browser creation: the chain-start pre-warm thread and
+        # the first web node must never launch two Chromes on one run - the
+        # lock makes one of them create/attach and the other reuse it.
+        self._web_driver_lock = threading.Lock()
+        self._web_prewarm_inflight = False
         # Facts the PLAYER reads after a web sequence node ran: the extracted
         # page items ({port name: value}) and whether the repeating-element set
         # ran out (the 'entity_exhausted' branch verdict).  Reset per replay so
@@ -1318,7 +1324,82 @@ enablecredsspsupport:i:1
     # Shared web browser lifecycle (one Chrome instance per chain run)
     # ------------------------------------------------------------------
 
+    def _driver_lock(self):
+        """The browser-creation lock, created lazily.
+
+        Instances built WITHOUT ``__init__`` (test doubles via ``__new__``,
+        deep copies) would otherwise miss the attribute and crash the
+        wrapper; a fresh lock per instance keeps the serialization intact
+        for every real run.
+        """
+        lock = getattr(self, "_web_driver_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            try:
+                self._web_driver_lock = lock
+            except Exception:  # noqa: BLE001 - a frozen instance still works
+                pass
+        return lock
+
     def _get_or_create_web_driver(self, config):
+        """Return this chain's shared web browser, creating it on first use.
+
+        Serialized by ``_driver_lock()``: the chain-start pre-warm thread
+        and the first web node share ONE launch - whoever takes the lock
+        first creates/attaches the browser, the other reuses the result
+        (a node arriving mid-launch waits only for the remaining launch
+        time, which already started at chain start).
+        """
+        with self._driver_lock():
+            return self._get_or_create_web_driver_locked(config)
+
+    def prewarm_web_browser(self, items):
+        """Start this chain's shared web browser at chain start (background).
+
+        The first web sequence node would otherwise pay the full Chromium
+        launch (~6 s) when it runs; starting the session on a daemon thread
+        overlaps the launch with the chain-start engine warm and the leading
+        non-web nodes.  Isolated/disposable runs keep their disposable
+        browser and are NEVER pre-warmed (playback-while-recording must not
+        inherit a live session); a live or in-flight session makes this a
+        no-op.  Best effort: never raises.
+        """
+        try:
+            if getattr(self, "web_isolated", False):
+                return
+            if not items:
+                return
+            with self._driver_lock():
+                driver = getattr(self, "_web_session_driver", None)
+                if driver is not None and self._web_driver_alive(driver):
+                    return
+                if getattr(self, "_web_prewarm_inflight", False):
+                    return
+                self._web_prewarm_inflight = True
+
+            def _worker():
+                try:
+                    from ..web.engine import replay_config_from_item
+                    config = replay_config_from_item(items[0] or {})
+                    self._get_or_create_web_driver(config)
+                    logger.info(
+                        "Chain-start web browser pre-warm ready "
+                        "(overlapped with chain start)")
+                except Exception as exc:
+                    logger.warning(
+                        "Chain-start web browser pre-warm failed (%s); "
+                        "the first web node will launch the browser itself",
+                        exc)
+                finally:
+                    with self._driver_lock():
+                        self._web_prewarm_inflight = False
+
+            threading.Thread(target=_worker, daemon=True,
+                             name="web-browser-prewarm").start()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Web browser pre-warm skipped: %s", exc)
+
+    def _get_or_create_web_driver_locked(self, config):
         """Return this chain's shared web browser, creating it on first use.
 
         All web sequence nodes of one chain share a single Chrome instance so

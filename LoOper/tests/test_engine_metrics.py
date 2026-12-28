@@ -57,6 +57,7 @@ def test_engine_codes_are_numeric(monkeypatch):
     assert em.engine_code("laya") == 1
     assert em.engine_code("EMBED") == 2
     assert em.engine_code("llama-server") == 3
+    assert em.engine_code("OCR") == 4
     assert em.engine_code("something-else") == 0
 
 

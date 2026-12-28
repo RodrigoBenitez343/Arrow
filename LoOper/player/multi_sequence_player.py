@@ -317,6 +317,21 @@ class MultiSequencePlayer(SeleniumBot):
             except Exception as _pre_exc:
                 logger.debug("Chain preload skipped: %s", _pre_exc)
                 _preload_state = None
+            # Chain-start web browser pre-warm: a chain carrying web_sequence
+            # nodes would otherwise pay the full Chromium launch (~6 s) at
+            # the FIRST web node; start the session here so the launch
+            # overlaps the engine pre-warm above and the leading non-web
+            # nodes.  Top-level runs only (nested imports reuse the parent's
+            # browser), and never isolated/disposable runs (playback while a
+            # web recording captures must not inherit a live session).
+            try:
+                if (getattr(self, "web_sequences", None)
+                        and not getattr(self.sequence_executor,
+                                        "web_isolated", False)):
+                    self.sequence_executor.prewarm_web_browser(
+                        self.web_sequences)
+            except Exception:
+                pass
 
         # Ollama runner cleanup is only useful when this chain actually runs
         # on the Ollama backend AND we are the top-level execution.  Nested
@@ -564,6 +579,18 @@ class MultiSequencePlayer(SeleniumBot):
                                          log_fn=lambda _m: logger.info(_m))
                 except Exception:
                     pass
+            # Consumption-profile lookahead leases (mid/high): the executor
+            # releases them in its own cleanup; this is the belt-and-braces
+            # pass for an exception that escaped execute_workflow.  Both are
+            # idempotent, so a double release is a no-op.
+            try:
+                _pf_state = getattr(self.workflow_executor, '_prefetch_state', None)
+                if _pf_state:
+                    from AI.chain_prefetch import end_chain
+                    end_chain(_pf_state, log_fn=lambda _m: logger.info(_m))
+                    self.workflow_executor._prefetch_state = None
+            except Exception:
+                pass
 
     
     def _play_legacy_chain(self, stop_flag):

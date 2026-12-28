@@ -28,7 +28,7 @@ bc.bootstrap()
 DEFAULT_OUT = bc.LOOPER / "benchmarks" / "report.html"
 
 #: Engine code -> label (see ``AI/engine_metrics.ENGINE_CODES``).
-ENGINES = {1: "laya", 2: "embed", 3: "llama"}
+ENGINES = {1: "laya", 2: "embed", 3: "llama", 4: "ocr"}
 
 #: Kinds whose ``ms`` field is a latency curve.  ``form_field`` and
 #: ``context_trim`` are left out on purpose: each has its own section below and
@@ -169,26 +169,50 @@ def line_chart(series, width=680, height=170, unit="", names=None,
 
 
 def h_bars(items, width=680, bar=22, unit=""):
-    """Horizontal bars: ``[(label, value), ...]`` with the value on the right."""
+    """Horizontal bars: ``[(label, value), ...]`` with the value on the right.
+
+    Overlap-proof at any resolution: the label column is sized to the LONGEST
+    label (and truncated to it), so a long label can never run into the bars;
+    the value text is clamped inside the chart - inside the bar (white) when
+    a full-width bar would otherwise push it out.  Fluid width via viewBox.
+    """
     items = [(str(l), float(v or 0.0)) for l, v in items]
     if not items:
         return '<p class="empty">no samples</p>'
     top = _nice_max(max(v for _, v in items) or 1.0)
-    label_w = 190
-    plot_w = width - label_w - 80
+    # ~6.6 px per char at the 11.5 px bar-label font, plus padding; the
+    # column never eats more than 45% of the chart.
+    label_w = min(max(96, int(max(len(l) for l, _ in items) * 6.6) + 12),
+                  int(width * 0.45))
+    max_chars = max(8, int((label_w - 10) / 6.6))
+    plot_w = width - label_w - 86          # 86 px reserved for the value text
     height = 8 + len(items) * (bar + 8)
-    parts = ['<svg viewBox="0 0 %d %d" width="%d" height="%d" role="img">'
-             % (width, height, width, height)]
+    parts = ['<svg viewBox="0 0 %d %d" width="100%%" style="max-width:%dpx" '
+             'role="img">' % (width, height, width)]
     for index, (label, value) in enumerate(items):
         y = 6 + index * (bar + 8)
         w = max(0.0, plot_w * (value / top))
+        shown = (label if len(label) <= max_chars
+                 else label[:max_chars - 1] + "\u2026")
         parts.append('<text x="0" y="%d" class="bar-label">%s</text>'
-                     % (y + bar - 6, html.escape(label[:34])))
+                     % (y + bar - 6, html.escape(shown)))
         parts.append('<rect x="%d" y="%d" width="%s" height="%d" rx="2" '
                      'fill="#2563eb"/>' % (label_w, y, round(w, 1), bar))
-        parts.append('<text x="%s" y="%d" class="bar-value">%s%s</text>'
-                     % (round(label_w + w + 6, 1), y + bar - 6,
-                        _fmt(value), html.escape(unit)))
+        value_text = "%s%s" % (_fmt(value), html.escape(unit))
+        text_w = 7.0 * len(_fmt(value)) + 6.6 * len(unit) + 10
+        if label_w + w + 6 + text_w <= width:
+            parts.append('<text x="%s" y="%d" class="bar-value">%s</text>'
+                         % (round(label_w + w + 6, 1), y + bar - 6,
+                            value_text))
+        elif w > text_w + 12:
+            parts.append('<text x="%s" y="%d" class="bar-value" '
+                         'style="fill:#fff" text-anchor="end">%s</text>'
+                         % (round(label_w + w - 6, 1), y + bar - 6,
+                            value_text))
+        else:
+            parts.append('<text x="%d" y="%d" class="bar-value" '
+                         'text-anchor="end">%s</text>'
+                         % (width - 2, y + bar - 6, value_text))
     parts.append('</svg>')
     return "".join(parts)
 
@@ -406,16 +430,38 @@ p.meta { color: #62656b; font-size: 12px; margin: 0 0 10px; }
 p.empty { color: #62656b; font-style: italic; margin: 6px 0; }
 .card { border: 1px solid #e3e3e0; border-radius: 6px; padding: 12px;
         background: #fff; margin-bottom: 12px; overflow-x: auto; }
+/* Fluid charts: every SVG carries a viewBox and width:100%, so it scales
+   with the window at ANY resolution instead of colliding at fixed px. */
+svg { display: block; width: 100%; height: auto; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px,
+         1fr)); gap: 12px; align-items: start; }
+.grid2 .card { margin-bottom: 0; }
+.chart-title { font-size: 12px; color: #62656b; margin: 0 0 6px;
+               font-weight: 600; }
 table { border-collapse: collapse; font-size: 12.5px; }
 th, td { text-align: left; padding: 4px 14px 4px 0; border-bottom: 1px solid
          #efefec; white-space: nowrap; }
+/* Long free-text columns wrap instead of forcing a very wide table. */
+th.wrap, td.wrap { white-space: normal; min-width: 160px; max-width: 480px; }
 th { color: #62656b; font-weight: 600; }
-svg { display: block; max-width: 100%; height: auto; }
 .grid { stroke: #e9e9e5; stroke-width: 1; }
 .axis { fill: #8b8f96; font-size: 10px; }
 .bar-label { fill: #17181a; font-size: 11.5px; }
 .bar-value { fill: #62656b; font-size: 11px; }
 .legend text { fill: #62656b; font-size: 10px; }
+details { margin: 4px 0 10px; }
+details summary { cursor: pointer; color: #2563eb; font-size: 12.5px;
+                  margin-bottom: 6px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.chip { background: #f1f1ee; border: 1px solid #e3e3e0; border-radius: 999px;
+        padding: 2px 10px; font-size: 11.5px; color: #17181a;
+        white-space: nowrap; }
+.chip.good { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
+.chip.warn { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+.chip.bad { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+.level-card { border-left: 4px solid #2563eb; }
+.level-card p { margin: 4px 0; font-size: 12.5px; }
+.stats-line { font-size: 12px; color: #62656b; margin: 6px 0 0; }
 footer { margin-top: 40px; color: #8b8f96; font-size: 11.5px; }
 code { background: #f1f1ee; padding: 1px 5px; border-radius: 3px; font-size:
        11.5px; }

@@ -417,11 +417,27 @@ class AISettingsDialog(ModernDialog):
         self.keep_engines_toggle = ModernToggle()
         residency_form.addRow(
             _("Keep AI engines loaded:"), self.keep_engines_toggle)
+        self.consumption_combo = QComboBox()
+        self.consumption_combo.addItem(
+            _("Low - pure burst (unload between nodes)"), "low")
+        self.consumption_combo.addItem(
+            _("Mid - prefetch 1 node ahead"), "mid")
+        self.consumption_combo.addItem(
+            _("High - prefetch 3 nodes ahead"), "high")
+        self.consumption_combo.addItem(
+            _("Free - preload everything at chain start"), "free")
+        self.consumption_combo.setToolTip(_(
+            "How eagerly a chain keeps AI engines loaded ahead of the node "
+            "that needs them. Mid/High warm the next node(s) while a "
+            "non-AI node executes; Free holds every engine for the whole "
+            "chain (fastest, most RAM). Low is pure burst."))
+        residency_form.addRow(_("Consumption profile:"), self.consumption_combo)
         residency_help = QLabel(_(
             "When on, Laya, the embedding server and the generation server stay "
             "loaded between passes (one cold load per pass instead of per "
             "field). Use on machines with enough VRAM/RAM; the RAM budget "
-            "gate is bypassed."))
+            "gate is bypassed. The consumption profile refines this per chain "
+            "run: Low/Free ignore the toggle, Mid/High add lookahead prefetch."))
         residency_help.setWordWrap(True)
         residency_help.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
         residency_form.addRow(residency_help)
@@ -433,6 +449,8 @@ class AISettingsDialog(ModernDialog):
         advanced_layout.addWidget(residency_group)
         self._refresh_gpu_status()
         self.keep_engines_toggle.stateChanged.connect(self._apply_residency_toggle)
+        self.consumption_combo.currentIndexChanged.connect(
+            self._apply_consumption_profile)
 
         advanced_layout.addStretch()
 
@@ -1241,6 +1259,30 @@ class AISettingsDialog(ModernDialog):
         except Exception:
             pass
 
+    def _apply_consumption_profile(self, _index):
+        """Push the profile choice immediately (local + running gateway).
+
+        Mirrors ``_apply_residency_toggle``: the gateway is a separate
+        process, and the consumption profile decides holds THERE too.  The
+        config file is re-read by both processes on every decision, so the
+        push is an immediacy measure, not the source of truth.
+        """
+        profile = self.consumption_combo.currentData() or "mid"
+        try:
+            from AI.engine_residency import set_profile
+            set_profile(profile)
+        except Exception:
+            pass
+        try:
+            requests.post(
+                "http://127.0.0.1:%d/llamacpp/residency" % self.api_port_edit.value(),
+                json={"keep": self.keep_engines_toggle.isChecked(),
+                      "profile": profile},
+                timeout=2,
+            )
+        except Exception:
+            pass
+
     def load_settings(self):
         """Load settings from config file via config_loader"""
         try:
@@ -1265,6 +1307,13 @@ class AISettingsDialog(ModernDialog):
                 self.keep_engines_toggle.blockSignals(True)
                 self.keep_engines_toggle.setChecked(str(keep).strip().lower() in ("true","1","yes","on"))
                 self.keep_engines_toggle.blockSignals(False)
+            profile = str(llamacpp.get("consumption_profile", "") or "").strip().lower()
+            if profile in ("low", "mid", "high", "free"):
+                idx = self.consumption_combo.findData(profile)
+                if idx >= 0:
+                    self.consumption_combo.blockSignals(True)
+                    self.consumption_combo.setCurrentIndex(idx)
+                    self.consumption_combo.blockSignals(False)
         except Exception:
             # Fallback to environment variables
             self.api_port_edit.setValue(int(os.getenv("API_PORT", "8000")))
@@ -1330,6 +1379,8 @@ class AISettingsDialog(ModernDialog):
             # Preserve and update the LLAMA_CPP block with the residency toggle.
             _llamacpp = dict(config.get("LLAMA_CPP") or {})
             _llamacpp["keep_engines_loaded"] = self.keep_engines_toggle.isChecked()
+            _llamacpp["consumption_profile"] = (
+                self.consumption_combo.currentData() or "mid")
             config["LLAMA_CPP"] = _llamacpp
 
             config.update({

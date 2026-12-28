@@ -252,6 +252,17 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
         # stall, error, or normal completion).
         _mcp_cleanup_enter()
         self._cleanup_done = False  # reset for this execution
+        # Consumption-profile lookahead (mid/high): build the execution ladder
+        # once per run so the prefetch can warm the engines the next nodes
+        # need while a non-AI node executes.  low/free arm nothing (None).
+        try:
+            from AI.chain_prefetch import start_chain
+            self._prefetch_state = start_chain(
+                self.workflow_graph,
+                log_fn=lambda _m: logger.info(_m),
+            )
+        except Exception:
+            self._prefetch_state = None
         # An orchestrator whose goal ended unfulfilled with no 'route' handoff
         # wired must fail the run — silently reporting success hides the honest
         # stop reason from the caller (and the agent repeats the dead end).
@@ -597,6 +608,17 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
                 continue
             
             node = self.workflow_graph[current_node_id]
+            # Lookahead prefetch hook (consumption profiles mid/high): while
+            # THIS node runs, warm the engines the next ladder nodes need.
+            # Best effort — never blocks or fails the node.
+            try:
+                _pf_state = getattr(self, '_prefetch_state', None)
+                if _pf_state:
+                    from AI.chain_prefetch import before_node
+                    before_node(_pf_state, current_node_id,
+                                self.workflow_graph)
+            except Exception:
+                pass
             logger.info(f"Executing node {current_node_id} (type: {node['type']})")
             chain_logger.info(f"EXECUTING NODE: {current_node_id} (Type: {node['type']})")
             try:
@@ -1345,6 +1367,17 @@ class WorkflowExecutor(DependenciesMixin, SequenceMixin, ConditionalMixin, LLMMi
         if getattr(self, '_cleanup_done', False):
             return
         self._cleanup_done = True
+
+        # Drop any consumption-profile lookahead leases this run took
+        # (embedding/Laya holds, the generation pre-start lease).  Idempotent.
+        try:
+            _pf_state = getattr(self, '_prefetch_state', None)
+            if _pf_state:
+                from AI.chain_prefetch import end_chain
+                end_chain(_pf_state, log_fn=lambda _m: logger.info(_m))
+                self._prefetch_state = None
+        except Exception:
+            pass
 
         # Task 13: Clear context nodes with clear_on_finish=true after chain finishes.
         # This resets the agent's memory between sessions so the next interaction

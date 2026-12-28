@@ -24,9 +24,19 @@ from AI.llama_cpp_engine import LlamaCppEngine
 
 
 @pytest.fixture(autouse=True)
-def _reset_residency():
+def _reset_residency(monkeypatch):
     """Keep this module hermetic: another module's gateway startup may have
-    forced ``_FORCED_RESIDENT`` from the real config before these tests run."""
+    forced ``_FORCED_RESIDENT`` from the real config before these tests run.
+
+    The consumption profile is pinned to the legacy gate as well: on a dev
+    machine the real config.json forces ``free`` (toggle on), which would
+    short-circuit every budget / forced-toggle assertion below.  The profile
+    semantics themselves are covered by test_chain_prefetch.py.
+    """
+    import AI.config_loader as config_loader
+    monkeypatch.setattr(config_loader, "get_consumption_profile", lambda: None)
+    monkeypatch.setattr(config_loader, "get_keep_engines_loaded", lambda: None)
+    monkeypatch.setattr(residency, "_PROFILE_OVERRIDE", None)
     yield
     residency.set_resident_mode(None)
 

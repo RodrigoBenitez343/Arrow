@@ -40,7 +40,8 @@ KINDS = ("engine_load", "engine_unload", "engine_start", "forward",
 #: Engines as NUMBERS: a sample cannot carry a name (numeric-only rule), and
 #: "which engine paid that millisecond" is the first question anyone asks of
 #: this log.  0 = unknown.
-ENGINE_CODES = {"laya": 1, "embed": 2, "llama": 3, "llama-server": 3}
+ENGINE_CODES = {"laya": 1, "embed": 2, "llama": 3, "llama-server": 3,
+                "ocr": 4}
 
 
 def engine_code(name: str) -> int:
