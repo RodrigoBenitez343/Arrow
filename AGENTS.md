@@ -28,6 +28,14 @@ all reasoning, file writes and commits BEFORE sending " -sleep ", then run
 the sync from the terminal; the conversation resumes when the user wakes
 the model.
 
+Observed (2026-12-28 test): the server answers " -sleep " with HTTP 200 and
+"the model is asleep: its engine is unloaded and its VRAM and RAM are free.
+send any message to load it again" — /v1/models then shows status
+"unloaded", and ANY subsequent request (including the agent's own next
+reasoning step) auto-reloads the engine, so the turn continues without a
+manual wake.  Chain sleep + sync in ONE terminal command so the sync runs
+while the engine is down even if the turn cannot reason in between.
+
 ## Committing shipped work
 
 Right after a set of modifications is ready to ship, commit it with a
