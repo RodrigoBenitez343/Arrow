@@ -41,6 +41,7 @@ import re
 import time
 
 from .common import (
+    _ff_option_exact,
     _ff_option_match,
     log_block,
     log_table,
@@ -1201,13 +1202,15 @@ class FormFillerDesktopMixin:
 
     # ---------------------------------------------------------------- write
 
-    def _ff_write_desktop(self, field, value, stop_flag, driver=None):
+    def _ff_write_desktop(self, field, value, stop_flag, driver=None,
+                          evidence=None):
         """Write *value* through the control's own family rail."""
         kind = str(field.get("kind") or "text").lower()
         if kind == "switch":
             return self._ff_write_switch(field, value, stop_flag)
         if kind == "choice":
-            return self._ff_write_choice(field, value, stop_flag)
+            return self._ff_write_choice(field, value, stop_flag,
+                                         evidence=evidence)
         return self._ff_write_text(field, value, stop_flag)
 
     def _ff_write_text(self, field, value, stop_flag):
@@ -1248,15 +1251,20 @@ class FormFillerDesktopMixin:
             logger.error("[FORM] Desktop write failed for '%s': %s", label, exc)
             return False
 
-    def _ff_write_choice(self, field, value, stop_flag):
-        """Commit the option the answer names (opening the list when needed)."""
+    def _ff_write_choice(self, field, value, stop_flag, evidence=None):
+        """Commit the option the answer names (opening the list when needed).
+
+        The pick is resolved against the control's REAL options by
+        ``_ff_resolve_choice_pick`` - the desktop twin of the web combo rail -
+        so the SOURCE (the field's evidence) chooses the option, not a loose
+        mechanical match on the extractor's answer.
+        """
         label = field.get("label") or ""
         boxes = field.get("option_boxes") or {}
         if boxes:
             # A radio group: every option is already on screen.
             names = list(boxes)
-            pick = (_ff_option_match(value, names)
-                    or self._ff_pick_option_semantically(label, value, names))
+            pick = self._ff_resolve_choice_pick(label, value, names, evidence)
             if not pick:
                 self._ff_log_unmatched(label, value, names)
                 return False
@@ -1281,8 +1289,7 @@ class FormFillerDesktopMixin:
                            "option list - nothing to pick", label)
             return False
         names = [_ff_row_name(r) for r in opened]
-        pick = (_ff_option_match(value, names)
-                or self._ff_pick_option_semantically(label, value, names))
+        pick = self._ff_resolve_choice_pick(label, value, names, evidence)
         if not pick:
             self._ff_log_unmatched(label, value, names)
             if not visual:
@@ -1312,6 +1319,43 @@ class FormFillerDesktopMixin:
             # synthetic ESC aborted the run itself via the keyboard monitor.
             self._ff_close_options(field, stop_flag, open_rows=opened)
         return True
+
+    def _ff_resolve_choice_pick(self, label, value, names, evidence):
+        """Pin the answer onto one of the control's REAL options ('' if none).
+
+        The desktop twin of the web combo rail (``_ff_resolve_combo_option``).
+        Rails, in order: the answer IS an option verbatim; the SOURCE picks -
+        Laya scores the field's evidence slice against the option list, so
+        'about 3 years' lands on '2-5 years' instead of the extractor's loose
+        paraphrase; the mechanical / answer-based fallbacks; '' when nothing
+        resolves, and the caller leaves the field rather than commit a
+        fabricated pick.  The old rail clicked whatever ``_ff_option_match``
+        contained, so a garbage answer landed silently (live: a dropdown
+        committed '1-2 years' off a degraded corpus).
+        """
+        names = [str(n) for n in (names or []) if str(n).strip()]
+        if not names:
+            return ""
+        if _ff_option_exact(value, names):
+            return _ff_option_match(value, names)
+        try:
+            from AI.laya_hooks import choose_option_by_source
+            # A learned answer arrives with NO evidence (the fast-path skips the
+            # probe), so - exactly as on the web rail - the VALUE is its own
+            # source of truth for its own field.
+            _slice = self._ff_source_slice(evidence, value) or str(value or "")
+            _idx, _answered = choose_option_by_source(label, _slice, names)
+            if _idx is not None and 0 <= _idx < len(names):
+                log_block(
+                    logger, logging.INFO, "Form Choice: %s" % label,
+                    "the source %r picks the option %r"
+                    % (_slice[:80], str(names[_idx])),
+                )
+                return str(names[_idx])
+        except Exception as exc:
+            logger.debug("[FORM] Desktop source pick failed: %s", exc)
+        return (_ff_option_match(value, names)
+                or self._ff_pick_option_semantically(label, value, names))
 
     @staticmethod
     def _ff_log_unmatched(label, value, names):

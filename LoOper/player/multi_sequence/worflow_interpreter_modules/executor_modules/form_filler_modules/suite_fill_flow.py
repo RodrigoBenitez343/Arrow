@@ -996,3 +996,48 @@ def test_learned_combo_answer_without_evidence_is_still_pinned(monkeypatch):
         field, "Buenos Aires", "", "Location (city)*", None)
     assert seen["source"] == "Buenos Aires"   # the record IS the source
     assert got == "Buenos Aires, Buenos Aires Province, Argentina"
+
+
+def test_desktop_choice_pick_mirrors_the_web_source_rail(monkeypatch):
+    """The desktop twin of the web combo rail (``_ff_resolve_combo_option``):
+    a choice field's pick is pinned against the control's REAL options by
+    scoring the field's EVIDENCE, not by clicking whatever the extractor's
+    answer loosely matched.  'about 3 years' must land on '2-5 years' through
+    the source; an answer that IS an option goes in verbatim without the
+    engine; a garbage answer no rail can place resolves to '' - the field is
+    left alone, never a fabricated pick (live: a dropdown committed '1-2
+    years' off a degraded corpus)."""
+    from AI import laya_hooks
+    h = _Harness()
+    opts = ["Select one", "Less than 1 year", "1-2 years", "2-5 years",
+            "More than 5 years"]
+
+    # 1. A partial answer is not an option: the SOURCE picks '2-5 years'.
+    seen = {}
+
+    def _pick(q, s, o):
+        seen["source"] = s
+        return 3, True       # the option at index 3: '2-5 years'
+
+    monkeypatch.setattr(laya_hooks, "choose_option_by_source", _pick)
+    got = h._ff_resolve_choice_pick(
+        "Duration of symptoms", "about 3 years", opts,
+        "Duration of symptoms: about 3 years")
+    assert got == "2-5 years"
+    assert "about 3 years" in seen["source"]   # the evidence is what is scored
+
+    # 2. An answer that IS an option lands verbatim - no engine call.
+    def _no_engine(q, s, o):
+        raise AssertionError("the verbatim rail must not consult the engine")
+
+    monkeypatch.setattr(laya_hooks, "choose_option_by_source", _no_engine)
+    assert h._ff_resolve_choice_pick(
+        "Duration of symptoms", "2-5 years", opts, "evidence") == "2-5 years"
+
+    # 3. No rail can place a garbage answer: '' (leave the field), not a pick.
+    monkeypatch.setattr(laya_hooks, "choose_option_by_source",
+                        lambda q, s, o: (None, True))
+    monkeypatch.setattr(laya_hooks, "choose_option",
+                        lambda q, a, o: (None, False))
+    assert h._ff_resolve_choice_pick(
+        "Duration of symptoms", "banana", opts, "banana") == ""

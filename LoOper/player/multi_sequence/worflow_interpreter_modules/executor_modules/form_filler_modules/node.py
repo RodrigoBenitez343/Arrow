@@ -140,10 +140,17 @@ class FormFillerNodeMixin:
         return str((getattr(self, "_ff_pass_cfg", None) or {}).get("mode")
                    or "web").strip().lower()
 
-    def _ff_write(self, field, value, stop_flag, driver=None):
-        """Write one value into one field (substrate picked by the mode)."""
+    def _ff_write(self, field, value, stop_flag, driver=None, evidence=None):
+        """Write one value into one field (substrate picked by the mode).
+
+        *evidence* is the field's retrieved source slice.  The DESKTOP choice
+        rail needs it to resolve a pick against the page's options by SOURCE
+        (the web twin resolves a combo BEFORE the write, so it needs nothing
+        here); the web / text / switch rails simply ignore it.
+        """
         if self._ff_mode() == "desktop":
-            return self._ff_write_desktop(field, value, stop_flag, driver)
+            return self._ff_write_desktop(field, value, stop_flag, driver,
+                                          evidence=evidence)
         return self._ff_write_web(field, value, stop_flag, driver)
 
     def _ff_read(self, field, stop_flag, driver=None):
@@ -1551,7 +1558,7 @@ class FormFillerNodeMixin:
                     continue
 
             # 3c. WRITE into the field's OWN target (runtime-owned binding)
-            wrote = self._ff_write(field, value, stop_flag)
+            wrote = self._ff_write(field, value, stop_flag, evidence=evidence)
             # Read-back only feeds the verify pass — skip it when disabled.
             read_back = (
                 self._ff_read(field, stop_flag)
@@ -1586,7 +1593,9 @@ class FormFillerNodeMixin:
                         "the write is retried once (no re-ask)"
                         % str(value or "")[:80],
                     )
-                    wrote = bool(self._ff_write(field, value, stop_flag)) or wrote
+                    wrote = bool(
+                        self._ff_write(field, value, stop_flag,
+                                       evidence=evidence)) or wrote
                     read_back = self._ff_read(field, stop_flag)
                     landed = (read_back or "").strip()
                     if (not landed

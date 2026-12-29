@@ -455,7 +455,8 @@ class FormFillerRepairMixin:
                         "correct" % value,
                     )
                     break
-                if not self._ff_write(field, value, stop_flag, driver):
+                if not self._ff_write(field, value, stop_flag, driver,
+                                      evidence=evidence):
                     # The page REFUSED this value (a typed input clears it) -
                     # keep the honest status and let the next attempt try again.
                     log_block(
