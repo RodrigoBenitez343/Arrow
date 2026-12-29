@@ -1,6 +1,8 @@
 """The desktop substrate: window pick, option diff, toggle answers."""
 
 from .desktop import (
+    _ff_field_identity,
+    _ff_merge_swept,
     _ff_new_options,
     _ff_pick_fields,
     _ff_placeholder_like,
@@ -110,6 +112,32 @@ def test_loose_probe_sees_rows_the_strict_filter_rejects():
     assert _ff_new_options(before, after, control) == []   # strict: TEXT above
     loose = _ff_new_options(before, after, None, ignore_geometry=True)
     assert [r[0] for r in loose] == ["Pasaporte"]
+
+
+# ------------------------------------------------------- below-the-fold sweep
+
+def test_field_identity_prefers_the_real_automation_id():
+    """The positional 'uia_N' ids are per-scan (a second viewport re-numbers
+    them), so they cannot identify a field across sweeps - label+kind does."""
+    assert _ff_field_identity({"id": "dob", "label": "x"}) == ("id", "dob")
+    assert _ff_field_identity(
+        {"id": "uia_3", "label": " X ", "kind": "text"}) == ("lbl", "x", "text")
+
+
+def test_sweep_merge_drops_repeats_and_keeps_reading_order():
+    """A control seen in two viewports is merged once; new fields join at the
+    end - the sweep goes strictly down, so insertion order IS reading order."""
+    base = [{"id": "a", "label": "A"},
+            {"id": "uia_1", "label": "B", "kind": "text"}]
+    scanned = [{"id": "a", "label": "A"},                        # same control
+               {"id": "b", "label": "C"},                        # new
+               {"id": "uia_1", "label": "B", "kind": "text"},    # same pseudo-id
+               {"id": "uia_9", "label": "D", "kind": "text"}]    # new
+    merged = _ff_merge_swept(base, scanned)
+    assert [f["id"] for f in merged] == ["a", "uia_1", "b", "uia_9"]
+    # ...and the same two questions in different kinds stay distinct.
+    assert _ff_field_identity({"id": "", "label": "Q", "kind": "text"}) != \
+        _ff_field_identity({"id": "", "label": "Q", "kind": "choice"})
 
 
 # -------------------------------------------------------------------- answers

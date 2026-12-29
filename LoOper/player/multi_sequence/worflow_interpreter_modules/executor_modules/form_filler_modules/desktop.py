@@ -71,6 +71,11 @@ _TOGGLE_PATTERN = 10015
 _SELECTION_ITEM_PATTERN = 10010
 _EXPAND_COLLAPSE_PATTERN = 10005
 _EXPANDED = 1
+# Scroll ids, verified against the same typelib (UIA_ScrollPatternId /
+# UIA_ScrollItemPatternId).  SetScrollPercent takes 0-100 doubles; a negative
+# Current*ScrollPercent means "not reported".
+_SCROLL_PATTERN = 10004
+_SCROLL_ITEM_PATTERN = 10017
 
 # A top-level window smaller than this is a palette/tooltip, not a form.
 _MIN_WINDOW_W = 300
@@ -89,6 +94,12 @@ _OPTION_GAP_PX = 6        # an option row starts at/below the control's top
 _VISUAL_BUDGET_S = 25.0
 _VISUAL_GATEWAY_URL = "http://127.0.0.1:8000"
 _VISUAL_LOCATE_MODEL = "LocateAnything-3B-Q8_0.gguf"
+
+# The below-the-fold sweep: one viewport of content per step, capped by steps
+# AND budget so a runaway page cannot stall the node.
+_SWEEP_MAX_STEPS = 12
+_SWEEP_SETTLE_S = 0.3      # let the re-render finish before the next scan
+_SWEEP_BUDGET_S = 30.0
 
 # A browser announces state changes to screen readers inside the SAME tree
 # ('option Pasaporte, selected.' / '... 4 results available.').  Such a line is
@@ -645,7 +656,35 @@ def _ff_truthy(text):
     if t.startswith(("no", "false", "nope", "nunca", "never", "off", "n/a")):
         return False
     return t.startswith(("yes", "true", "si", "sí", "y", "1", "on", "x",
-                         "acepto", "accept", "agree", "check"))
+                        "acepto", "accept", "agree", "check"))
+
+
+def _ff_field_identity(field):
+    """Dedup key of a field across sweep viewports: its REAL automation id,
+    else label+kind.  The positional 'uia_N' ids are per-scan (a second
+    viewport re-numbers them), so they cannot identify a field across scans;
+    two genuinely different questions sharing one label collapse - the same
+    limitation ``_ff_desktop_control``'s name matching already has."""
+    fid = str(field.get("id") or "")
+    if fid and not fid.startswith("uia_"):
+        return ("id", fid)
+    return ("lbl", str(field.get("label") or "").strip().lower(),
+            str(field.get("kind") or ""))
+
+
+def _ff_merge_swept(base, scanned):
+    """``base`` first (the form's reading order), then the scanned fields it
+    has not seen yet - a control found in two viewports is merged, not
+    duplicated."""
+    known = {_ff_field_identity(f) for f in base}
+    merged = list(base)
+    for field in scanned:
+        ident = _ff_field_identity(field)
+        if ident in known:
+            continue
+        known.add(ident)
+        merged.append(field)
+    return merged
 
 
 class FormFillerDesktopMixin:
@@ -693,6 +732,144 @@ class FormFillerDesktopMixin:
         state["fields"] = fields
         return fields
 
+    # ------------------------------------------------- below-the-fold sweep
+
+    @staticmethod
+    def _ff_scroll_pattern(element):
+        """The element's ScrollPattern, or None (no element / no pattern)."""
+        if element is None:
+            return None
+        try:
+            return _ff_cast(element.GetCurrentPattern(_SCROLL_PATTERN),
+                            "IUIAutomationScrollPattern")
+        except Exception:
+            return None
+
+    @staticmethod
+    def _ff_on_screen(element):
+        try:
+            if bool(element.CurrentIsOffscreen):
+                return False
+        except Exception:
+            return True
+        return _ff_visible(element) is not None
+
+    def _ff_sweep_below_fold(self, state, fields, stop_flag=None):
+        """Merge in the fields the first viewport hides below the fold.
+
+        UIA keeps the WHOLE document tree, but the enumeration only sees the
+        viewport (``_ff_visible`` drops off-screen controls), so a form taller
+        than its window used to be filled 'all in sight' while every
+        below-the-fold field stayed empty.  After the window pick, scroll the
+        form's scrollable scope one viewport per step and merge the fresh
+        scans (``_ff_merge_swept``), until the position pins at the bottom or
+        the step/budget caps hit; the original scroll position is restored
+        afterwards (best effort).  No ScrollPattern -> today's viewport-only
+        behaviour.
+        """
+        uia = state.get("uia")
+        scope = state.get("scope")
+        if uia is None or scope is None or not fields:
+            return fields
+        scroll = (self._ff_scroll_pattern(scope)
+                  or self._ff_scroll_pattern(state.get("window")))
+        if scroll is None:
+            return fields
+        try:
+            if not bool(scroll.CurrentVerticallyScrollable):
+                return fields
+            view = float(scroll.CurrentVerticalViewSize or 0.0)
+            if not (0.0 < view < 100.0):
+                return fields          # the whole form already fits in view
+            # One viewport of CONTENT is this much of the scrollable RANGE
+            # (range = content - viewport): view/(100-view) per cent.
+            step = max(5.0, view * 100.0 / max(1.0, 100.0 - view))
+            v0 = float(scroll.CurrentVerticalScrollPercent)
+            h0 = float(scroll.CurrentHorizontalScrollPercent)
+            merged = list(fields)
+            deadline = time.time() + _SWEEP_BUDGET_S
+            for _step in range(_SWEEP_MAX_STEPS):
+                if self._ff_halt(stop_flag) or time.time() > deadline:
+                    break
+                before = float(scroll.CurrentVerticalScrollPercent)
+                try:
+                    scroll.SetScrollPercent(
+                        h0 if h0 >= 0 else -1.0,
+                        min(100.0, (before if before >= 0 else 0.0) + step))
+                except Exception:
+                    break
+                time.sleep(_SWEEP_SETTLE_S)
+                merged = _ff_merge_swept(merged, _ff_control_fields(uia, scope))
+                after = float(scroll.CurrentVerticalScrollPercent)
+                if before < 0 or after <= before + 0.5:
+                    break               # pinned: the bottom was reached
+            if v0 >= 0:                 # restore where the form was found
+                try:
+                    scroll.SetScrollPercent(h0 if h0 >= 0 else -1.0, v0)
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.debug("[FORM] scroll sweep failed: %s", exc)
+        if len(merged) > len(fields):
+            log_block(logger, logging.INFO, "Form Filler",
+                      "swept %d field(s) in below the first viewport: %d "
+                      "total across the form" % (len(merged) - len(fields),
+                                                 len(merged)))
+        return merged
+
+    def _ff_scroll_into_view(self, control, state):
+        """Bring an off-screen control into the viewport before manipulating.
+
+        A swept form is taller than its window: a field below the fold has a
+        clipped or off-screen box, and clicking it would hit whatever is
+        painted there.  Tiers: ScrollItemPattern.ScrollIntoView() on the
+        element itself (Chromium/Win32 expose it for list items and web
+        controls), else an estimated SetScrollPercent step on the form's
+        scrollable scope.  On failure the caller keeps today's behaviour (the
+        recorded box).
+        """
+        try:
+            if not bool(control.CurrentIsOffscreen):
+                return True
+        except Exception:
+            return True          # cannot tell: assume visible (old behaviour)
+        try:
+            pattern = _ff_cast(
+                control.GetCurrentPattern(_SCROLL_ITEM_PATTERN),
+                "IUIAutomationScrollItemPattern")
+            pattern.ScrollIntoView()
+            time.sleep(0.2)
+            if self._ff_on_screen(control):
+                return True
+        except Exception:
+            pass
+        try:
+            scroll = (self._ff_scroll_pattern(state.get("scope"))
+                      or self._ff_scroll_pattern(state.get("window")))
+            if scroll is None or not bool(scroll.CurrentVerticallyScrollable):
+                return False
+            crect, srect = _ff_rect(control), _ff_rect(state.get("scope"))
+            if not crect or not srect or srect[3] <= srect[1]:
+                return False
+            view_h = float(srect[3] - srect[1])
+            center_y = (crect[1] + crect[3]) // 2
+            if center_y > srect[3]:            # below the fold
+                over, direction = float(center_y - srect[3]), 1.0
+            elif center_y < srect[1]:          # scrolled past above
+                over, direction = float(srect[1] - center_y), -1.0
+            else:
+                return False     # flagged off-screen but its box is in view
+            pct = max(1.0, min(100.0, over * 100.0 / view_h))
+            cur = float(scroll.CurrentVerticalScrollPercent)
+            hcur = float(scroll.CurrentHorizontalScrollPercent)
+            target = (cur + direction * pct) if cur >= 0 else direction * pct
+            scroll.SetScrollPercent(hcur if hcur >= 0 else -1.0,
+                                    max(0.0, min(100.0, target)))
+            time.sleep(0.25)
+            return self._ff_on_screen(control)
+        except Exception:
+            return False
+
     def _ff_desktop_scope(self):
         return self._ff_desktop_state().get("scope")
 
@@ -715,10 +892,17 @@ class FormFillerDesktopMixin:
         return named
 
     def _ff_click_anchor(self, field):
-        """The box to click in order to hit *field*'s control."""
+        """The box to click in order to hit *field*'s control.
+
+        An off-screen control (a swept form is taller than its window) is
+        scrolled into view FIRST, so the returned box is a real clickable
+        position - every manipulation path (write, open, peek, close) aims
+        through this anchor.
+        """
         state = self._ff_desktop_state()
         control = self._ff_desktop_control(field)
         if control is not None:
+            self._ff_scroll_into_view(control, state)
             window_rect = _ff_rect(state.get("window")) if state.get("window") \
                 else None
             box = (_ff_parent_rect(state["uia"], control, window_rect)
@@ -740,6 +924,16 @@ class FormFillerDesktopMixin:
         fields = state.get("fields")
         if fields is None:
             fields = self._ff_desktop_pick(state)
+        if fields and not state.get("_swept"):
+            # The first viewport is NOT the whole form: UIA keeps the whole
+            # tree but the enumeration only sees the viewport, so a form
+            # taller than its window used to be filled 'all in sight' while
+            # every below-the-fold field stayed empty.  Sweep down and merge
+            # before filling; the manipulation paths scroll each control into
+            # view through ``_ff_click_anchor``.
+            fields = self._ff_sweep_below_fold(state, fields, stop_flag)
+            state["fields"] = fields
+            state["_swept"] = True
         if not fields:
             log_block(logger, logging.WARNING, "Form Filler",
                       "no fillable control in any window: UI Automation sees "
