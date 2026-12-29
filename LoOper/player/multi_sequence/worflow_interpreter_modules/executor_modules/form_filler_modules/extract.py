@@ -290,10 +290,18 @@ def _ff_option_literal(evidence, options):
 
 
         # page's own option shape is the only source of truth.
+        #
+        # The unit is REQUIRED next to the number (live Dec 28: the corpus
+        # block label 'Knowledge1:' put a bare '1' at the head of the
+        # material, the band backstop read it as a duration and wrote
+        # '1-2 years' for a form whose real answer line ('about 3 years')
+        # the retrieval had MISSED - a fabricated pick out of garbage).
+        # Structural digits - block labels, '[Turn 1]', a date of birth -
+        # carry no unit and can never resolve a band; a bare number is
+        # already covered by the verbatim rail above (a grade list's '3'
+        # IS the option text).
 
-
-
-        m = re.search(r"(\d+(?:\.\d+)?)\s*(?:years|year|yrs|months|month)?",
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(?:years|year|yrs|months|month)\b",
 
 
 

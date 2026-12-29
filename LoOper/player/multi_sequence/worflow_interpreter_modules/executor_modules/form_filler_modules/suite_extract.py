@@ -485,6 +485,27 @@ def test_the_band_backstop_reads_the_material_number_not_the_pack_header(monkeyp
     assert got == "2-5 years"
 
 
+def test_band_backstop_requires_a_unit_not_a_structural_digit():
+    """Live Dec 28: the corpus block label 'Knowledge1:' put a bare '1' at the
+    head of the material; the band backstop read it as a duration and wrote
+    '1-2 years' for a form whose real answer line ('about 3 years') the
+    retrieval had MISSED - a fabricated pick out of garbage evidence.  Two
+    promises: structural digits (block labels, '[Turn 1]', a date of birth)
+    never resolve a band, and a block label must not shadow the material's
+    real number when the answer line IS there."""
+    from . import extract as _ex
+    opts = ["Less than 1 year", "1-2 years", "2-5 years", "More than 5 years"]
+    garbage = ("Knowledge1:\n"
+               "- User query: Name: Jordan ARivera\n"
+               "- [History] Date of birth: 1987-04-12\n"
+               "- [History] [Turn 1]\n"
+               " [sep] Knowledge2:\n"
+               "- [History] Date of birth: 1987-04-12")
+    assert _ex._ff_option_literal(garbage, opts) == ""
+    material = garbage + "\n- [History] Duration of symptoms: about 3 years"
+    assert _ex._ff_option_literal(material, opts) == "2-5 years"
+
+
 def test_a_choice_keeps_the_whole_reply_not_just_the_first_line(monkeypatch):
     """A small model often puts the QUESTION on its first line and the answer
     below; keeping only the first line handed the choice rail a question echo
