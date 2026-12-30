@@ -688,6 +688,16 @@ def _painter_icon_form_filler(size: int) -> QIcon:
 
 _ICON_CACHE = {}
 
+#: The node types _fallback_node_icon actually draws.  Anything else is not a
+#: node type at all, and get_node_icon must say so with a NULL icon: callers
+#: that offer their own glyph (FloatDockBar, the library tab row) test
+#: isNull() before falling back, and an empty-but-non-null pixmap silently
+#: defeated that check - a button with no icon at all.
+_FALLBACK_GLYPHS = frozenset((
+    'conditional', 'llm', 'chain_import', 'web_sequence', 'sequence',
+    'action', 'record',
+))
+
 #: Shared node-card metrics. The toolbar cards and the chains-library cards
 #: use the same row height, glyph size, corner radius and label size, so the
 #: two panels read as one list style.
@@ -745,7 +755,13 @@ def get_node_icon(node_type: str, size: int) -> QIcon:
             'output': _painter_icon_output,
         }
         maker = painter_map.get(node_type)
-        icon = maker(size) if maker else _fallback_node_icon(node_type, size, pad=2)
+        if maker:
+            icon = maker(size)
+        elif node_type in _FALLBACK_GLYPHS:
+            icon = _fallback_node_icon(node_type, size, pad=2)
+        else:
+            # Not a node type: NULL, so the caller's own fallback answers.
+            icon = QIcon()
     _ICON_CACHE[key] = icon
     return icon
 

@@ -1358,7 +1358,7 @@ class ChainsLibrary(QWidget):
             ('context', 'DATABASE',      _("Context"),   CONTEXT_NODE_COLOR),
             ('code',  'CODE',          _("Code"),      CODE_NODE_COLOR),
             ('web_sequence', 'GLOBE', _("Web Sequences"), WEB_SEQUENCE_COLOR),
-            (None, 'WORLD',         _("Public"),      ACCENT_COLOR),
+            (None, 'CLOUD',         _("Public"),      ACCENT_COLOR),
         ]
 
         self._sequences_tab_btn = _make_tab_btn(*_tab_icons[0], is_checked=False)

@@ -41,7 +41,7 @@ COLLECTION_ITEMS = (
     ('context', 'context', _("Context")),
     ('code', 'code', _("Code")),
     ('web_seq', 'web_sequence', _("Web Sequences")),
-    ('public', 'WORLD', _("Public")),
+    ('public', 'CLOUD', _("Public")),
 )
 
 BUTTON_SIZE = 40
