@@ -203,6 +203,48 @@ class RegistryJob(QThread):
             self.done.emit(self._task, {"ok": False, "message": str(exc)})
 
 
+class StatusCheckJob(QThread):
+    """Off-thread API status check: the dialog thread never waits on a probe.
+
+    The gateway health is a real HTTP call and the model list walks the
+    models dir; both run here and land on the dialog through queued
+    signals - the local half (binaries + GGUFs) is emitted first because
+    it needs no server, the probe when it answers.
+    """
+
+    local_ready = pyqtSignal(str, list)  # (engine line, model names)
+    gateway_ready = pyqtSignal(str)      # gateway status line
+
+    def __init__(self, port):
+        super().__init__()
+        self._port = int(port)
+
+    def run(self):
+        binaries = _bundled_binaries()
+        if binaries:
+            engine_line = _("llama.cpp engine: {names} found").format(
+                names=", ".join(binaries))
+        else:
+            engine_line = _(
+                "llama.cpp engine: no bundled binaries found (AI/bin) - "
+                "the default API cannot start")
+        self.local_ready.emit(engine_line, _local_model_names())
+
+        gateway_line = ""
+        try:
+            health_url = f"http://localhost:{self._port}/health"
+            health_data = requests.get(health_url, timeout=5).json()
+            if health_data.get("status") == "healthy":
+                gateway_line = _("Gateway: healthy (port {port})").format(
+                    port=self._port)
+            else:
+                gateway_line = _("Gateway: status {status}").format(
+                    status=health_data.get("status"))
+        except Exception:
+            gateway_line = _("Gateway: not running")
+        self.gateway_ready.emit(gateway_line)
+
+
 class ProviderJob(QThread):
     """Off-thread model listing / connection test (network must not block UI)."""
 
@@ -1910,39 +1952,56 @@ class AISettingsDialog(ModernDialog):
             )
 
     def check_api_status(self):
-        """Refresh the status line and the model list.
+        """Refresh the status line and the model list (OFF the UI thread).
 
         The engine half is LOCAL: the embedded llama.cpp binaries and the
-        GGUFs on disk are the house API now, so their health and their
-        models are shown without asking any server.  The gateway half stays
-        a real probe - the Local API Server group is about that server.
+        GGUFs on disk are the house API now.  The gateway half is a real
+        HTTP probe.  Neither may block the dialog - the whole check runs in
+        a worker and lands here through queued signals (see
+        ``StatusCheckJob``).  One check at a time: a probe still in flight
+        answers for the state it saw, and the next tick/check re-reads.
         """
-        binaries = _bundled_binaries()
-        if binaries:
-            engine_line = _("llama.cpp engine: {names} found").format(
-                names=", ".join(binaries))
-        else:
-            engine_line = _(
-                "llama.cpp engine: no bundled binaries found (AI/bin) - "
-                "the default API cannot start")
-        models = _local_model_names()
+        job = getattr(self, "_status_job", None)
+        if job is not None and job.isRunning():
+            return
+        try:
+            port = int(self.api_port_edit.value())
+        except Exception:
+            port = 8000
+        self._status_engine_line = ""
+        self.status_label.setText(_("Checking…"))
+        job = StatusCheckJob(port)
+        self._status_job = job
+        job.local_ready.connect(self._on_status_local)
+        job.gateway_ready.connect(self._on_status_gateway)
+        job.finished.connect(self._on_status_job_finished)
+        job.start()
+
+    def _on_status_local(self, engine_line, models):
+        """The instant half landed: engine health + the GGUF list."""
+        self._status_engine_line = engine_line
         self.models_text.setText(
             "\n".join(models) if models else _("No models available"))
+        self._render_status_line(_("Gateway: checking…"))
 
-        gateway_line = ""
-        try:
-            port = self.api_port_edit.value()
-            health_url = f"http://localhost:{port}/health"
-            health_data = requests.get(health_url, timeout=5).json()
-            if health_data.get("status") == "healthy":
-                gateway_line = _("Gateway: healthy (port {port})").format(
-                    port=port)
-            else:
-                gateway_line = _("Gateway: status {status}").format(
-                    status=health_data.get("status"))
-        except Exception:
-            gateway_line = _("Gateway: not running")
-        self.status_label.setText(engine_line + "  ·  " + gateway_line)
+    def _on_status_gateway(self, gateway_line):
+        """The probe answered: complete the status line."""
+        self._render_status_line(gateway_line)
+
+    def _render_status_line(self, gateway_line):
+        parts = [p for p in (getattr(self, "_status_engine_line", ""),
+                             gateway_line) if p]
+        self.status_label.setText("  ·  ".join(parts))
+
+    def _on_status_job_finished(self):
+        # Sender-guarded: a check started AFTER this one finished must not
+        # lose its reference to the newer job (that thread would then be
+        # collectable while running).
+        job = self.sender()
+        if job is not None and job is getattr(self, "_status_job", None):
+            self._status_job = None
+        if job is not None:
+            job.deleteLater()
 
     def start_local_server(self):
         """Start the local API server"""
@@ -2002,6 +2061,16 @@ class AISettingsDialog(ModernDialog):
         self.status_timer.stop()
         if getattr(self, "_models_timer", None) is not None:
             self._models_timer.stop()
+        # A status probe still in flight must not be collected mid-run:
+        # localhost answers (or refuses) in milliseconds, so a bounded
+        # wait is all it takes.
+        job = getattr(self, "_status_job", None)
+        if job is not None:
+            try:
+                if job.isRunning():
+                    job.wait(2000)
+            except RuntimeError:
+                pass
         if self.server_thread:
             self.stop_local_server()
         super().closeEvent(event)
