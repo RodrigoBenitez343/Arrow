@@ -46,12 +46,13 @@ def test_resolve_provider_order(monkeypatch):
     # a prefix names its own provider+model
     assert api._resolve_provider(None, "openai:other", "chat") == \
         ("openai", "other")
-    # ...and a PASSED model is never hijacked by the role: a local GGUF
-    # path or an Ollama tag already picked where this call runs.
+    # ...and a PASSED model is never hijacked by the role: an Ollama tag
+    # already picked where this call runs, and a GGUF path is the bundled
+    # engine's own (never the role's provider).
     assert api._resolve_provider(None, "llama3.2:1b", "chat") == \
         ("", "llama3.2:1b")
     assert api._resolve_provider(None, r"D:\models\qwen.gguf", "chat") == \
-        ("", r"D:\models\qwen.gguf")
+        ("llamacpp", r"D:\models\qwen.gguf")
 
 
 def test_local_model_is_never_hijacked_by_the_chat_role(monkeypatch):
@@ -66,9 +67,9 @@ def test_local_model_is_never_hijacked_by_the_chat_role(monkeypatch):
     })
     monkeypatch.setattr(byok, "load_settings", lambda: settings)
     gguf = r"D:\LoOperV2\LoOper\AI\models\Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf"
-    assert api._resolve_provider(None, gguf, "chat") == ("", gguf)
+    assert api._resolve_provider(None, gguf, "chat") == ("llamacpp", gguf)
     assert api._resolve_provider(None, "SmolLM3-Q4_K_M.gguf", "chat") == \
-        ("", "SmolLM3-Q4_K_M.gguf")
+        ("llamacpp", "SmolLM3-Q4_K_M.gguf")
     # Nothing named at all -> the role's fallback fills provider+model
     # (the model resolves from the provider's stored model).
     assert api._resolve_provider(None, "", "chat") == \
@@ -81,8 +82,22 @@ def test_resolve_provider_prefix_safety(monkeypatch):
     assert api._resolve_provider(None, "llama3.2:1b", "chat") == \
         ("", "llama3.2:1b")
     assert api._resolve_provider(None, r"D:\models\x.gguf", "chat") == \
-        ("", r"D:\models\x.gguf")
-    assert api._resolve_provider(None, "", "chat") == ("", "")
+        ("llamacpp", r"D:\models\x.gguf")
+    # Nothing named at all -> the house default: the bundled engine.
+    assert api._resolve_provider(None, "", "chat") == ("llamacpp", "")
+
+
+def test_the_bundled_engine_is_the_house_default(monkeypatch):
+    """Ollama is no longer the default API: an unnamed request runs the
+    bundled llama.cpp engine (its configured model), while an EXPLICIT
+    Ollama hint or tag still reaches the Ollama route."""
+    monkeypatch.setattr(byok, "load_settings", byok.default_settings)
+    assert api._resolve_provider(None, "", "chat") == ("llamacpp", "")
+    assert api._resolve_provider(None, "", "embeddings") == ("llamacpp", "")
+    # An explicit Ollama target is untouched by the new default.
+    assert api._resolve_provider("ollama", "", "chat") == ("ollama", "")
+    assert api._resolve_provider(None, "llama3.2:1b", "chat") == \
+        ("", "llama3.2:1b")
 
 
 def test_llamacpp_prefix_is_resolvable(monkeypatch):
@@ -155,10 +170,10 @@ def test_llamacpp_route_reroutes_to_byok_role(monkeypatch):
 
 
 def test_llamacpp_route_stays_local_without_roles(monkeypatch):
-    """No roles → a GGUF request keeps its legacy engine route."""
+    """No roles → a GGUF request names the bundled engine explicitly."""
     monkeypatch.setattr(byok, "load_settings", byok.default_settings)
     provider, model = api._resolve_provider(None, "SmolLM3.gguf", "chat")
-    assert (provider, model) == ("", "SmolLM3.gguf")
+    assert (provider, model) == ("llamacpp", "SmolLM3.gguf")
 
 
 # --------------------------------------------------------------------------- embeddings
@@ -216,10 +231,12 @@ def test_embeddings_route_dispatches_by_role(monkeypatch):
 
 
 def test_embeddings_route_legacy_untouched(monkeypatch):
-    """No provider, no role → the classic Ollama payload is still built."""
+    """An explicit Ollama embedding tag keeps the classic Ollama route;
+    an UNNAMED embeddings call now defaults to the bundled engine."""
     monkeypatch.setattr(byok, "load_settings", byok.default_settings)
     provider, model = api._resolve_provider(None, "nomic-embed-text", "embeddings")
     assert (provider, model) == ("", "nomic-embed-text")
+    assert api._resolve_provider(None, "", "embeddings") == ("llamacpp", "")
 
 
 # --------------------------------------------------------------------------- /models

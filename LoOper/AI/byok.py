@@ -367,7 +367,9 @@ PROVIDER_DEFAULTS: Dict[str, Any] = {
 
 def default_settings() -> Dict[str, Any]:
     return {
-        "selected_provider": "ollama",
+        # The house default is the BUNDLED engine, never a server the user
+        # has to install first: Ollama is one provider among the others.
+        "selected_provider": LOCAL_ENGINE,
         "providers": {},
         "roles": {k: {"provider": "", "model": ""} for k in ROLE_KEYS},
         "verification": {},
@@ -404,7 +406,8 @@ def parse_settings(value: Any) -> Dict[str, Any]:
     out = default_settings()
 
     selected = record.get("selected_provider")
-    out["selected_provider"] = selected if is_provider_id(selected) else "ollama"
+    out["selected_provider"] = (
+        selected if is_resolvable_provider_id(selected) else LOCAL_ENGINE)
 
     providers_in = record.get("providers")
     if isinstance(providers_in, dict):

@@ -177,8 +177,9 @@ def _engine_locked(fn):
 
 
 app = FastAPI(
-    title="Ollama API Gateway",
-    description="Local API gateway for Ollama models",
+    title="Arrow API Gateway",
+    description="Local API gateway — the bundled llama.cpp engine is the "
+                "default; Ollama and BYOK providers are routable targets",
     version="1.0.0",
 )
 
@@ -779,7 +780,9 @@ def _background_cleanup_model(name: str):
 #   1. explicit ``provider`` field
 #   2. model prefix "provider:model"
 #   3. per-capability role (chat / embeddings / vision) from ``byok.json``
-#   4. the route's legacy default (Ollama, or the engine for /llamacpp/*).
+#   4. the house default: the BUNDLED llama.cpp engine.  Ollama is one
+#      provider among the others — it serves explicit hints, ``ollama:``
+#      prefixes, bare tags and roles, never an unnamed request.
 # Roles are the cross-device switch: embeddings on the local engine + chat on
 # a cloud provider is just roles.embeddings="llamacpp", roles.chat="openai".
 
@@ -819,8 +822,6 @@ def _split_provider_prefix(model: str) -> Tuple[str, str]:
 def _resolve_provider(explicit, model: str, role_key: str):
     """(provider_id, model) after applying the resolution order.
 
-    An empty provider means "keep this route's legacy default".
-
     The per-capability role is a FALLBACK: it fires only when the request
     names no target at all.  An explicit provider, a ``provider:model``
     prefix, or ANY passed model (a local GGUF path, an Ollama tag, a bare
@@ -828,6 +829,11 @@ def _resolve_provider(explicit, model: str, role_key: str):
     node set to a local llama.cpp model must run locally even when the
     chat role points at a cloud provider (measured 2026-10-09: the chat
     role handed a GGUF path to DeepSeek, which rejected it).
+
+    When NOTHING was named the house default is the bundled llama.cpp
+    engine (never a server the user has to install first), and a GGUF
+    model always is the local engine's — an Ollama tag, hint or role is
+    the only way to reach the Ollama wire.
     """
     provider = str(explicit or "").strip()
     text = str(model or "")
@@ -850,6 +856,15 @@ def _resolve_provider(explicit, model: str, role_key: str):
                     provider, text = pid, name
         except Exception:
             pass
+    if not provider:
+        if not text:
+            # The house default: the bundled engine.  Its configured model
+            # (_ensure_llamacpp_engine fills it in) serves an unnamed call.
+            provider = "llamacpp"
+        elif text.lower().endswith(".gguf"):
+            # A GGUF path IS the local engine's model — sending it down the
+            # Ollama wire asked Ollama to load a file path as a model tag.
+            provider = "llamacpp"
     return provider, text
 
 
@@ -1066,7 +1081,7 @@ async def root():
     port = os.getenv("API_PORT", "8000")
 
     return {
-        "message": "Ollama API Gateway",
+        "message": "Arrow API Gateway",
         "version": "1.0.0",
         "server_info": {
             "host": "localhost",
@@ -1227,9 +1242,11 @@ async def list_models():
 async def chat_with_model(request: ChatRequest, background_tasks: BackgroundTasks):
     """Chat with a model.
 
-    Non-Ollama providers (explicit ``provider`` field, a ``provider:model``
-    prefix or the configured role) are dispatched to the BYOK runtime or the
-    local llama.cpp engine; everything below stays the legacy Ollama route.
+    Named targets (explicit ``provider`` field, a ``provider:model`` prefix,
+    the configured role) are dispatched to the BYOK runtime or the local
+    llama.cpp engine; an UNNAMED request defaults to the bundled engine too.
+    Only an explicit Ollama hint/prefix/tag reaches the legacy Ollama route
+    below.
     """
     provider, _model = _resolve_provider(
         request.provider, request.model, _role_key_for(request))
@@ -1949,6 +1966,16 @@ def _ensure_llamacpp_engine(
     _is_bitnet = provider == byok.ARROW_NATIVE
     if _is_bitnet and not path:
         path = arrow_native.default_model_path()
+    if not path and provider in ("", byok.LOCAL_ENGINE):
+        # The house default: an unnamed call runs the engine's configured
+        # model (LLAMA_CPP.model_path) instead of failing with "not
+        # specified" — the bundled engine IS the default API now.
+        try:
+            from AI.config_loader import get_llamacpp_config
+            path = str((get_llamacpp_config() or {}).get("model_path")
+                       or "").strip()
+        except Exception:
+            path = ""
     if not path:
         raise HTTPException(status_code=400, detail="Model path not specified")
 
@@ -3090,7 +3117,7 @@ if __name__ == "__main__":
     bind_host = os.getenv("API_BIND_HOST") or "0.0.0.0"
     port = int(os.getenv("API_PORT", "8000"))
 
-    print(f"Starting Ollama API Gateway on {bind_host}:{port}")
+    print(f"Starting Arrow API Gateway on {bind_host}:{port}")
 
     # Start model bootstrap in background so API binds immediately
     def _run_bootstrap_async():

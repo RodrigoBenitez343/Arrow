@@ -52,7 +52,7 @@ def test_root_endpoint(client):
     resp = client.get("/")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["message"] == "Ollama API Gateway"
+    assert body["message"] == "Arrow API Gateway"
     assert body["server_info"]["host"] == "localhost"
     assert body["server_info"]["port"] == "8000"
 

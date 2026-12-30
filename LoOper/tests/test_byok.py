@@ -89,7 +89,7 @@ def test_settings_parse_sanitizes_garbage(tmp_path, monkeypatch):
         "roles": {"chat": {"provider": "bogus"}, "nope": {}},
         "verification": {"ollama": {"ok": True, "tested_at": "t"}},
     })
-    assert clean["selected_provider"] == "ollama"       # unknown -> default
+    assert clean["selected_provider"] == "llamacpp"     # unknown -> the bundled engine
     assert list(clean["providers"]) == ["ollama"]       # bogus dropped
     assert clean["providers"]["ollama"]["model"] == ""  # 7 -> ""
     assert clean["roles"]["chat"] == {"provider": "", "model": ""}
