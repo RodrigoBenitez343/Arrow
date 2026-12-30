@@ -42,6 +42,11 @@ hiddenimports = [
     # the frozen app shows a Compute Pool tab that can never measure or
     # announce anything.
     'pool',
+    # Public chain library glue (LoOper/chain_library.py).  Same story: the
+    # library tab and the chain context menu import it lazily, so without this
+    # the frozen app shows a Public tab that can never publish, search or
+    # install anything.
+    'chain_library',
     'PyQt5',
     'PyQt5.QtCore',
     'PyQt5.QtGui',

@@ -23,6 +23,7 @@ const c = require('compact-encoding')
 const runtime = require('./runtime')
 const { Pool } = require('./pool')
 const { Blobs } = require('./blobs')
+const { Library } = require('./library')
 const { staleReplicaReason } = require('./stale')
 const { sha256File } = require('./seed')
 const {
@@ -228,6 +229,9 @@ class ReleasePeer {
     // The compute pool's control plane: one more protomux channel on every
     // socket, created in open() once this peer's key exists (see lib/pool.js).
     this.pool = null
+    // The public chain library: signed chain records gossiped on one more
+    // protomux channel, bytes served by the blob channel (see lib/library.js).
+    this.library = null
   }
 
   /** One diagnostic line to the parent process.  Never throws. */
@@ -439,6 +443,7 @@ class ReleasePeer {
       this._attachCatalog(connection)
       this._attachPool(connection)
       if (this.blobs) this.blobs.attach(connection)
+      if (this.library) this.library.attach(connection)
       const peers = this.connected()
       this._log('info', `swarm: peer connected (${peers} in the room)`)
       const drop = () => this._log('info', `swarm: peer left (${this.connected()} left)`)
@@ -477,11 +482,26 @@ class ReleasePeer {
       log: (level, message) => this._log(level, message)
     })
     this.pool.start()
+    // The public chain library: signed records gossip on their own channel;
+    // the chain BYTES ride the blob channel below, so the library resolve hook
+    // is chained behind the release files (a sha256 is a sha256, whoever holds
+    // it is a valid source).
+    this.library = new Library({
+      root: this.root,
+      selfKey: this.selfKey,
+      keyPair: this.keyPair,
+      app: this.app,
+      platform: this.platform,
+      arch: this.arch,
+      version: this.version,
+      log: (level, message) => this._log(level, message)
+    })
     // Release bytes by hash: one more channel on the same socket, and the only
     // way an install that never held drive blocks can serve its own copy.
     this.blobs = new Blobs({
       selfKey: this.selfKey,
-      resolve: (sha256) => this._seedPathFor(sha256),
+      resolve: (sha256) => this._seedPathFor(sha256) ||
+        (this.library ? this.library.resolve(sha256) : null),
       log: (level, message) => this._log(level, message)
     })
     this._log('info', `channel: joined the app topic ${b4a.toString(topic, 'hex').slice(0, 12)}... ` +
@@ -1499,6 +1519,10 @@ class ReleasePeer {
     if (this.pool) {
       this.pool.close()
       this.pool = null
+    }
+    if (this.library) {
+      this.library.close()
+      this.library = null
     }
     for (const resource of [this.drive, this.swarm]) {
       if (!resource) continue

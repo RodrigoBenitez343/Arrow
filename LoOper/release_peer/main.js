@@ -423,6 +423,59 @@ async function main () {
       return { id, ok: true, pool: snapshot }
     }
 
+    // --- the public chain library (see lib/library.js) -------------------
+    // Records gossip peer-to-peer on their own protomux channel; the chain
+    // BYTES ride the blob channel, so a fetch is "any peer that holds this
+    // sha256" - the same torrent semantics the release files use.
+
+    if (command.cmd === 'chains_list') {
+      if (!peer.library) throw new Error('The chain library is not available')
+      return {
+        id,
+        ok: true,
+        library: peer.library.snapshot(),
+        records: peer.library.records_list()
+      }
+    }
+
+    if (command.cmd === 'chains_publish') {
+      if (!peer.library) throw new Error('The chain library is not available')
+      if (!command.path) throw new Error('chains_publish needs the path of the chain file')
+      // The app has already sanitised the file at `path`: whatever is on disk
+      // there is what travels, hash included.
+      const record = peer.library.publish({
+        file: String(command.path),
+        name: command.name || '',
+        description: command.description || '',
+        tags: command.tags || []
+      })
+      return { id, ok: true, record }
+    }
+
+    if (command.cmd === 'chains_fetch') {
+      if (!peer.library) throw new Error('The chain library is not available')
+      const sha256 = String(command.sha256 || '').toLowerCase()
+      const size = Math.round(Number(command.size) || 0)
+      if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error('chains_fetch needs a sha256')
+      if (!size) throw new Error('chains_fetch needs the size from the record')
+      let file = peer.library.resolve(sha256)
+      if (!file) {
+        // blobs.fetch tries every connected peer until one serves the bytes;
+        // it verifies the checksum and writes atomically, so the file only
+        // appears once complete.  Keeping it here makes this machine a seeder
+        // for the chain it installed.
+        file = peer.library.blobPath(sha256)
+        await peer.blobs.fetch(sha256, size, file)
+      }
+      return { id, ok: true, path: file, sha256, size }
+    }
+
+    if (command.cmd === 'chains_delete') {
+      if (!peer.library) throw new Error('The chain library is not available')
+      peer.library.remove(String(command.sha256 || ''))
+      return { id, ok: true }
+    }
+
     if (command.cmd === 'stats') {
       // Who is actually in the room, not how many the DHT gossiped about.
       return {
@@ -457,6 +510,9 @@ async function main () {
         remotes: peer.remoteSummary(),
         seeding: seedingOf(peer),
         pool: peer.poolSnapshot(),
+        // The public chain library's holdings, so a client can tell "the
+        // library is empty" from "the library never loaded".
+        library: peer.library ? peer.library.snapshot() : null,
         // A client has to know whether this process is ON the channel: a
         // daemon that answers but joined nothing can never update anybody.
         joined,

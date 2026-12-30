@@ -704,6 +704,24 @@ class DaemonClient:
             self.pool = answer["pool"]
         return answer
 
+    # --- the public chain library (see release_peer/lib/library.js) --------
+    def chains_list(self):
+        return self.request("chains_list", CONTROL_TIMEOUT_S)
+
+    def chains_publish(self, path, name="", description="", tags=None):
+        return self.request("chains_publish", CONTROL_TIMEOUT_S,
+                            path=str(path), name=str(name or ""),
+                            description=str(description or ""),
+                            tags=list(tags or []))
+
+    def chains_fetch(self, sha256, size):
+        return self.request("chains_fetch", CONTROL_TIMEOUT_S,
+                            sha256=str(sha256), size=int(size))
+
+    def chains_delete(self, sha256):
+        return self.request("chains_delete", CONTROL_TIMEOUT_S,
+                            sha256=str(sha256))
+
     def _absorb(self, answer) -> None:
         """A status answer is the state the UI reads without another round trip."""
         if "peers" in answer:
@@ -1022,6 +1040,23 @@ class ReleaseUpdater:
         if answer.get("pool"):
             self.pool = answer["pool"]
         return answer
+
+    # --- the public chain library (see release_peer/lib/library.js) --------
+    def chains_list(self):
+        return self._command(8, "chains_list", 30.0)
+
+    def chains_publish(self, path, name="", description="", tags=None):
+        return self._command(9, "chains_publish", 60.0, path=str(path),
+                             name=str(name or ""),
+                             description=str(description or ""),
+                             tags=list(tags or []))
+
+    def chains_fetch(self, sha256, size):
+        return self._command(10, "chains_fetch", 120.0,
+                             sha256=str(sha256), size=int(size))
+
+    def chains_delete(self, sha256):
+        return self._command(11, "chains_delete", 30.0, sha256=str(sha256))
 
     def quit(self) -> None:
         # Take the reference out of the slot first: atexit runs during

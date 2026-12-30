@@ -1,13 +1,16 @@
 import logging
 import os
 import json
+import threading
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QToolButton,
     QFrame, QSizePolicy, QLabel, QApplication, QScrollArea,
     QGraphicsDropShadowEffect, QStyleOptionButton, QStyle,
     QMenu, QAction, QInputDialog, QLineEdit, QComboBox, QMessageBox
 )
-from PyQt5.QtCore import Qt, QPoint, QSize, QFileSystemWatcher, QTimer, QMimeData, QPropertyAnimation, QEasingCurve, QAbstractAnimation
+from PyQt5.QtCore import (Qt, QPoint, QSize, QFileSystemWatcher, QTimer,
+                          QMimeData, QPropertyAnimation, QEasingCurve,
+                          QAbstractAnimation, QMetaObject, pyqtSlot)
 from PyQt5.QtGui import QDrag, QPixmap, QPainter, QColor, QIcon
 
 from ..constants import (
@@ -197,6 +200,11 @@ class DraggableChainButton(QFrame):
         menu.addAction(load_action)
 
         menu.addSeparator()
+        publish_action = QAction(_("Publish to library…"), self)
+        publish_action.triggered.connect(self._publish_to_library)
+        menu.addAction(publish_action)
+
+        menu.addSeparator()
         coll_menu = menu.addMenu(_painter_icon_folder(14),
                                  _("Move to workspace"))
         parent_lib = self.parent()
@@ -236,6 +244,84 @@ class DraggableChainButton(QFrame):
             return
         btn = self._folder_btn
         menu.exec_(btn.mapToGlobal(btn.rect().bottomLeft()))
+
+    def _library_panel(self):
+        """The ChainsLibrary this button lives in (or None)."""
+        parent_lib = self.parent()
+        while parent_lib and not isinstance(parent_lib, ChainsLibrary):
+            parent_lib = parent_lib.parent()
+        return parent_lib
+
+    def _publish_to_library(self):
+        """Share this chain on the public library (opt-in, previewed).
+
+        Nothing leaves the machine without a confirmation: the preview shows
+        which fields would be emptied (credentials) and which references
+        would break elsewhere, and absolute-path references are a hard
+        reject (they can never resolve on another machine).
+        """
+        lib = self._library_panel()
+        file_path = self.file_path
+        try:
+            import chain_library
+            report = chain_library.preview(file_path)
+        except Exception as e:
+            QMessageBox.warning(self, _("Publish"), str(e))
+            return
+        rejected = report.get('rejected') or []
+        if rejected:
+            lines = "\n".join("%s = %s" % (k, v) for k, v in rejected[:5])
+            QMessageBox.warning(
+                self, _("Cannot publish"),
+                _("This chain references other chains by absolute path:\n%s\n\n"
+                  "Publish a self-contained chain, or copy the referenced chains "
+                  "into this workspace and re-link them.") % lines)
+            return
+        masked = report.get('masked') or []
+        warnings = report.get('warnings') or []
+        text = _("Publish this chain to the public library?")
+        text += _("\n\nIt becomes downloadable by every user of the network.")
+        if masked:
+            text += _("\n\nThese fields look like credentials and will be "
+                      "EMPTIED in the published copy:\n") + "\n".join(masked)
+        if warnings:
+            text += _("\n\nThese references may not resolve on other "
+                      "machines:\n") + "\n".join("%s = %s" % (k, v)
+                                                  for k, v in warnings)
+        reply = QMessageBox.question(
+            self, _("Publish to library"), text,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return
+        name = os.path.splitext(os.path.basename(file_path))[0]
+
+        def work():
+            try:
+                import chain_library
+                answer = chain_library.publish(file_path, name=name)
+                err = None
+            except Exception as e:
+                answer, err = None, str(e)
+
+            def done():
+                if err:
+                    QMessageBox.warning(self, _("Publish failed"), err)
+                    return
+                msg = _("Published (%s…).") % (answer.get('sha256') or '')[:12]
+                if answer.get('masked'):
+                    msg += _("\n\nEmptied in the published copy: ") + ", ".join(
+                        answer['masked'])
+                QMessageBox.information(self, _("Published"), msg)
+                if lib is not None:
+                    lib._run_public_search()
+
+            if lib is not None:
+                lib._post_ui(done)
+            else:
+                done()
+
+        threading.Thread(target=work, daemon=True,
+                         name="chain-publish").start()
 
     def _set_workspace(self, slug):
         """Move the chain file into workspace *slug* (fixes its imports)."""
@@ -1272,6 +1358,7 @@ class ChainsLibrary(QWidget):
             ('context', 'DATABASE',      _("Context"),   CONTEXT_NODE_COLOR),
             ('code',  'CODE',          _("Code"),      CODE_NODE_COLOR),
             ('web_sequence', 'GLOBE', _("Web Sequences"), WEB_SEQUENCE_COLOR),
+            (None, 'WORLD',         _("Public"),      ACCENT_COLOR),
         ]
 
         self._sequences_tab_btn = _make_tab_btn(*_tab_icons[0], is_checked=False)
@@ -1280,6 +1367,7 @@ class ChainsLibrary(QWidget):
         self._context_tab_btn = _make_tab_btn(*_tab_icons[3], is_checked=False)
         self._code_tab_btn = _make_tab_btn(*_tab_icons[4], is_checked=False)
         self._web_seq_tab_btn = _make_tab_btn(*_tab_icons[5], is_checked=False)
+        self._public_tab_btn = _make_tab_btn(*_tab_icons[6], is_checked=False)
 
         self._sequences_tab_btn.clicked.connect(self._switch_to_sequences_tab)
         self._chains_tab_btn.clicked.connect(self._switch_to_chains_tab)
@@ -1287,6 +1375,7 @@ class ChainsLibrary(QWidget):
         self._context_tab_btn.clicked.connect(self._switch_to_context_tab)
         self._code_tab_btn.clicked.connect(self._switch_to_code_tab)
         self._web_seq_tab_btn.clicked.connect(self._switch_to_web_seq_tab)
+        self._public_tab_btn.clicked.connect(self._switch_to_public_tab)
 
         tab_buttons_layout.addWidget(self._sequences_tab_btn)
         tab_buttons_layout.addWidget(self._chains_tab_btn)
@@ -1294,6 +1383,7 @@ class ChainsLibrary(QWidget):
         tab_buttons_layout.addWidget(self._context_tab_btn)
         tab_buttons_layout.addWidget(self._code_tab_btn)
         tab_buttons_layout.addWidget(self._web_seq_tab_btn)
+        tab_buttons_layout.addWidget(self._public_tab_btn)
         # Wrapped so the row can be hidden when the tabs are driven from the
         # canvas sub-dock instead (the panel then stays a plain list).
         self._tabs_bar = QWidget(self._content_frame)
@@ -1503,6 +1593,35 @@ class ChainsLibrary(QWidget):
         
         self._llm_scroll_area.setWidget(self._llm_container)
         content_layout.addWidget(self._llm_scroll_area)
+
+        # Scroll area for the PUBLIC chain library (initially hidden).  Its
+        # rows come from the local embedding index (chain_library.py), not
+        # from folders: while this tab is active the search box is a
+        # semantic search, not a widget filter.
+        self._public_scroll_area = QScrollArea()
+        self._public_scroll_area.setWidgetResizable(True)
+        self._public_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._public_scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._public_scroll_area.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        self._public_scroll_area.setVisible(False)
+
+        self._public_container = QFrame()
+        self._public_container_layout = QVBoxLayout(self._public_container)
+        self._public_container_layout.setContentsMargins(0, 4, 8, 4)
+        self._public_container_layout.setSpacing(8)
+
+        self._public_scroll_area.setWidget(self._public_container)
+        content_layout.addWidget(self._public_scroll_area)
+
+        # Semantic-search debounce + the worker-result queue.  A worker never
+        # touches widgets: it posts a closure here and the GUI thread runs it
+        # (the agent_overlay _post_ui pattern, scoped to this panel).
+        self._public_search_timer = QTimer(self)
+        self._public_search_timer.setSingleShot(True)
+        self._public_search_timer.setInterval(350)
+        self._public_search_timer.timeout.connect(self._run_public_search)
+        self._ui_queue = []
+        self._public_busy = False
 
         main_layout.addWidget(self._content_frame)
 
@@ -2168,6 +2287,7 @@ class ChainsLibrary(QWidget):
             ('context', self._context_tab_btn),
             ('code', self._code_tab_btn),
             ('web_seq', self._web_seq_tab_btn),
+            ('public', self._public_tab_btn),
         ):
             if btn.isChecked():
                 return key
@@ -2182,12 +2302,14 @@ class ChainsLibrary(QWidget):
             'context': self._switch_to_context_tab,
             'code': self._switch_to_code_tab,
             'web_seq': self._switch_to_web_seq_tab,
+            'public': self._switch_to_public_tab,
         }.get(key)
         if fn is not None:
             fn()
 
     def _switch_to_sequences_tab(self):
         """Switch to the Sequences tab."""
+        self._public_scroll_area.setVisible(False)
         self._active_coll_type = 'sequence'
         self._sequences_tab_btn.setChecked(True)
         self._chains_tab_btn.setChecked(False)
@@ -2208,6 +2330,7 @@ class ChainsLibrary(QWidget):
 
     def _switch_to_chains_tab(self):
         """Switch to the Chains tab."""
+        self._public_scroll_area.setVisible(False)
         self._active_coll_type = 'chain'
         self._sequences_tab_btn.setChecked(False)
         self._chains_tab_btn.setChecked(True)
@@ -2228,6 +2351,7 @@ class ChainsLibrary(QWidget):
 
     def _switch_to_context_tab(self):
         """Switch to the Context Nodes tab."""
+        self._public_scroll_area.setVisible(False)
         self._sequences_tab_btn.setChecked(False)
         self._chains_tab_btn.setChecked(False)
         self._context_tab_btn.setChecked(True)
@@ -2246,6 +2370,7 @@ class ChainsLibrary(QWidget):
     
     def _switch_to_code_tab(self):
         """Switch to the Code Nodes tab."""
+        self._public_scroll_area.setVisible(False)
         self._sequences_tab_btn.setChecked(False)
         self._chains_tab_btn.setChecked(False)
         self._context_tab_btn.setChecked(False)
@@ -2264,6 +2389,7 @@ class ChainsLibrary(QWidget):
     
     def _switch_to_llm_tab(self):
         """Switch to the LLM Nodes tab."""
+        self._public_scroll_area.setVisible(False)
         self._sequences_tab_btn.setChecked(False)
         self._chains_tab_btn.setChecked(False)
         self._context_tab_btn.setChecked(False)
@@ -2282,6 +2408,7 @@ class ChainsLibrary(QWidget):
 
     def _switch_to_web_seq_tab(self):
         """Switch to the Web Sequences tab."""
+        self._public_scroll_area.setVisible(False)
         self._sequences_tab_btn.setChecked(False)
         self._chains_tab_btn.setChecked(False)
         self._context_tab_btn.setChecked(False)
@@ -2298,10 +2425,240 @@ class ChainsLibrary(QWidget):
         self._refresh_web_seq_list()
         QTimer.singleShot(0, self._filter_active_tab)
 
+    # --- the public chain library tab --------------------------------------
+    # Transport lives in the release peer (release_peer/lib/library.js: signed
+    # records gossip peer-to-peer, bytes travel by sha256); semantics live in
+    # chain_library.py (local embedding index + cosine ranking).  This tab is
+    # the surface: browse newest, search by meaning, install into a workspace.
+
+    def _post_ui(self, func):
+        """Marshal a worker-thread closure onto the GUI thread."""
+        try:
+            self._ui_queue.append(func)
+            QMetaObject.invokeMethod(self, "_drain_ui_queue", Qt.QueuedConnection)
+        except Exception:
+            pass
+
+    @pyqtSlot()
+    def _drain_ui_queue(self):
+        queue, self._ui_queue = self._ui_queue, []
+        for fn in queue:
+            try:
+                fn()
+            except Exception:
+                logger.exception("_drain_ui_queue: callback error")
+
+    def _switch_to_public_tab(self):
+        """Switch to the Public Library tab."""
+        self._active_coll_type = 'public'
+        self._sequences_tab_btn.setChecked(False)
+        self._chains_tab_btn.setChecked(False)
+        self._context_tab_btn.setChecked(False)
+        self._code_tab_btn.setChecked(False)
+        self._llm_tab_btn.setChecked(False)
+        self._web_seq_tab_btn.setChecked(False)
+        self._public_tab_btn.setChecked(True)
+        self._sequences_scroll_area.setVisible(False)
+        self._scroll_area.setVisible(False)
+        self._context_scroll_area.setVisible(False)
+        self._code_scroll_area.setVisible(False)
+        self._llm_scroll_area.setVisible(False)
+        self._web_seq_scroll_area.setVisible(False)
+        self._public_scroll_area.setVisible(True)
+        # The library has no collections: the filter bar stays out of the way.
+        self._collections_bar.setVisible(False)
+        self._refresh_public_list()
+
+    def _public_local_results(self):
+        """What the local index answers RIGHT NOW (no network, no embedder)."""
+        try:
+            import chain_library
+            return chain_library.search(self._search_field.text().strip(), k=50)
+        except Exception as e:
+            logger.debug("Public library: local search failed: %s", e)
+            return []
+
+    def _refresh_public_list(self):
+        """Tab opened: render the index as-is, then pull the daemon's record
+        list in the background and re-search when it lands."""
+        self._render_public_rows(self._search_field.text().strip(),
+                                 self._public_local_results())
+        if self._public_busy:
+            return
+        self._public_busy = True
+
+        def work():
+            try:
+                import chain_library
+                chain_library.refresh()
+            except Exception as e:
+                logger.debug("Public library: refresh failed: %s", e)
+            finally:
+                self._public_busy = False
+            # The field may have changed while the refresh ran: re-search
+            # against whatever is in the box NOW.
+            self._post_ui(self._run_public_search)
+
+        threading.Thread(target=work, daemon=True,
+                         name="public-library-refresh").start()
+
+    def _run_public_search(self):
+        """Answer the search box from the local index.
+
+        The query embedding is the only slow part (a burst llama.cpp start at
+        worst), so it runs off-thread; ranking itself is microseconds.  An
+        empty box browses: newest records, no embedding needed.
+        """
+        if self._public_busy:
+            return
+        query = self._search_field.text().strip()
+        if not query:
+            self._render_public_rows(query, self._public_local_results())
+            return
+        self._public_busy = True
+
+        def work():
+            try:
+                import chain_library
+                results = chain_library.search(query, k=50)
+            except Exception as e:
+                logger.debug("Public library: search failed: %s", e)
+                results = []
+            finally:
+                self._public_busy = False
+
+            def done():
+                if self._search_field.text().strip() != query:
+                    # Newer keystrokes landed mid-search: answer those instead.
+                    self._run_public_search()
+                    return
+                self._render_public_rows(query, results)
+
+            self._post_ui(done)
+
+        threading.Thread(target=work, daemon=True,
+                         name="public-library-search").start()
+
+    def _render_public_rows(self, query, results):
+        layout = self._public_container_layout
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.deleteLater()
+        if not results:
+            hint = QLabel(self._public_container)
+            hint.setWordWrap(True)
+            hint.setAlignment(Qt.AlignCenter)
+            hint.setStyleSheet(
+                f"color: {TEXT_COLOR}; opacity: 0.5; padding: 20px;")
+            hint.setText(
+                _("The public library is empty. Chains published from your "
+                  "workspaces appear here, and chains other users publish "
+                  "reach this machine over the network.")
+                if not query else _("No chains match this search."))
+            layout.addWidget(hint)
+        else:
+            for rec in results:
+                layout.addWidget(self._make_public_row(rec))
+        layout.addStretch()
+
+    def _make_public_row(self, rec):
+        """One library result: name, description, author, size, Install."""
+        row = QFrame(self._public_container)
+        row.setStyleSheet(
+            "QFrame { background-color: rgba(255, 255, 255, 0.04);"
+            " border: 1px solid rgba(255, 255, 255, 0.08);"
+            " border-radius: 8px; }"
+        )
+        v = QVBoxLayout(row)
+        v.setContentsMargins(8, 6, 8, 6)
+        v.setSpacing(2)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        name = QLabel(str(rec.get('name') or '(unnamed)'))
+        name.setStyleSheet(
+            f"color: {TEXT_COLOR}; font-weight: 600; font-size: 12px;")
+        top.addWidget(name, 1)
+
+        installed = bool(rec.get('installed'))
+        install_btn = QPushButton(_("Installed") if installed else _("Install"))
+        install_btn.setFixedHeight(24)
+        install_btn.setEnabled(not installed)
+        install_btn.setCursor(Qt.PointingHandCursor)
+        install_btn.setStyleSheet(
+            f"QPushButton {{ background-color: rgba(255, 255, 255, 0.06);"
+            f" color: {TEXT_COLOR}; border: 1px solid rgba(255, 255, 255, 0.12);"
+            f" border-radius: 6px; font-size: 11px; padding: 2px 10px; }}"
+            f" QPushButton:hover {{ border-color: {ACCENT_COLOR}; }}"
+            f" QPushButton:disabled {{ opacity: 0.5; }}"
+        )
+        if not installed:
+            install_btn.clicked.connect(
+                lambda _c=False, r=rec: self._install_public_chain(r))
+        top.addWidget(install_btn)
+        v.addLayout(top)
+
+        desc = QLabel(str(rec.get('description') or ''))
+        desc.setWordWrap(True)
+        desc.setStyleSheet(
+            f"color: {TEXT_COLOR}; opacity: 0.8; font-size: 11px;")
+        v.addWidget(desc)
+
+        author = str(rec.get('author') or '')[:8] or '?'
+        size_kb = max(1, int(rec.get('size') or 0) // 1024)
+        meta = QLabel(_("by %s · %d KB") % (author, size_kb))
+        meta.setStyleSheet(
+            f"color: {TEXT_COLOR}; opacity: 0.55; font-size: 10px;")
+        if rec.get('score') is not None:
+            meta.setToolTip(_("match score %.2f") % float(rec['score']))
+        v.addWidget(meta)
+        return row
+
+    def _install_public_chain(self, rec):
+        """Fetch the chain's bytes through the daemon into the active
+        workspace (never overwriting an existing file)."""
+        sha = str(rec.get('sha256') or '')
+        if not sha or rec.get('installed'):
+            return
+
+        def work():
+            try:
+                import chain_library
+                answer = chain_library.install(sha)
+                err = None
+            except Exception as e:
+                answer, err = None, str(e)
+
+            def done():
+                if err:
+                    QMessageBox.warning(self, _("Install failed"), err)
+                    return
+                QMessageBox.information(
+                    self, _("Chain installed"),
+                    _("Installed as %s in the active workspace.")
+                    % (answer.get('name') or '?'))
+                # The new file lands in the workspace folder: the watcher
+                # refreshes the Chains tab, and this tab re-renders so the
+                # row greys out.
+                self.refresh_chains_list()
+                self._run_public_search()
+
+            self._post_ui(done)
+
+        threading.Thread(target=work, daemon=True,
+                         name="public-library-install").start()
+
     def _filter_active_tab(self):
         """Filter buttons in the currently active tab by the search text."""
         try:
             text = self._search_field.text().strip().lower()
+            if self._public_scroll_area.isVisible():
+                # The Public tab's box is a SEMANTIC search: the text goes to
+                # the embedding index (debounced), not to widget filtering.
+                self._public_search_timer.start()
+                return
             # Determine which container is active
             if self._sequences_scroll_area.isVisible():
                 container_layout = self._sequences_container_layout
