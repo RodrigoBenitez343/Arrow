@@ -476,6 +476,67 @@ async function main () {
       return { id, ok: true }
     }
 
+    // --- the decentralized model registry (see lib/models.js) --------------
+    // Same torrent semantics as the chain library: records gossip peer-to-peer
+    // on their own channel, the GGUF BYTES ride the blob channel from any peer
+    // that holds them - except seeding is IN PLACE: a machine that publishes a
+    // model seeds it straight from its AI/models folder, no copy.
+
+    if (command.cmd === 'models_list') {
+      if (!peer.models) throw new Error('The model registry is not available')
+      return {
+        id,
+        ok: true,
+        registry: peer.models.snapshot(),
+        records: peer.models.records_list()
+      }
+    }
+
+    if (command.cmd === 'models_publish') {
+      if (!peer.models) throw new Error('The model registry is not available')
+      if (!command.path) throw new Error('models_publish needs the path of the model file')
+      // The app has already sanitised the file at `path`: only .gguf files
+      // under AI/models ever reach here, and what is on disk there is what
+      // travels (the registry seeds it in place, no copy).
+      const record = peer.models.publish({
+        file: String(command.path),
+        name: command.name || '',
+        description: command.description || '',
+        quant: command.quant || '',
+        family: command.family || ''
+      })
+      return { id, ok: true, record }
+    }
+
+    if (command.cmd === 'models_fetch') {
+      if (!peer.models) throw new Error('The model registry is not available')
+      const sha256 = String(command.sha256 || '').toLowerCase()
+      const size = Math.round(Number(command.size) || 0)
+      if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error('models_fetch needs a sha256')
+      if (!size) throw new Error('models_fetch needs the size from the record')
+      let file = peer.models.resolve(sha256)
+      if (!file) {
+        // blobs.fetch tries every connected peer until one serves the bytes;
+        // it hashes every download against the record's sha256, so in-place
+        // sources are safe: a source that went stale simply fails on that
+        // channel and the next peer is tried.  A fetch WITHOUT an explicit
+        // destination lands in the blob store, making this machine a seeder
+        // for the model it installed.
+        file = command.dest ? String(command.dest) : peer.models.blobPath(sha256)
+        await peer.blobs.fetch(sha256, size, file)
+        // With an explicit destination the bytes landed in AI/models: remember
+        // the path so the next resolve serves it in place.
+        if (command.dest) peer.models.noteSource(sha256, file)
+      }
+      return { id, ok: true, path: file, sha256, size }
+    }
+
+    if (command.cmd === 'models_delete') {
+      if (!peer.models) throw new Error('The model registry is not available')
+      peer.models.remove(String(command.sha256 || ''))
+      return { id, ok: true }
+    }
+
     if (command.cmd === 'stats') {
       // Who is actually in the room, not how many the DHT gossiped about.
       return {
@@ -513,6 +574,8 @@ async function main () {
         // The public chain library's holdings, so a client can tell "the
         // library is empty" from "the library never loaded".
         library: peer.library ? peer.library.snapshot() : null,
+        // Same question for the decentralized model registry (lib/models.js).
+        registry: peer.models ? peer.models.snapshot() : null,
         // A client has to know whether this process is ON the channel: a
         // daemon that answers but joined nothing can never update anybody.
         joined,

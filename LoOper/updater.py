@@ -379,6 +379,11 @@ def main_js() -> str:
 # supervisor and the build CLI never learn which of the two answered.
 CONTROL_HOST = "127.0.0.1"
 CONTROL_TIMEOUT_S = 30.0
+# Model bytes are gigabytes over the DHT: a pull is a user-watched transfer
+# that can run for hours, never a 30-second control round trip.
+MODELS_FETCH_TIMEOUT_S = 7200.0
+# Publishing hashes a multi-GB GGUF in place before the record is signed.
+MODELS_PUBLISH_TIMEOUT_S = 300.0
 DAEMON_START_S = 25.0
 # CREATE_NO_WINDOW: a child of the app, with no console to flash.  NOT detached -
 # a detached process outlives the app, and then nobody owns it.
@@ -722,6 +727,27 @@ class DaemonClient:
         return self.request("chains_delete", CONTROL_TIMEOUT_S,
                             sha256=str(sha256))
 
+    # --- the decentralized model registry (release_peer/lib/models.js) -----
+    def models_list(self):
+        return self.request("models_list", CONTROL_TIMEOUT_S)
+
+    def models_publish(self, path, name="", description="", quant="",
+                       family=""):
+        return self.request("models_publish", MODELS_PUBLISH_TIMEOUT_S,
+                            path=str(path), name=str(name or ""),
+                            description=str(description or ""),
+                            quant=str(quant or ""),
+                            family=str(family or ""))
+
+    def models_fetch(self, sha256, size, dest=""):
+        return self.request("models_fetch", MODELS_FETCH_TIMEOUT_S,
+                            sha256=str(sha256), size=int(size),
+                            dest=str(dest or ""))
+
+    def models_delete(self, sha256):
+        return self.request("models_delete", CONTROL_TIMEOUT_S,
+                            sha256=str(sha256))
+
     def _absorb(self, answer) -> None:
         """A status answer is the state the UI reads without another round trip."""
         if "peers" in answer:
@@ -1057,6 +1083,30 @@ class ReleaseUpdater:
 
     def chains_delete(self, sha256):
         return self._command(11, "chains_delete", 30.0, sha256=str(sha256))
+
+    # --- the decentralized model registry (release_peer/lib/models.js) -----
+    def models_list(self):
+        return self._command(12, "models_list", 30.0)
+
+    def models_publish(self, path, name="", description="", quant="",
+                       family=""):
+        # The daemon hashes the GGUF in place before signing: gigabytes,
+        # not kilobytes - the chain-publish timeout does not cover this.
+        return self._command(13, "models_publish",
+                             MODELS_PUBLISH_TIMEOUT_S, path=str(path),
+                             name=str(name or ""),
+                             description=str(description or ""),
+                             quant=str(quant or ""),
+                             family=str(family or ""))
+
+    def models_fetch(self, sha256, size, dest=""):
+        # A model is gigabytes over the DHT: minutes to hours, user-watched.
+        return self._command(14, "models_fetch", MODELS_FETCH_TIMEOUT_S,
+                             sha256=str(sha256), size=int(size),
+                             dest=str(dest or ""))
+
+    def models_delete(self, sha256):
+        return self._command(15, "models_delete", 30.0, sha256=str(sha256))
 
     def quit(self) -> None:
         # Take the reference out of the slot first: atexit runs during

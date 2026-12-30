@@ -47,6 +47,9 @@ hiddenimports = [
     # the frozen app shows a Public tab that can never publish, search or
     # install anything.
     'chain_library',
+    # Decentralized model registry glue (LoOper/model_registry.py): the Model
+    # Distribution tab imports it lazily, same silent omission when forgotten.
+    'model_registry',
     'PyQt5',
     'PyQt5.QtCore',
     'PyQt5.QtGui',

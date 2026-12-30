@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -99,6 +100,107 @@ def _byok_module():
         return byok
     except Exception:
         return None
+
+
+def _registry_api():
+    """``model_registry`` from either layout (source or frozen); None on
+    failure - the Model Distribution tab then says so instead of raising."""
+    try:
+        import model_registry
+        return model_registry
+    except ImportError:
+        pass
+    try:
+        from LoOper import model_registry
+        return model_registry
+    except Exception:
+        return None
+
+
+def _bundled_binaries():
+    """Which embedded llama.cpp binaries this build holds, by base name.
+
+    The same names the engine trusts (``LLAMA_BIN_NAMES``): a missing
+    llama-server means the house API cannot start at all, which is what the
+    status line must show - the bundled engine is the default API now, so
+    its health is checked locally, not by probing a server.
+    """
+    roots = [os.path.normpath(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..", "AI", "bin"))]
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(sys.executable)
+        roots.append(os.path.join(exe_dir, "AI", "bin"))
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            roots.append(os.path.join(meipass, "LoOper", "AI", "bin"))
+            roots.append(os.path.join(meipass, "bin"))
+    try:
+        from AI.llama_cpp_engine import LLAMA_BIN_NAMES
+    except Exception:
+        LLAMA_BIN_NAMES = ("llama-server.exe", "llama-server",
+                           "llama-embedding.exe", "llama-embedding")
+    found = set()
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        try:
+            names = {n.lower() for n in os.listdir(root)}
+        except OSError:
+            continue
+        for binary in LLAMA_BIN_NAMES:
+            low = str(binary).lower()
+            if low in names:
+                found.add(low[:-4] if low.endswith(".exe") else low)
+    return sorted(found)
+
+
+def _local_model_names():
+    """The GGUFs the bundled engine can load, "name — size" per line.
+
+    The disk scan the engine and the pickers share (``llamacpp_models``):
+    what the status box lists is what llama.cpp can actually serve, never
+    another provider's tags.
+    """
+    try:
+        from AI.config_loader import llamacpp_models, get_models_dir
+        rels = llamacpp_models()
+    except Exception:
+        return []
+    out = []
+    for rel in rels:
+        size = ""
+        try:
+            nbytes = os.path.getsize(os.path.join(get_models_dir(), rel))
+            if nbytes >= 1024 ** 3:
+                size = " — %.1f GB" % (nbytes / 1024 ** 3)
+            else:
+                size = " — %.0f MB" % (nbytes / 1024 ** 2)
+        except OSError:
+            pass
+        out.append(rel + size)
+    return out
+
+
+class RegistryJob(QThread):
+    """Off-thread registry work: list / seed / pull.
+
+    A pull moves gigabytes over the peer socket and a seed hashes them -
+    neither may block the dialog, and ``model_registry`` raises on every
+    user-initiated failure so the tab can say why.
+    """
+
+    done = pyqtSignal(str, dict)  # (task, {ok, result|message})
+
+    def __init__(self, task, fn):
+        super().__init__()
+        self._task = task
+        self._fn = fn
+
+    def run(self):
+        try:
+            self.done.emit(self._task, {"ok": True, "result": self._fn()})
+        except Exception as exc:
+            self.done.emit(self._task, {"ok": False, "message": str(exc)})
 
 
 class ProviderJob(QThread):
@@ -464,6 +566,11 @@ class AISettingsDialog(ModernDialog):
         # Compute Pool tab: Phase 1 — peers introduce themselves and say what
         # they hold.  No inference is routed to the pool yet.
         tab_widget.addTab(self._build_pool_tab(), _("Compute Pool"))
+
+        # Model Distribution tab: the decentralized model registry rides the
+        # same sidecar socket (release_peer/lib/models.js) - peers seed the
+        # GGUFs they hold and pull anyone's by checksum.
+        tab_widget.addTab(self._build_models_tab(), _("Model Distribution"))
 
         layout.addWidget(tab_widget)
 
@@ -1005,6 +1112,339 @@ class AISettingsDialog(ModernDialog):
                     _("{n} peer(s) online - routing not available yet.")
                     .format(n=machines))
 
+    # ── Model Distribution tab (decentralized registry) ────────────────
+
+    def _build_models_tab(self):
+        """Who seeds which model, and how to pull anyone's.
+
+        The registry rides the release peer's own socket (see
+        ``release_peer/lib/models.js``): signed model records gossip between
+        installs, the GGUF bytes travel by checksum over the blob channel,
+        and a machine that pulls a model keeps seeding it - "seed the ones
+        we have, pull the ones we miss" with no central server.
+        """
+        tab = QWidget()
+        outer = QVBoxLayout(tab)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        host = QWidget()
+        lay = QVBoxLayout(host)
+
+        info = QLabel(_(
+            "Every install seeds the models it holds. Publishing registers "
+            "a local GGUF with the peer registry - records gossip over the "
+            "same socket the updates ride, and the bytes travel by "
+            "checksum, so any machine that pulled a model serves the next "
+            "one. Pulling never overwrites a file you already have."))
+        info.setWordWrap(True)
+        lay.addWidget(info)
+
+        # --- this machine: what we hold and what of it is seeded ---
+        machine = QGroupBox(_("This machine"))
+        machine_lay = QVBoxLayout(machine)
+        self.models_local_table = QTableWidget(0, 3)
+        self.models_local_table.setHorizontalHeaderLabels([
+            _("Model"), _("Size"), _("Status")])
+        self._init_models_table(self.models_local_table, stretch=0)
+        machine_lay.addWidget(self.models_local_table)
+
+        self.models_seed_btn = QPushButton(_("Seed my models"))
+        self.models_seed_btn.setToolTip(_(
+            "Register every local GGUF the registry does not already have "
+            "this machine serving (files are hashed in place - never "
+            "copied)."))
+        self.models_seed_btn.clicked.connect(self._on_models_seed)
+        self.models_withdraw_btn = QPushButton(_("Withdraw"))
+        self.models_withdraw_btn.setToolTip(_(
+            "Stop distributing the selected registry record (only one this "
+            "machine published; the local file stays)."))
+        self.models_withdraw_btn.clicked.connect(self._on_models_withdraw)
+        btn_row = QWidget()
+        btn_lay = QHBoxLayout(btn_row)
+        btn_lay.setContentsMargins(0, 0, 0, 0)
+        btn_lay.addWidget(self.models_seed_btn)
+        btn_lay.addWidget(self.models_withdraw_btn)
+        btn_lay.addStretch()
+        machine_lay.addWidget(btn_row)
+
+        self.models_self_status = QLabel("")
+        self.models_self_status.setWordWrap(True)
+        self.models_self_status.setStyleSheet(f"color: {TEXT_SECONDARY};")
+        machine_lay.addWidget(self.models_self_status)
+        lay.addWidget(machine)
+
+        # --- the peer registry: everything the swarm knows ---
+        registry = QGroupBox(_("Peer registry"))
+        registry_lay = QVBoxLayout(registry)
+
+        search_row = QWidget()
+        search_lay = QHBoxLayout(search_row)
+        search_lay.setContentsMargins(0, 0, 0, 0)
+        self.models_search_edit = QLineEdit()
+        self.models_search_edit.setPlaceholderText(_("Search models…"))
+        self.models_search_edit.textChanged.connect(self._render_models)
+        self.models_refresh_btn = QPushButton(_("Refresh"))
+        self.models_refresh_btn.clicked.connect(self._on_models_refresh)
+        search_lay.addWidget(self.models_search_edit, 1)
+        search_lay.addWidget(self.models_refresh_btn)
+        registry_lay.addWidget(search_row)
+
+        self.models_table = QTableWidget(0, 6)
+        self.models_table.setHorizontalHeaderLabels([
+            _("Model"), _("Size"), _("Quant"), _("Family"),
+            _("Published"), _("Source")])
+        self._init_models_table(self.models_table, stretch=0)
+        registry_lay.addWidget(self.models_table)
+
+        self.models_pull_btn = QPushButton(_("Pull selected model"))
+        self.models_pull_btn.setToolTip(_(
+            "Download the selected model from any peer that seeds it, into "
+            "AI/models. Gigabytes ride the peer socket - minutes to hours."))
+        self.models_pull_btn.clicked.connect(self._on_models_pull)
+        pull_row = QWidget()
+        pull_lay = QHBoxLayout(pull_row)
+        pull_lay.setContentsMargins(0, 0, 0, 0)
+        pull_lay.addWidget(self.models_pull_btn)
+        pull_lay.addStretch()
+        registry_lay.addWidget(pull_row)
+
+        self.models_status = QLabel("")
+        self.models_status.setWordWrap(True)
+        self.models_status.setStyleSheet(f"color: {TEXT_SECONDARY};")
+        registry_lay.addWidget(self.models_status)
+        lay.addWidget(registry)
+
+        lay.addStretch()
+        scroll.setWidget(host)
+        outer.addWidget(scroll)
+
+        # Row data lives beside the tables: the search filter re-renders
+        # from the index without re-reading the daemon.
+        self._models_local = []
+        self._models_records = []
+        self._models_visible = []
+        self._models_jobs = []
+        self._models_busy = False
+
+        # A registry list is one local IPC call: poll it like the pool's
+        # broadcast, off the UI thread.
+        self._models_timer = QTimer(self)
+        self._models_timer.timeout.connect(self._models_tick)
+        self._models_timer.start(5000)
+        self._render_models()
+        return tab
+
+    def _init_models_table(self, table, stretch):
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.setSelectionMode(QTableWidget.SingleSelection)
+        table.setAlternatingRowColors(True)
+        table.setMinimumHeight(140)
+        try:
+            header = table.horizontalHeader()
+            header.setSectionResizeMode(stretch, QHeaderView.Stretch)
+        except Exception:
+            pass
+
+    def _models_tick(self):
+        """Background refresh of the registry list; render when it lands.
+
+        Only against a peer that is ALREADY alive (the app's updater keeps
+        one running): this timer must never spawn the daemon - a settings
+        test opening this dialog must not start a swarm process.  The
+        Refresh button and the actions go through ``_peer()``, which may.
+        """
+        if self._models_busy:
+            return
+        reg = _registry_api()
+        if reg is None:
+            return
+        try:
+            import updater
+        except ImportError:
+            try:
+                from LoOper import updater
+            except Exception:
+                return
+        try:
+            if updater._seeder_if_alive() is None:
+                return
+        except Exception:
+            return
+        self._start_models_job("refresh", reg.refresh)
+
+    def _start_models_job(self, task, fn):
+        job = RegistryJob(task, fn)
+        job.done.connect(self._on_models_job_done)
+        job.finished.connect(job.deleteLater)
+        self._models_jobs.append(job)
+        self._models_busy = True
+        for btn in (self.models_seed_btn, self.models_pull_btn,
+                    self.models_withdraw_btn, self.models_refresh_btn):
+            btn.setEnabled(False)
+        job.start()
+
+    def _models_job_done_ui(self):
+        self._models_busy = False
+        for btn in (self.models_seed_btn, self.models_pull_btn,
+                    self.models_withdraw_btn, self.models_refresh_btn):
+            btn.setEnabled(True)
+
+    def _on_models_job_done(self, task, result):
+        self._models_job_done_ui()
+        if task == "refresh":
+            # refresh() never raises; a failed poll simply shows the last
+            # index it could read.
+            self._render_models()
+            return
+        if not result.get("ok"):
+            self.models_status.setText(str(result.get("message") or ""))
+            return
+        out = result.get("result") or {}
+        if task == "seed":
+            published = out.get("published") or []
+            skipped = out.get("skipped") or []
+            text = _("Seeded {n} model(s).").format(n=len(published))
+            if skipped:
+                text += " " + _("{n} skipped.").format(n=len(skipped))
+            self.models_self_status.setText(text)
+        elif task == "pull":
+            self.models_status.setText(_(
+                "Pulled {name} → {path}").format(
+                    name=out.get("name") or "",
+                    path=out.get("path") or ""))
+        elif task == "withdraw":
+            self.models_status.setText(_("Record withdrawn."))
+        self._render_models()
+
+    def _on_models_seed(self):
+        reg = _registry_api()
+        if reg is None or self._models_busy:
+            return
+        self.models_self_status.setText(_("Hashing local models…"))
+        self._start_models_job("seed", reg.publish_all)
+
+    def _on_models_refresh(self):
+        reg = _registry_api()
+        if reg is None or self._models_busy:
+            return
+        self._start_models_job("refresh", reg.refresh)
+
+    def _on_models_pull(self):
+        reg = _registry_api()
+        if reg is None or self._models_busy:
+            return
+        row = self.models_table.currentRow()
+        if row < 0 or row >= len(self._models_visible):
+            self.models_status.setText(_("Select a model to pull first."))
+            return
+        record = self._models_visible[row]
+        self.models_status.setText(_(
+            "Pulling {name} — gigabytes ride the peer socket, this can "
+            "take minutes…").format(name=record.get("name") or ""))
+        self._start_models_job(
+            "pull", lambda sha=record["sha256"]: reg.fetch(sha))
+
+    def _on_models_withdraw(self):
+        reg = _registry_api()
+        if reg is None or self._models_busy:
+            return
+        row = self.models_table.currentRow()
+        if row < 0 or row >= len(self._models_visible):
+            self.models_status.setText(_("Select a record to withdraw "
+                                         "first."))
+            return
+        record = self._models_visible[row]
+        if not record.get("mine"):
+            self.models_status.setText(_(
+                "Only records this machine published can be withdrawn."))
+            return
+        self._start_models_job(
+            "withdraw", lambda sha=record["sha256"]: reg.remove(sha))
+
+    @staticmethod
+    def _model_size_text(nbytes):
+        try:
+            nbytes = int(nbytes)
+        except (TypeError, ValueError):
+            return "-"
+        if nbytes >= 1024 ** 3:
+            return "%.1f GB" % (nbytes / 1024 ** 3)
+        return "%.0f MB" % (nbytes / 1024 ** 2)
+
+    def _render_models(self, _changed=None):
+        """Draw the local holdings and the (search-filtered) registry.
+
+        Reads only the local index and the models dir - the daemon list
+        arrives through the background refresh job.
+        """
+        reg = _registry_api()
+        self._models_records = reg.records() if reg is not None else []
+        self._models_local = reg.local_models() if reg is not None else []
+
+        seeded = {r["name"] for r in self._models_records if r.get("mine")}
+        local_table = self.models_local_table
+        local_table.setRowCount(len(self._models_local))
+        for row, model in enumerate(self._models_local):
+            cells = [
+                model["name"],
+                self._model_size_text(model["size"]),
+                _("seeded") if model["name"] in seeded else _("local"),
+            ]
+            for column, value in enumerate(cells):
+                local_table.setItem(row, column, QTableWidgetItem(value))
+        if reg is None:
+            self.models_self_status.setText(_(
+                "Model registry unavailable in this build."))
+
+        query = ""
+        try:
+            query = self.models_search_edit.text().strip().lower()
+        except Exception:
+            pass
+        visible = self._models_records
+        if query:
+            tokens = [t for t in re.split(r"[^a-z0-9_]+", query) if t]
+
+            def _matches(record):
+                text = " ".join((record.get("name") or "",
+                                 record.get("description") or "",
+                                 record.get("quant") or "",
+                                 record.get("family") or "")).lower()
+                return all(t in text for t in tokens)
+
+            visible = [r for r in visible if _matches(r)]
+        self._models_visible = visible
+
+        table = self.models_table
+        table.setRowCount(len(visible))
+        for row, record in enumerate(visible):
+            published = "-"
+            try:
+                at = float(record.get("published_at") or 0)
+                if at > 0:
+                    published = time.strftime("%Y-%m-%d",
+                                              time.localtime(at))
+            except Exception:
+                pass
+            author = str(record.get("author") or "")
+            source = _("mine") if record.get("mine") else (
+                author[:8] if author else "-")
+            cells = [
+                record.get("name") or "-",
+                self._model_size_text(record.get("size")),
+                record.get("quant") or "-",
+                record.get("family") or "-",
+                published,
+                source,
+            ]
+            for column, value in enumerate(cells):
+                table.setItem(row, column, QTableWidgetItem(value))
+        if not visible:
+            self.models_status.setText(_(
+                "No models in the registry yet — seed yours, or refresh."))
+
     def _load_byok_into_ui(self):
         """Populate every provider row from byok.json (never raises)."""
         byok = _byok_module()
@@ -1470,49 +1910,39 @@ class AISettingsDialog(ModernDialog):
             )
 
     def check_api_status(self):
-        """Check API status and update display"""
+        """Refresh the status line and the model list.
+
+        The engine half is LOCAL: the embedded llama.cpp binaries and the
+        GGUFs on disk are the house API now, so their health and their
+        models are shown without asking any server.  The gateway half stays
+        a real probe - the Local API Server group is about that server.
+        """
+        binaries = _bundled_binaries()
+        if binaries:
+            engine_line = _("llama.cpp engine: {names} found").format(
+                names=", ".join(binaries))
+        else:
+            engine_line = _(
+                "llama.cpp engine: no bundled binaries found (AI/bin) - "
+                "the default API cannot start")
+        models = _local_model_names()
+        self.models_text.setText(
+            "\n".join(models) if models else _("No models available"))
+
+        gateway_line = ""
         try:
             port = self.api_port_edit.value()
-
-            # Check health
             health_url = f"http://localhost:{port}/health"
-            health_response = requests.get(health_url, timeout=5)
-            health_data = health_response.json()
-
+            health_data = requests.get(health_url, timeout=5).json()
             if health_data.get("status") == "healthy":
-                self.status_label.setText("✅ API server is healthy and accessible")
-
-                # Get models
-                models_url = f"http://localhost:{port}/models"
-                models_response = requests.get(models_url, timeout=5)
-                models_data = models_response.json()
-
-                # Handle the API response format - it returns {"models": [...]}
-                if isinstance(models_data, dict) and "models" in models_data:
-                    models = models_data["models"]
-                elif isinstance(models_data, list):
-                    models = models_data
-                else:
-                    models = []
-
-                if models:
-                    model_names = [
-                        model.get("name", "Unknown")
-                        for model in models
-                        if isinstance(model, dict)
-                    ]
-                    self.models_text.setText("\n".join(model_names))
-                else:
-                    self.models_text.setText("No models available")
+                gateway_line = _("Gateway: healthy (port {port})").format(
+                    port=port)
             else:
-                self.status_label.setText(
-                    f"⚠️ API server status: {health_data.get('status')}"
-                )
-                self.models_text.setText("Unable to fetch models")
-
-        except Exception as e:
-            self.status_label.setText(f"❌ Connection failed: {str(e)}")
-            self.models_text.setText("Unable to connect to API server")
+                gateway_line = _("Gateway: status {status}").format(
+                    status=health_data.get("status"))
+        except Exception:
+            gateway_line = _("Gateway: not running")
+        self.status_label.setText(engine_line + "  ·  " + gateway_line)
 
     def start_local_server(self):
         """Start the local API server"""
@@ -1570,6 +2000,8 @@ class AISettingsDialog(ModernDialog):
     def closeEvent(self, event):
         """Clean up when dialog is closed"""
         self.status_timer.stop()
+        if getattr(self, "_models_timer", None) is not None:
+            self._models_timer.stop()
         if self.server_thread:
             self.stop_local_server()
         super().closeEvent(event)

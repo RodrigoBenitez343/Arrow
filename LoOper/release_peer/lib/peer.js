@@ -24,6 +24,7 @@ const runtime = require('./runtime')
 const { Pool } = require('./pool')
 const { Blobs } = require('./blobs')
 const { Library } = require('./library')
+const { ModelRegistry } = require('./models')
 const { staleReplicaReason } = require('./stale')
 const { sha256File } = require('./seed')
 const {
@@ -232,6 +233,10 @@ class ReleasePeer {
     // The public chain library: signed chain records gossiped on one more
     // protomux channel, bytes served by the blob channel (see lib/library.js).
     this.library = null
+    // Decentralized model distribution: signed model records gossip on one
+    // more protomux channel, bytes ride the blob channel, and seeding is
+    // IN-PLACE from AI/models - the file on disk is the seeder (see lib/models.js).
+    this.models = null
   }
 
   /** One diagnostic line to the parent process.  Never throws. */
@@ -444,6 +449,7 @@ class ReleasePeer {
       this._attachPool(connection)
       if (this.blobs) this.blobs.attach(connection)
       if (this.library) this.library.attach(connection)
+      if (this.models) this.models.attach(connection)
       const peers = this.connected()
       this._log('info', `swarm: peer connected (${peers} in the room)`)
       const drop = () => this._log('info', `swarm: peer left (${this.connected()} left)`)
@@ -496,12 +502,29 @@ class ReleasePeer {
       version: this.version,
       log: (level, message) => this._log(level, message)
     })
+    // The decentralized model registry: same shape as the library, but
+    // publish() seeds IN PLACE - a GGUF is gigabytes and already sits in
+    // AI/models, so the absolute path is kept as a local source hint instead
+    // of copying the bytes into a blob store (see lib/models.js).
+    this.models = new ModelRegistry({
+      root: this.root,
+      selfKey: this.selfKey,
+      keyPair: this.keyPair,
+      app: this.app,
+      platform: this.platform,
+      arch: this.arch,
+      version: this.version,
+      log: (level, message) => this._log(level, message)
+    })
     // Release bytes by hash: one more channel on the same socket, and the only
     // way an install that never held drive blocks can serve its own copy.
+    // The resolve chain is release files -> library chains -> model registry:
+    // a sha256 is a sha256, whoever holds it is a valid source.
     this.blobs = new Blobs({
       selfKey: this.selfKey,
       resolve: (sha256) => this._seedPathFor(sha256) ||
-        (this.library ? this.library.resolve(sha256) : null),
+        (this.library ? this.library.resolve(sha256) : null) ||
+        (this.models ? this.models.resolve(sha256) : null),
       log: (level, message) => this._log(level, message)
     })
     this._log('info', `channel: joined the app topic ${b4a.toString(topic, 'hex').slice(0, 12)}... ` +
@@ -1523,6 +1546,10 @@ class ReleasePeer {
     if (this.library) {
       this.library.close()
       this.library = null
+    }
+    if (this.models) {
+      this.models.close()
+      this.models = null
     }
     for (const resource of [this.drive, this.swarm]) {
       if (!resource) continue
